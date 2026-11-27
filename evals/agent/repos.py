@@ -89,7 +89,9 @@ def clone_at(cfg: RepoConfig, dest: Path) -> Path:
     src = local_checkout(cfg)
     source = str(src) if src is not None and _has_commit(src, cfg.commit) else cfg.url
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _git("clone", "--quiet", "--no-checkout", source, str(dest))
+    # Partial clone: history without blobs; `fetch`/`checkout` pull only the objects the two
+    # commits need. A full clone of a large project (weblate) timed out in the first build.
+    _git("clone", "--quiet", "--no-checkout", "--filter=blob:none", source, str(dest))
     if not _has_commit(dest, cfg.commit):
         _git("fetch", "--quiet", "origin", cfg.commit, cwd=dest)
     _git("checkout", "--quiet", "--detach", cfg.commit, cwd=dest)

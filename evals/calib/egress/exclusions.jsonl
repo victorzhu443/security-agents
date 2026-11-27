@@ -1,0 +1,5 @@
+{"ghsa_id": "GHSA-6r3p-fcvm-xh7c", "note": "", "project": "apache/airflow", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-5fhx-9jwj-867m", "note": "TimeoutExpired: Command '['git', 'clone', '--quiet', '--no-checkout', 'https://github.com/WeblateOrg/weblate', '/private/tmp/claude-501/-Users-vzhu-Developer-school/a23a2f00-5217-4a74-9c39-188efbc721ca/scratchpad/calib-work/P4-ghsa-5fhx-9jwj-867m']' timed out after 600 seconds", "project": "WeblateOrg/weblate", "reason": "other"}
+{"ghsa_id": "GHSA-fp53-qcf8-2xx2", "note": "", "project": "bugsink/bugsink", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-5r34-2g38-6569", "note": "", "project": "MervinPraison/PraisonAI", "reason": "repo_too_large"}
+{"ghsa_id": "GHSA-p3pr-8f3m-4qp8", "note": "", "project": "pyload/pyload", "reason": "no_test_in_fix"}

@@ -664,3 +664,16 @@ def test_negative_clean_project(fx, tmp_path):
 def test_negative_ids_slugify():
     assert negatives.negative_task_id("Owner/Some.Repo_x", "clean") == "P4-neg-owner-some.repo_x-clean"
     assert negatives.negative_task_id("", "fixed") == "P4-neg-project-fixed"
+
+
+def test_fix_files_are_python_sources_only_but_reference_keeps_all(tmp_path, monkeypatch):
+    """Docs/changelog/frontend files changed by the fix commit must not be recall targets."""
+    from evals.calib import build as B
+    monkeypatch.setattr(B, "changed_files", lambda repo, v, f: (["CHANGELOG.md", "pkg/handlers.py", "web/app.ts"], ["tests/test_x.py"]))
+    captured = {}
+    monkeypatch.setattr(B, "reference_patch", lambda repo, v, f, files: captured.setdefault("ref_files", list(files)) or "diff")
+    all_fix, tests_ = B.changed_files(None, "v", "f")
+    py = [x for x in all_fix if x.endswith(".py")]
+    assert py == ["pkg/handlers.py"]
+    B.reference_patch(None, "v", "f", all_fix)
+    assert captured["ref_files"] == ["CHANGELOG.md", "pkg/handlers.py", "web/app.ts"]

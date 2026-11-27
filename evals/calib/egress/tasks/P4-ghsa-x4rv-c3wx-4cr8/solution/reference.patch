@@ -1,0 +1,464 @@
+diff --git a/authlib/integrations/base_client/async_openid.py b/authlib/integrations/base_client/async_openid.py
+index cf1b0733..d6684587 100644
+--- a/authlib/integrations/base_client/async_openid.py
++++ b/authlib/integrations/base_client/async_openid.py
+@@ -83,9 +83,6 @@ class AsyncOpenIDMixin:
+             )
+ 
+         claims = claims_cls(token.claims, token.header, claims_options, claims_params)
+-        # https://github.com/authlib/authlib/issues/259
+-        if claims.get("nonce_supported") is False:
+-            claims.params["nonce"] = None
+         claims.validate(leeway=leeway)
+         return UserInfo(claims)
+ 
+diff --git a/authlib/integrations/base_client/sync_openid.py b/authlib/integrations/base_client/sync_openid.py
+index 675e0d6c..60535a0c 100644
+--- a/authlib/integrations/base_client/sync_openid.py
++++ b/authlib/integrations/base_client/sync_openid.py
+@@ -40,7 +40,11 @@ class OpenIDMixin:
+     def parse_id_token(
+         self, token, nonce, claims_options=None, claims_cls=None, leeway=120
+     ):
+-        """Return an instance of UserInfo from token's ``id_token``."""
++        """Return UserInfo after validating the token's ``id_token``.
++
++        The expected ``nonce`` is controlled by the application. Token claims
++        such as ``nonce_supported`` cannot disable its validation.
++        """
+         if "id_token" not in token:
+             return None
+ 
+@@ -78,10 +82,6 @@ class OpenIDMixin:
+             )
+ 
+         claims = claims_cls(token.claims, token.header, claims_options, claims_params)
+-        # https://github.com/authlib/authlib/issues/259
+-        if claims.get("nonce_supported") is False:
+-            claims.params["nonce"] = None
+-
+         claims.validate(leeway=leeway)
+         return UserInfo(claims)
+ 
+diff --git a/authlib/oauth2/rfc9101/authorization_server.py b/authlib/oauth2/rfc9101/authorization_server.py
+index 09c4f8c4..c294b45c 100644
+--- a/authlib/oauth2/rfc9101/authorization_server.py
++++ b/authlib/oauth2/rfc9101/authorization_server.py
+@@ -31,11 +31,12 @@ class JWTAuthenticationRequest:
+             def resolve_client_public_key(self, client: ClientMixin):
+                 return get_jwks_for_client(client)
+ 
++            def validate_request_uri(self, request_uri: str, client: ClientMixin):
++                return is_approved_request_uri(request_uri, client)
++
+             def get_request_object(self, request_uri: str):
+-                try:
+-                    return requests.get(request_uri).text
+-                except requests.Exception:
+-                    return None
++                # Apply the retrieval safeguards documented in get_request_object.
++                return fetch_approved_request_object(request_uri)
+ 
+             def get_server_metadata(self):
+                 return {
+@@ -67,7 +68,8 @@ class JWTAuthenticationRequest:
+     def get_request_object_signing_algorithms(self, client):
+         """Return the supported algorithms for verifying the ``request_object`` JWT signature.
+         By default, this method will only return the recommended algorithms. If signed request
+-        object is not required, "none" algorithm will be included.
++        object is not required, "none" algorithm will be included. The signature
++        requirement is enforced independently, even if this method returns "none".
+ 
+         Developers can override this method to customize the supported algorithms::
+ 
+@@ -105,7 +107,7 @@ class JWTAuthenticationRequest:
+         if not self._shoud_proceed_with_request_object(request, client):
+             return
+ 
+-        raw_request_object = self._get_raw_request_object(request)
++        raw_request_object = self._get_raw_request_object(request, client)
+         request_object = self._decode_request_object(
+             request, client, raw_request_object
+         )
+@@ -154,11 +156,14 @@ class JWTAuthenticationRequest:
+ 
+         return False
+ 
+-    def _get_raw_request_object(self, request: OAuth2Request) -> str:
++    def _get_raw_request_object(
++        self, request: OAuth2Request, client: ClientMixin
++    ) -> str:
+         if "request_uri" in request.payload.data:
+-            raw_request_object = self.get_request_object(
+-                request.payload.data["request_uri"]
+-            )
++            request_uri = request.payload.data["request_uri"]
++            if not request_uri or not self.validate_request_uri(request_uri, client):
++                raise InvalidRequestUriError(state=request.payload.state)
++            raw_request_object = self.get_request_object(request_uri)
+             if not raw_request_object:
+                 raise InvalidRequestUriError(state=request.payload.state)
+ 
+@@ -173,8 +178,16 @@ class JWTAuthenticationRequest:
+         jwks = self.resolve_client_public_key(client)
+         key = import_any_key(jwks)
+         algorithms = self.get_request_object_signing_algorithms(client)
++        metadata = self.get_server_metadata()
++        if self.get_client_require_signed_request_object(client) or metadata.get(
++            "require_signed_request_object", False
++        ):
++            # Algorithm customization must not weaken the signature requirement.
++            algorithms = [algorithm for algorithm in algorithms if algorithm != "none"]
+ 
+         try:
++            if not algorithms:
++                raise UnsupportedAlgorithmError()
+             request_object = jwt.decode(raw_request_object, key, algorithms=algorithms)
+             self.claims_validator.validate(request_object.claims)
+         except UnsupportedAlgorithmError as error:
+@@ -210,17 +223,62 @@ class JWTAuthenticationRequest:
+ 
+         return request_object
+ 
++    def validate_request_uri(self, request_uri: str, client: ClientMixin) -> bool:
++        """Return whether ``request_uri`` may be retrieved for this client.
++
++        Called before :meth:`get_request_object`. The default rejects every URI;
++        applications supporting ``request_uri`` must implement a secure policy.
++        For network retrieval, prevent SSRF, including private destinations and
++        DNS rebinding. For references to locally stored request objects, validate
++        that the object belongs to the requesting client.
++
++        OIDC URI registration is handled by
++        :class:`authlib.oidc.core.JWTAuthenticationRequest` independently of this
++        application policy.
++        """
++        return False
++
+     def get_request_object(self, request_uri: str):
+-        """Download the request object at ``request_uri``.
++        """Retrieve the request object at an approved ``request_uri``.
+ 
+-        This method must be implemented if the ``request_uri`` parameter is supported::
++        This method must be implemented if ``request_uri`` is supported.
++        For network retrieval, enforce HTTPS and restrict outbound connections
++        to approved public destinations, including the resolved IP addresses.
++        Do not follow redirects. Limit response size and retrieval time, and
++        check the response media type, as described in :rfc:`9101` Section 10.4.1.
+ 
+-            class JWTAuthenticationRequest(rfc9101.JWTAuthenticationRequest):
+-                def get_request_object(self, request_uri: str):
+-                    try:
+-                        return requests.get(request_uri).text
+-                    except requests.Exception:
+-                        return None
++        The following example adds HTTP response safeguards. The application's
++        HTTP transport or network policy must also block private destinations
++        and prevent DNS rebinding::
++
++            def get_request_object(self, request_uri: str):
++                try:
++                    with requests.get(
++                        request_uri,
++                        timeout=(3, 5),
++                        allow_redirects=False,
++                        stream=True,
++                        headers={"Accept": "application/oauth-authz-req+jwt"},
++                    ) as response:
++                        media_type = response.headers.get("Content-Type", "").split(
++                            ";", 1
++                        )[0]
++                        if (
++                            response.status_code != 200
++                            or media_type != "application/oauth-authz-req+jwt"
++                        ):
++                            return None
++                        content = bytearray()
++                        for chunk in response.iter_content(chunk_size=4096):
++                            content.extend(chunk)
++                            if len(content) > 262144:
++                                return None
++                        return content.decode("utf-8")
++                except (requests.RequestException, UnicodeError):
++                    return None
++
++        A timeout between reads is not an overall deadline. Also enforce an
++        overall retrieval deadline in the transport or application.
+         """
+         raise NotImplementedError()
+ 
+diff --git a/authlib/oidc/core/__init__.py b/authlib/oidc/core/__init__.py
+index 62649e02..c9c36147 100644
+--- a/authlib/oidc/core/__init__.py
++++ b/authlib/oidc/core/__init__.py
+@@ -6,6 +6,7 @@ OpenID Connect Core 1.0 Implementation.
+ http://openid.net/specs/openid-connect-core-1_0.html
+ """
+ 
++from .authorization_request import OpenIDJWTAuthenticationRequest
+ from .claims import CodeIDToken
+ from .claims import HybridIDToken
+ from .claims import IDToken
+@@ -20,6 +21,7 @@ from .models import AuthorizationCodeMixin
+ from .userinfo import UserInfoEndpoint
+ 
+ __all__ = [
++    "OpenIDJWTAuthenticationRequest",
+     "AuthorizationCodeMixin",
+     "IDToken",
+     "CodeIDToken",
+diff --git a/authlib/oidc/core/authorization_request.py b/authlib/oidc/core/authorization_request.py
+new file mode 100644
+index 00000000..85aab0b1
+--- /dev/null
++++ b/authlib/oidc/core/authorization_request.py
+@@ -0,0 +1,39 @@
++from authlib.oauth2.rfc6749 import ClientMixin
++from authlib.oauth2.rfc6749.requests import OAuth2Request
++from authlib.oauth2.rfc9101 import JWTAuthenticationRequest
++from authlib.oauth2.rfc9101.errors import InvalidRequestUriError
++
++
++class OpenIDJWTAuthenticationRequest(JWTAuthenticationRequest):
++    """JAR extension with OpenID Connect request URI registration checks.
++
++    When provider metadata ``require_request_uri_registration`` is true,
++    references must match :meth:`get_client_request_uris` before the application's
++    :meth:`validate_request_uri` policy is called. Registration alone does not
++    permit retrieval; a secure validation policy must also accept the URI.
++    """
++
++    def _get_raw_request_object(
++        self, request: OAuth2Request, client: ClientMixin
++    ) -> str:
++        if "request_uri" in request.payload.data:
++            metadata = self.get_server_metadata()
++            if metadata.get("require_request_uri_registration", False):
++                request_uri = request.payload.data["request_uri"]
++                if request_uri not in self.get_client_request_uris(client):
++                    raise InvalidRequestUriError(state=request.payload.state)
++        return super()._get_raw_request_object(request, client)
++
++    def get_client_request_uris(self, client: ClientMixin) -> list[str]:
++        """Return URIs registered for this client using OIDC ``request_uris``.
++
++        Implement this hook when URI registration is required. The default is
++        an empty list, so no URI satisfies a registration requirement::
++
++            def get_client_request_uris(self, client):
++                return client.request_uris
++
++        Validate destinations during registration and retrieval; client-supplied
++        metadata alone does not establish that a destination is safe.
++        """
++        return []
+diff --git a/docs/oauth2/client/web/django.rst b/docs/oauth2/client/web/django.rst
+index d10c861b..a0d7b9df 100644
+--- a/docs/oauth2/client/web/django.rst
++++ b/docs/oauth2/client/web/django.rst
+@@ -112,6 +112,14 @@ automatically, we can get ``userinfo`` in the ``token``::
+ 
+     userinfo = token['userinfo']
+ 
++When the authorization request includes a nonce, the ID Token must contain the
++same nonce. An ID Token claim ``nonce_supported=false`` does not disable this
++check. Applications requiring a provider-specific compatibility exception must
++implement that policy explicitly for the trusted provider; do not derive it from
++claims in the received token. Passing ``nonce=None`` to ``parse_id_token()`` omits
++nonce validation and should only be used when the application has deliberately
++chosen a flow without an expected nonce.
++
+ RP-Initiated Logout
+ -------------------
+ 
+diff --git a/docs/oauth2/client/web/flask.rst b/docs/oauth2/client/web/flask.rst
+index 837de053..ff8c402e 100644
+--- a/docs/oauth2/client/web/flask.rst
++++ b/docs/oauth2/client/web/flask.rst
+@@ -187,6 +187,14 @@ automatically, we can get ``userinfo`` in the ``token``::
+ 
+     userinfo = token['userinfo']
+ 
++When the authorization request includes a nonce, the ID Token must contain the
++same nonce. An ID Token claim ``nonce_supported=false`` does not disable this
++check. Applications requiring a provider-specific compatibility exception must
++implement that policy explicitly for the trusted provider; do not derive it from
++claims in the received token. Passing ``nonce=None`` to ``parse_id_token()`` omits
++nonce validation and should only be used when the application has deliberately
++chosen a flow without an expected nonce.
++
+ RP-Initiated Logout
+ -------------------
+ 
+diff --git a/docs/oauth2/client/web/starlette.rst b/docs/oauth2/client/web/starlette.rst
+index 356ef48a..304064fb 100644
+--- a/docs/oauth2/client/web/starlette.rst
++++ b/docs/oauth2/client/web/starlette.rst
+@@ -91,6 +91,14 @@ automatically, we can get ``userinfo`` in the ``token``::
+ 
+     userinfo = token['userinfo']
+ 
++When the authorization request includes a nonce, the ID Token must contain the
++same nonce. An ID Token claim ``nonce_supported=false`` does not disable this
++check. Applications requiring a provider-specific compatibility exception must
++implement that policy explicitly for the trusted provider; do not derive it from
++claims in the received token. Passing ``nonce=None`` to ``parse_id_token()`` omits
++nonce validation and should only be used when the application has deliberately
++chosen a flow without an expected nonce.
++
+ RP-Initiated Logout
+ -------------------
+ 
+diff --git a/docs/oauth2/specs/oidc.rst b/docs/oauth2/specs/oidc.rst
+index dcaf9fa6..9d6ecd25 100644
+--- a/docs/oauth2/specs/oidc.rst
++++ b/docs/oauth2/specs/oidc.rst
+@@ -40,6 +40,58 @@ OpenID Endpoints
+     :show-inheritance:
+     :members:
+ 
++.. _oidc_request_objects:
++
++OpenID request objects
++----------------------
++
++For JWT-secured authorization requests, use
++:class:`authlib.oidc.core.OpenIDJWTAuthenticationRequest` instead of the generic
++:ref:`JAR extension <specs/rfc9101>`. When the provider's
++``require_request_uri_registration`` metadata is true, ``request_uri`` must
++exactly match a URI returned by ``get_client_request_uris(client)``. When the
++metadata is false or omitted, registration is optional.
++
++In both cases, the application must implement ``validate_request_uri()`` with a
++secure retrieval policy. Registration does not establish that a destination is
++safe. The default retrieval policy rejects all URIs. Missing registration or
++policy approval returns ``invalid_request_uri`` before retrieval::
++
++    from authlib.oidc.core import OpenIDJWTAuthenticationRequest
++
++    class MyAuthenticationRequest(OpenIDJWTAuthenticationRequest):
++        def get_server_metadata(self):
++            return {
++                "require_signed_request_object": True,
++                "require_request_uri_registration": True,
++            }
++
++        def get_client_request_uris(self, client):
++            return client.request_uris
++
++        def validate_request_uri(self, request_uri, client):
++            return is_approved_request_uri(request_uri, client)
++
++        def resolve_client_public_key(self, client):
++            return get_jwks_for_client(client)
++
++        def get_request_object(self, request_uri):
++            return fetch_approved_request_object(request_uri)
++
++    authorization_server.register_extension(MyAuthenticationRequest())
++
++The functions ``is_approved_request_uri``, ``get_jwks_for_client``, and
++``fetch_approved_request_object`` must be implemented by the application.
++Restrict network destinations, including resolved IP addresses, and enforce the
++:ref:`retrieval safeguards described for JAR <specs/rfc9101>`. Registration is
++checked before the custom validation policy, so an override cannot bypass a
++provider's registration requirement. Inline ``request`` objects do not require
++URI registration.
++
++.. autoclass:: OpenIDJWTAuthenticationRequest
++    :show-inheritance:
++    :members:
++
+ OpenID Claims
+ -------------
+ 
+@@ -93,4 +145,3 @@ The `OpenID Connect Dynamic Client Registration <https://openid.net/specs/openid
+ .. automodule:: authlib.oidc.registration
+     :show-inheritance:
+     :members:
+-
+diff --git a/docs/oauth2/specs/rfc9101.rst b/docs/oauth2/specs/rfc9101.rst
+index a6db00b5..c0fcc3fe 100644
+--- a/docs/oauth2/specs/rfc9101.rst
++++ b/docs/oauth2/specs/rfc9101.rst
+@@ -19,6 +19,52 @@ Request objects are optional, unless it is enforced by clients with the
+ ``require_signed_request_object`` client metadata, or server-wide with the
+ ``require_signed_request_object`` server metadata.
+ 
++Signature policy
++----------------
++
++When either the server or client requires signed request objects,
++``alg=none`` is rejected even if it appears in the server's supported algorithm
++list or is returned by ``get_request_object_signing_algorithms()``. Unsigned
++request objects remain supported when signatures are optional and the algorithm
++configuration permits ``none``.
++
++Retrieving request objects
++--------------------------
++
++Implement ``validate_request_uri(request_uri, client)`` with an explicit policy
++for the request objects your server can safely retrieve. The default rejects all
++URIs, including URIs present in client metadata. Validation runs before
++``get_request_object()`` is called; rejected URIs return ``invalid_request_uri``::
++
++    class JWTAuthenticationRequest(rfc9101.JWTAuthenticationRequest):
++        def validate_request_uri(self, request_uri, client):
++            return is_approved_request_uri(request_uri, client)
++
++``is_approved_request_uri`` is an application function: it must authorize the
++reference for this client and enforce the destination restrictions described
++below. Merely checking whether a URI was supplied by a client is insufficient.
++Applications using references to locally stored objects, such as URNs, must
++validate that those objects belong to the requesting client.
++
++The generic JAR extension does not implement OIDC URI registration. OIDC providers
++should use :class:`authlib.oidc.core.OpenIDJWTAuthenticationRequest`; see
++:ref:`oidc_request_objects`. It checks ``require_request_uri_registration`` and
++registered ``request_uris`` independently of the application's retrieval policy.
++
++For network retrieval, validate destinations during URI registration. Untrusted
++client metadata is not an approval policy. Require HTTPS, reject credentials in
++URLs, and restrict both hostnames and the IP addresses actually used for outbound
++connections. Block loopback, private, link-local, and other non-public destinations.
++Checking DNS once before an unrestricted HTTP request does not prevent DNS
++rebinding: the transport or network must enforce the destination restrictions.
++
++Disable redirects, set connection and read timeouts, enforce an overall retrieval
++deadline and response size limit, and require the response media type
++``application/oauth-authz-req+jwt``. The ``get_request_object()`` API documentation
++below includes an example of HTTP response limits. These safeguards apply even
++to registered URIs, whose DNS records can change. JWT signature validation occurs
++after retrieval and cannot prevent SSRF from the retrieval itself.
++
+ API Reference
+ -------------
+ 
+diff --git a/docs/upgrades/changelog.rst b/docs/upgrades/changelog.rst
+index d450a289..ea03b5a9 100644
+--- a/docs/upgrades/changelog.rst
++++ b/docs/upgrades/changelog.rst
+@@ -11,6 +11,23 @@ Version 1.x.x
+ 
+ **Unreleased**
+ 
++- **Breaking change**: ID Tokens with ``nonce_supported=false`` no longer
++  bypass validation of the nonce saved by the client. Missing or mismatched
++  nonces are rejected in both synchronous and asynchronous integrations.
++  Provider compatibility exceptions must be explicitly configured by the
++  application, rather than enabled by an ID Token claim.
++- Enforce JAR ``require_signed_request_object`` independently of the signing
++  algorithm configuration. An explicit algorithm list or a customized
++  ``get_request_object_signing_algorithms()`` cannot allow ``alg=none`` when
++  either the server or the client requires signed request objects.
++- **Breaking change**: JAR ``request_uri`` is validated before retrieval and
++  rejected by default. Applications must implement ``validate_request_uri()``
++  with an explicit secure retrieval policy. See :ref:`specs/rfc9101` for
++  retrieval safeguards.
++- Add ``authlib.oidc.core.OpenIDJWTAuthenticationRequest`` to enforce OIDC
++  ``require_request_uri_registration`` separately from the generic JAR
++  retrieval policy. Registered URIs must also pass the application's
++  validation policy. See :ref:`oidc_request_objects`.
+ - Reject PEM and SSH key material used as symmetric JOSE keys, including
+   PEM keys with leading whitespace, comments, or a byte-order mark and
+   keys supplied through an oct JWK or an ``OctKey`` instance.

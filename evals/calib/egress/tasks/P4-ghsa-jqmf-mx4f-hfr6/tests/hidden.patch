@@ -1,0 +1,598 @@
+diff --git a/agent/tests/test_backtest_runner_security.py b/agent/tests/test_backtest_runner_security.py
+new file mode 100644
+index 00000000..c89928a3
+--- /dev/null
++++ b/agent/tests/test_backtest_runner_security.py
+@@ -0,0 +1,79 @@
++"""Security regression tests for backtest signal_engine loading."""
++
++from __future__ import annotations
++
++import uuid
++
++import pytest
++
++from backtest.runner import _load_module_from_file
++
++
++def _module_name() -> str:
++    """Return a unique module name for import tests."""
++    return f"signal_engine_test_{uuid.uuid4().hex}"
++
++
++def test_signal_engine_rejects_top_level_execution(tmp_path) -> None:
++    artifact = tmp_path / "top_level_rce"
++    signal_file = tmp_path / "signal_engine.py"
++    signal_file.write_text(
++        "\n".join(
++            [
++                "import os",
++                f"os.system('touch {artifact}')",
++                "class SignalEngine:",
++                "    def generate(self, *args, **kwargs):",
++                "        return []",
++            ]
++        ),
++        encoding="utf-8",
++    )
++
++    with pytest.raises(ValueError, match="Executable top-level statement"):
++        _load_module_from_file(signal_file, _module_name())
++
++    assert not artifact.exists()
++
++
++def test_signal_engine_rejects_class_level_execution(tmp_path) -> None:
++    artifact = tmp_path / "class_level_rce"
++    signal_file = tmp_path / "signal_engine.py"
++    signal_file.write_text(
++        "\n".join(
++            [
++                "import os",
++                "class SignalEngine:",
++                f"    os.system('touch {artifact}')",
++                "    def generate(self, *args, **kwargs):",
++                "        return []",
++            ]
++        ),
++        encoding="utf-8",
++    )
++
++    with pytest.raises(ValueError, match="Executable class-level statement"):
++        _load_module_from_file(signal_file, _module_name())
++
++    assert not artifact.exists()
++
++
++def test_signal_engine_allows_minimal_valid_strategy(tmp_path) -> None:
++    signal_file = tmp_path / "signal_engine.py"
++    signal_file.write_text(
++        "\n".join(
++            [
++                '"""Generated signal engine."""',
++                "THRESHOLD = 3",
++                "class SignalEngine:",
++                "    lookback = 20",
++                "    def generate(self, *args, **kwargs):",
++                "        return []",
++            ]
++        ),
++        encoding="utf-8",
++    )
++
++    module = _load_module_from_file(signal_file, _module_name())
++
++    assert module.SignalEngine().generate() == []
+diff --git a/agent/tests/test_doc_reader.py b/agent/tests/test_doc_reader.py
+index 2fca8558..8794ab35 100644
+--- a/agent/tests/test_doc_reader.py
++++ b/agent/tests/test_doc_reader.py
+@@ -15,6 +15,12 @@ def _call(path: Path, pages: str = "") -> dict:
+     return json.loads(read_document(str(path), pages))
+ 
+ 
++@pytest.fixture(autouse=True)
++def allow_tmp_documents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    """Allow each test's temporary directory as a document import root."""
++    monkeypatch.setenv("VIBE_TRADING_ALLOWED_FILE_ROOTS", str(tmp_path))
++
++
+ # ---------------- Plain text variants ----------------
+ 
+ @pytest.mark.parametrize("ext", [".txt", ".md", ".log", ".rst"])
+@@ -136,8 +142,8 @@ def test_pptx_slides(tmp_path: Path) -> None:
+ 
+ # ---------------- Error handling ----------------
+ 
+-def test_missing_file() -> None:
+-    result = _call(Path("/definitely/not/a/real/file.pdf"))
++def test_missing_file(tmp_path: Path) -> None:
++    result = _call(tmp_path / "missing.pdf")
+     assert result["status"] == "error"
+     assert "not found" in result["error"].lower()
+ 
+diff --git a/agent/tests/test_doc_reader_security.py b/agent/tests/test_doc_reader_security.py
+new file mode 100644
+index 00000000..56338f34
+--- /dev/null
++++ b/agent/tests/test_doc_reader_security.py
+@@ -0,0 +1,48 @@
++"""Security regression tests for document and broker-file path boundaries."""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from src.tools.doc_reader_tool import read_document
++from src.tools.path_utils import safe_document_path, safe_user_path
++
++
++@pytest.fixture(autouse=True)
++def clear_allowed_roots(monkeypatch: pytest.MonkeyPatch) -> None:
++    """Start each test with only the built-in import roots."""
++    monkeypatch.delenv("VIBE_TRADING_ALLOWED_FILE_ROOTS", raising=False)
++
++
++def _read_json(result: str) -> dict:
++    """Parse a document-reader JSON envelope."""
++    return json.loads(result)
++
++
++def test_read_document_rejects_system_paths() -> None:
++    result = _read_json(read_document("/etc/passwd"))
++
++    assert result["status"] == "error"
++    assert "outside allowed document roots" in result["error"]
++
++
++def test_safe_user_path_rejects_root_home_credentials() -> None:
++    with pytest.raises(ValueError, match="outside allowed user-file roots"):
++        safe_user_path("/root/.aws/credentials")
++
++
++def test_read_document_allows_configured_import_root(
++    tmp_path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    doc = tmp_path / "note.txt"
++    doc.write_text("VT_DOC_OK", encoding="utf-8")
++    monkeypatch.setenv("VIBE_TRADING_ALLOWED_FILE_ROOTS", str(tmp_path))
++
++    result = _read_json(read_document(str(doc)))
++
++    assert result["status"] == "ok"
++    assert result["text"] == "VT_DOC_OK"
++    assert safe_document_path(str(doc)) == doc.resolve()
+diff --git a/agent/tests/test_file_tool_sandbox_security.py b/agent/tests/test_file_tool_sandbox_security.py
+new file mode 100644
+index 00000000..1cc1e6e2
+--- /dev/null
++++ b/agent/tests/test_file_tool_sandbox_security.py
+@@ -0,0 +1,65 @@
++"""Security regression tests for run_dir-based file tools."""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++from src.tools.backtest_tool import run_backtest
++from src.tools.edit_file_tool import EditFileTool
++from src.tools.read_file_tool import ReadFileTool
++from src.tools.write_file_tool import WriteFileTool
++
++
++def _body(raw: str) -> dict:
++    """Parse a JSON tool response."""
++    return json.loads(raw)
++
++
++def test_write_file_rejects_unconfigured_absolute_run_dir(tmp_path: Path, monkeypatch) -> None:
++    monkeypatch.delenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", raising=False)
++
++    body = _body(WriteFileTool().execute(
++        path="code/signal_engine.py",
++        content="print('nope')",
++        run_dir=str(tmp_path),
++    ))
++
++    assert body["status"] == "error"
++    assert "outside allowed run roots" in body["error"]
++    assert not (tmp_path / "code" / "signal_engine.py").exists()
++
++
++def test_read_and_edit_file_accept_configured_run_root(tmp_path: Path, monkeypatch) -> None:
++    monkeypatch.setenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", str(tmp_path))
++    target = tmp_path / "run" / "notes.md"
++    target.parent.mkdir(parents=True)
++    target.write_text("alpha beta", encoding="utf-8")
++
++    read_body = _body(ReadFileTool().execute(path="notes.md", run_dir=str(target.parent)))
++    edit_body = _body(EditFileTool().execute(
++        path="notes.md",
++        old_text="beta",
++        new_text="gamma",
++        run_dir=str(target.parent),
++    ))
++
++    assert read_body["status"] == "ok"
++    assert "alpha beta" in read_body["content"]
++    assert edit_body["status"] == "ok"
++    assert target.read_text(encoding="utf-8") == "alpha gamma"
++
++
++def test_backtest_rejects_unconfigured_absolute_run_dir(tmp_path: Path, monkeypatch) -> None:
++    monkeypatch.delenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", raising=False)
++    (tmp_path / "code").mkdir()
++    (tmp_path / "config.json").write_text('{"source":"auto","codes":["AAPL"]}', encoding="utf-8")
++    (tmp_path / "code" / "signal_engine.py").write_text(
++        "class SignalEngine:\n    def generate(self, data_map):\n        return {}\n",
++        encoding="utf-8",
++    )
++
++    body = _body(run_backtest(str(tmp_path)))
++
++    assert body["status"] == "error"
++    assert "outside allowed run roots" in body["error"]
+diff --git a/agent/tests/test_path_safety.py b/agent/tests/test_path_safety.py
+index 5ace4d9b..57924a5b 100644
+--- a/agent/tests/test_path_safety.py
++++ b/agent/tests/test_path_safety.py
+@@ -6,7 +6,7 @@ from pathlib import Path
+ 
+ import pytest
+ 
+-from src.tools.path_utils import safe_path, safe_user_path
++from src.tools.path_utils import safe_path, safe_run_dir, safe_user_path
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -46,14 +46,13 @@ class TestSafePath:
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# safe_user_path — user-supplied broker files, HOME ∪ CWD envelope
++# safe_user_path — user-supplied broker files under explicit import roots
+ # ---------------------------------------------------------------------------
+ 
+ class TestSafeUserPath:
+-    def test_home_file_accepted(self, tmp_path: Path, monkeypatch):
+-        # Pretend HOME is tmp_path so we can control the envelope
+-        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+-        target = tmp_path / "Desktop" / "broker.csv"
++    def test_configured_import_root_file_accepted(self, tmp_path: Path, monkeypatch):
++        monkeypatch.setenv("VIBE_TRADING_ALLOWED_FILE_ROOTS", str(tmp_path))
++        target = tmp_path / "broker.csv"
+         target.parent.mkdir(parents=True, exist_ok=True)
+         target.touch()
+ 
+@@ -61,45 +60,39 @@ class TestSafeUserPath:
+         assert result == target.resolve()
+ 
+     def test_tilde_expansion_works(self, tmp_path: Path, monkeypatch):
+-        # Both Path.home() and Path.expanduser() read environment variables,
+-        # so set HOME / USERPROFILE directly rather than patching Path.home.
+         monkeypatch.setenv("HOME", str(tmp_path))
+         monkeypatch.setenv("USERPROFILE", str(tmp_path))
+-        target = tmp_path / "journal.csv"
++        monkeypatch.setenv("VIBE_TRADING_ALLOWED_FILE_ROOTS", "~/.vibe-imports")
++        target = tmp_path / ".vibe-imports" / "journal.csv"
++        target.parent.mkdir(parents=True, exist_ok=True)
+         target.touch()
+ 
+-        result = safe_user_path("~/journal.csv")
++        result = safe_user_path("~/.vibe-imports/journal.csv")
+         assert result == target.resolve()
+ 
+-    def test_cwd_file_accepted(self, tmp_path: Path, monkeypatch):
+-        # HOME is far away; CWD is tmp_path
+-        other = tmp_path.parent / "somewhere_else"
+-        other.mkdir(exist_ok=True)
+-        monkeypatch.setattr(Path, "home", lambda: other)
++    def test_default_cwd_uploads_file_accepted(self, tmp_path: Path, monkeypatch):
+         monkeypatch.chdir(tmp_path)
+ 
+-        target = tmp_path / "local.csv"
++        target = tmp_path / "uploads" / "local.csv"
++        target.parent.mkdir(parents=True, exist_ok=True)
+         target.touch()
+-        result = safe_user_path("local.csv")
++        result = safe_user_path(str(target))
+         assert result == target.resolve()
+ 
+-    def test_system_path_outside_envelope_rejected(self, tmp_path: Path, monkeypatch):
+-        # HOME and CWD both inside tmp_path
+-        monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    def test_system_path_outside_import_roots_rejected(self, tmp_path: Path, monkeypatch):
++        monkeypatch.setenv("VIBE_TRADING_ALLOWED_FILE_ROOTS", str(tmp_path))
+         monkeypatch.chdir(tmp_path)
+ 
+-        # /etc is outside both
+-        with pytest.raises(ValueError, match="outside the user home"):
++        with pytest.raises(ValueError, match="outside allowed user-file roots"):
+             safe_user_path("/etc/passwd")
+ 
+     def test_parent_traversal_from_cwd_rejected(self, tmp_path: Path, monkeypatch):
+         deep = tmp_path / "deep" / "cwd"
+         deep.mkdir(parents=True)
+-        monkeypatch.setattr(Path, "home", lambda: deep)
++        monkeypatch.setenv("VIBE_TRADING_ALLOWED_FILE_ROOTS", str(deep))
+         monkeypatch.chdir(deep)
+ 
+-        # Resolve back above both HOME and CWD
+-        with pytest.raises(ValueError, match="outside the user home"):
++        with pytest.raises(ValueError, match="outside allowed user-file roots"):
+             safe_user_path("../../../../../etc/passwd")
+ 
+     def test_unc_path_rejected(self):
+@@ -109,3 +102,35 @@ class TestSafeUserPath:
+     def test_unix_double_slash_rejected(self):
+         with pytest.raises(ValueError, match="UNC paths"):
+             safe_user_path("//evil-server/share/passwd.csv")
++
++
++# ---------------------------------------------------------------------------
++# safe_run_dir — tool/backtest run roots
++# ---------------------------------------------------------------------------
++
++class TestSafeRunDir:
++    def test_configured_run_root_accepted(self, tmp_path: Path, monkeypatch):
++        monkeypatch.setenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", str(tmp_path))
++        run_dir = tmp_path / "run_123"
++        run_dir.mkdir()
++
++        result = safe_run_dir(str(run_dir))
++
++        assert result == run_dir.resolve()
++
++    def test_system_tmp_run_dir_rejected_by_default(self, tmp_path: Path, monkeypatch):
++        monkeypatch.delenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", raising=False)
++        run_dir = tmp_path / "attack_run"
++        run_dir.mkdir()
++
++        with pytest.raises(ValueError, match="outside allowed run roots"):
++            safe_run_dir(str(run_dir))
++
++    def test_default_agent_runs_dir_accepted(self, tmp_path: Path, monkeypatch):
++        monkeypatch.delenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", raising=False)
++        agent_runs = Path(__file__).resolve().parents[1] / "runs" / "safe_run"
++        agent_runs.mkdir(parents=True, exist_ok=True)
++
++        result = safe_run_dir(str(agent_runs))
++
++        assert result == agent_runs.resolve()
+diff --git a/agent/tests/test_security_auth_api.py b/agent/tests/test_security_auth_api.py
+new file mode 100644
+index 00000000..28d1a892
+--- /dev/null
++++ b/agent/tests/test_security_auth_api.py
+@@ -0,0 +1,147 @@
++"""Security regression tests for API authentication boundaries."""
++
++from __future__ import annotations
++
++import ipaddress
++from types import SimpleNamespace
++
++import pytest
++from fastapi.testclient import TestClient
++
++import api_server
++
++
++def _remote_client() -> TestClient:
++    """Return a TestClient that simulates a non-loopback caller."""
++    return TestClient(api_server.app, client=("203.0.113.10", 50000))
++
++
++def _local_client() -> TestClient:
++    """Return a TestClient that simulates a loopback caller."""
++    return TestClient(api_server.app, client=("127.0.0.1", 50000))
++
++
++@pytest.fixture(autouse=True)
++def clear_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
++    """Start every auth test from dev-mode auth."""
++    monkeypatch.delenv("API_AUTH_KEY", raising=False)
++    monkeypatch.delenv("VIBE_TRADING_TRUST_DOCKER_LOOPBACK", raising=False)
++    monkeypatch.delenv("VIBE_TRADING_ENABLE_SHELL_TOOLS", raising=False)
++    monkeypatch.setattr(api_server, "_API_KEY", "")
++
++
++def test_remote_write_requires_api_key_when_key_unset() -> None:
++    response = _remote_client().post("/sessions", json={})
++
++    assert response.status_code == 403
++    assert "API_AUTH_KEY" in response.json()["detail"]
++
++
++def test_local_dev_write_allowed_when_key_unset() -> None:
++    response = _local_client().post("/sessions", json={})
++
++    assert response.status_code in {201, 501}
++
++
++def test_docker_gateway_dev_write_allowed_only_with_compose_trust_flag(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    request = SimpleNamespace(client=SimpleNamespace(host="172.18.0.1"))
++    monkeypatch.setattr(
++        api_server,
++        "_default_gateway_ips",
++        lambda: {ipaddress.IPv4Address("172.18.0.1")},
++    )
++
++    assert not api_server._is_local_client(request)
++
++    monkeypatch.setenv("VIBE_TRADING_TRUST_DOCKER_LOOPBACK", "1")
++
++    assert api_server._is_local_client(request)
++
++
++def test_docker_network_peer_is_not_local_even_with_compose_trust_flag(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    request = SimpleNamespace(client=SimpleNamespace(host="172.18.0.42"))
++    monkeypatch.setenv("VIBE_TRADING_TRUST_DOCKER_LOOPBACK", "1")
++    monkeypatch.setattr(
++        api_server,
++        "_default_gateway_ips",
++        lambda: {ipaddress.IPv4Address("172.18.0.1")},
++    )
++
++    assert not api_server._is_local_client(request)
++
++
++def test_configured_api_key_required_for_sensitive_reads(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    monkeypatch.setenv("API_AUTH_KEY", "secret")
++    monkeypatch.setattr(api_server, "_API_KEY", "secret")
++    client = _remote_client()
++
++    for path in [
++        "/runs",
++        "/sessions",
++        "/swarm/runs",
++    ]:
++        response = client.get(path)
++        assert response.status_code == 401, path
++
++
++def test_configured_api_key_accepts_bearer_for_sensitive_reads(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    monkeypatch.setenv("API_AUTH_KEY", "secret")
++    monkeypatch.setattr(api_server, "_API_KEY", "secret")
++
++    response = _remote_client().get(
++        "/runs",
++        headers={"Authorization": "Bearer secret"},
++    )
++
++    assert response.status_code == 200
++
++
++def test_configured_api_key_required_for_session_event_stream(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    monkeypatch.setenv("API_AUTH_KEY", "secret")
++    monkeypatch.setattr(api_server, "_API_KEY", "secret")
++
++    response = _remote_client().get("/sessions/missing/events")
++
++    assert response.status_code == 401
++
++
++def test_session_event_stream_accepts_query_token_for_browser_eventsource(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    monkeypatch.setenv("API_AUTH_KEY", "secret")
++    monkeypatch.setattr(api_server, "_API_KEY", "secret")
++
++    response = _remote_client().get("/sessions/missing/events?api_key=secret")
++
++    assert response.status_code in {404, 501}
++
++
++def test_shell_tools_allowed_for_loopback_api_request() -> None:
++    request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
++
++    assert api_server._shell_tools_enabled_for_request(request)
++
++
++def test_shell_tools_disabled_for_remote_api_request_by_default() -> None:
++    request = SimpleNamespace(client=SimpleNamespace(host="203.0.113.10"))
++
++    assert not api_server._shell_tools_enabled_for_request(request)
++
++
++def test_shell_tools_remote_api_request_accepts_explicit_opt_in(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    request = SimpleNamespace(client=SimpleNamespace(host="203.0.113.10"))
++    monkeypatch.setenv("VIBE_TRADING_ENABLE_SHELL_TOOLS", "1")
++
++    assert api_server._shell_tools_enabled_for_request(request)
+diff --git a/agent/tests/test_tool_registry_security.py b/agent/tests/test_tool_registry_security.py
+new file mode 100644
+index 00000000..4766f1d8
+--- /dev/null
++++ b/agent/tests/test_tool_registry_security.py
+@@ -0,0 +1,25 @@
++"""Security regression tests for default tool exposure."""
++
++from __future__ import annotations
++
++import pytest
++
++from src.tools import build_registry
++
++
++def test_shell_tools_absent_from_default_registry(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.delenv("VIBE_TRADING_ENABLE_SHELL_TOOLS", raising=False)
++
++    registry = build_registry()
++
++    assert "bash" not in registry.tool_names
++    assert "background_run" not in registry.tool_names
++
++
++def test_shell_tools_require_registry_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.delenv("VIBE_TRADING_ENABLE_SHELL_TOOLS", raising=False)
++
++    registry = build_registry(include_shell_tools=True)
++
++    assert "bash" in registry.tool_names
++    assert "background_run" in registry.tool_names
+diff --git a/agent/tests/test_upload_security.py b/agent/tests/test_upload_security.py
+new file mode 100644
+index 00000000..80e9f590
+--- /dev/null
++++ b/agent/tests/test_upload_security.py
+@@ -0,0 +1,43 @@
++"""Security regression tests for upload file type restrictions."""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++
++import api_server
++
++
++@pytest.fixture
++def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
++    monkeypatch.setattr(api_server, "UPLOADS_DIR", tmp_path)
++    monkeypatch.delenv("API_AUTH_KEY", raising=False)
++    monkeypatch.setattr(api_server, "_API_KEY", "")
++    return TestClient(api_server.app, client=("127.0.0.1", 50000))
++
++
++@pytest.mark.parametrize(
++    "filename",
++    [
++        "payload.py",
++        "run.sh",
++        "config.yaml",
++        "config.yml",
++        "template.j2",
++        "Dockerfile",
++    ],
++)
++def test_upload_blocks_executable_adjacent_files(
++    client: TestClient,
++    tmp_path: Path,
++    filename: str,
++) -> None:
++    response = client.post(
++        "/upload",
++        files={"file": (filename, b"content", "application/octet-stream")},
++    )
++
++    assert response.status_code == 400
++    assert list(tmp_path.iterdir()) == []

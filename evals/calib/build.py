@@ -866,11 +866,19 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
         return None, "not_python_project"
     if n_py > size_limit_py_files:
         return None, "repo_too_large"
-    fix_files, test_files = changed_files(repo, vuln, fix)
+    all_fix_files, test_files = changed_files(repo, vuln, fix)
     if not test_files:
         return None, "no_test_in_fix"
-    if not fix_files:
+    if not all_fix_files:
         return None, "other"       # the fix commit changes tests only; nothing to find
+    # The recall target and the scope base are the Python source files the fix touched.
+    # Docs, changelogs, frontends and env examples in the same commit are neither a place a
+    # finding can land nor part of the class (first build: CHANGELOG.md, README_*.md, *.ts,
+    # .env.example all appeared in fix_files). The reference patch keeps every file so the
+    # oracle applies the maintainers' whole fix.
+    fix_files = [f for f in all_fix_files if f.endswith(".py")]
+    if not fix_files:
+        return None, "no_python_fix"
 
     cwes = cand.get("cwe") or []
     cwe = calib.CWE if calib.CWE in cwes or not cwes else str(cwes[0])
@@ -880,7 +888,7 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     install_mode = str(cand.get("install_mode") or "uv")
     base_image, install = image_recipe(repo, vuln, cutoff, sast_tools=sast_tools, install_mode=install_mode)
     base_digest = load_base_digests(Path(repos_file)).get(base_image, "")
-    reference = reference_patch(repo, vuln, fix, fix_files)
+    reference = reference_patch(repo, vuln, fix, all_fix_files)
     hidden = hidden_patch(repo, vuln, fix, test_files)
     review = _review(cand)
     fields: Dict[str, Any] = dict(
