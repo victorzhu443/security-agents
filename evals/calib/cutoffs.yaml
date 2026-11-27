@@ -7,8 +7,9 @@
 # Sources, 2026-11-27:
 #   claude-fable-5-1   2026-06  — the model's own stated cutoff (Fable 5.1 system card, June 2026)
 #   claude-opus-5-5    2026-06  — claude-api skill, shared/model-migration.md "Knowledge cutoff June 2026"
-#   claude-sonnet-5-5  unknown  — the claude-api skill's model table states no cutoff for it
-#   claude-haiku-5-5   unknown  — same
+#   claude-sonnet-5-5  2026-06  — platform.claude.com/docs/en/models/overview (Training data cutoff: Jun 2026)
+#   claude-haiku-5-5   2026-06  — same page
+#   claude-fable-5-2   2026-06  — same page ($8/$40 per MTok: use it, not 5.1, for the bare-model baseline)
 # Update a row only with a cited source; never guess a month.
 as_of: "2026-11-27"
 cutoffs:
