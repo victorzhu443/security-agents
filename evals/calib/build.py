@@ -97,7 +97,7 @@ PY_RELEASES = {(3, 8): "2019-10-14", (3, 9): "2020-10-05", (3, 10): "2021-10-04"
 __all__ = ["resolve_commits", "changed_files", "detect_library", "hidden_patch", "reference_patch",
            "fix_test_argv", "suite_test_argv", "python_requires", "image_recipe", "dockerfile",
            "task_toml", "instruction_text", "build_task", "build_all", "write_tasks_jsonl",
-           "load_calib_repos", "load_base_digests", "is_test_path", "parse_hunks", "commit_date",
+           "load_calib_repos", "load_base_digests", "write_base_digests", "is_test_path", "parse_hunks", "commit_date",
            "verifier_vendored", "needs_archive_apt", "task_record", "write_task_dir"]
 
 
@@ -761,6 +761,22 @@ def load_base_digests(path: Path = CALIB_REPOS_FILE) -> Dict[str, str]:
         return {}
     data = yaml.safe_load(path.read_text()) or {}
     return {str(k): str(v) for k, v in (data.get("base_digests") or {}).items() if v}
+
+
+def write_base_digests(digests: Dict[str, str], path: Path = CALIB_REPOS_FILE) -> Path:
+    """Merge `{tag: sha256 digest}` into repos.yaml's `base_digests` (the W-B hook `calib-build
+    --resolve-digests` hands its `docker manifest inspect` results to). Existing repo entries are
+    kept; a tag already recorded is overwritten only by a non-empty digest. Returns the path."""
+    path = Path(path)
+    data = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+    table = dict(data.get("base_digests") or {})
+    for tag, digest in digests.items():
+        if digest:
+            table[str(tag)] = str(digest)
+    out: Dict[str, Any] = {"base_digests": dict(sorted(table.items())), "repos": dict(data.get("repos") or {})}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(out, sort_keys=False))
+    return path
 
 
 def _append_calib_repo(path: Path, task: Task, base_image: str, install: Sequence[str]) -> None:

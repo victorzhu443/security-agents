@@ -681,3 +681,14 @@ def test_fix_files_are_python_sources_only_but_reference_keeps_all(tmp_path, mon
     assert py == ["pkg/handlers.py"]
     B.reference_patch(None, "v", "f", all_fix)
     assert captured["ref_files"] == ["CHANGELOG.md", "pkg/handlers.py", "web/app.ts"]
+
+
+def test_write_base_digests_merges_and_keeps_repos(tmp_path):
+    from evals.calib import build as B
+    p = tmp_path / "repos.yaml"
+    p.write_text("base_digests: {}\nrepos:\n  P4-x:\n    url: https://github.com/a/b\n    commit: " + "0" * 40 + "\n")
+    B.write_base_digests({"python:3.12-slim": "sha256:aaa", "python:3.11-slim": ""}, p)
+    B.write_base_digests({"python:3.11-slim": "sha256:bbb"}, p)
+    assert B.load_base_digests(p) == {"python:3.11-slim": "sha256:bbb", "python:3.12-slim": "sha256:aaa"}
+    import yaml as _y
+    assert "P4-x" in (_y.safe_load(p.read_text())["repos"])   # repo entries survive the merge untouched
