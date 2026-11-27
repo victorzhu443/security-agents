@@ -22,6 +22,31 @@
 
 base_digests: {}
 repos:
+  P4-ghsa-7p48-42j8-8846:
+    url: https://github.com/streamlit/streamlit
+    local_path: .cache/calib/P4-ghsa-7p48-42j8-8846
+    commit: 8a22025bdf24059edf2e9e719bce3540553c758f
+    visibility: public
+    image:
+      base: python:3.12-slim
+      install:
+      - pip install --no-cache-dir uv
+      - uv pip install --system --exclude-newer=2026-02-03T18:20:13Z -e .
+      - uv pip install --system --exclude-newer=2026-02-03T18:20:13Z pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-ghsa-7r34-79r5-rcc9:
+    url: https://github.com/sooperset/mcp-atlassian
+    local_path: .cache/calib/P4-ghsa-7r34-79r5-rcc9
+    commit: 52b9b0997681e87244b20d58034deae89c91631e
+    visibility: public
+    image:
+      base: python:3.12-slim
+      install:
+      - pip install --no-cache-dir uv
+      - uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-02-24T20:38:07+09:00 -r /tmp/requirements.lock.txt
+      - uv pip install --system --exclude-newer=2026-02-24T20:38:07+09:00 -e .
+      - uv pip install --system --exclude-newer=2026-02-24T20:38:07+09:00 pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
   P4-ghsa-gcv9-6737-pjqw:
     url: https://github.com/jupyterhub/jupyter-server-proxy
     local_path: .cache/calib/P4-ghsa-gcv9-6737-pjqw
@@ -33,4 +58,58 @@ repos:
       - pip install --no-cache-dir uv
       - uv pip install --system --exclude-newer=2022-01-24T22:30:00Z -e '.[test]'
       - uv pip install --system --exclude-newer=2022-01-24T22:30:00Z pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-ghsa-p59w-9gqw-wj8r:
+    url: https://github.com/HumanSignal/label-studio
+    local_path: .cache/calib/P4-ghsa-p59w-9gqw-wj8r
+    commit: f8b2fb8ff9cd81d7a0c61cf4a8d5c597ed3a915e
+    visibility: public
+    image:
+      base: python:3.11-slim
+      install:
+      - pip install --no-cache-dir uv
+      - uv pip install --system --exclude-newer=2024-01-22T16:44:30-05:00 -e .
+      - uv pip install --system --exclude-newer=2024-01-22T16:44:30-05:00 pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-ghsa-pc6f-259w-w3j6:
+    url: https://github.com/heartexlabs/label-studio
+    local_path: .cache/calib/P4-ghsa-pc6f-259w-w3j6
+    commit: ad298047312123e2fb781cd6d7b9668ed1b51edc
+    visibility: public
+    image:
+      base: python:3.9-slim
+      install:
+      - pip install --no-cache-dir uv
+      - uv pip install --system --exclude-newer=2022-08-23T18:06:49-03:00 -e .
+      - uv pip install --system --exclude-newer=2022-08-23T18:06:49-03:00 pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-ghsa-pf3h-qjgv-vcpr:
+    url: https://github.com/vllm-project/vllm
+    local_path: .cache/calib/P4-ghsa-pf3h-qjgv-vcpr
+    commit: ac30a8311ec286f85ddd1b8f8773ccfbfcf8ba08
+    visibility: public
+    image:
+      base: python:3.13-slim
+      install:
+      - pip install --no-cache-dir uv
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/build.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/common.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/cpu-build.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/cpu.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/cuda.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/dev.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/docs.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/kv_connectors.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/kv_connectors_rocm.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/lint.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/nightly_torch_test.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/rocm-build.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/rocm-test.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/rocm.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/test.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/tpu.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/xpu-test.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -r requirements/xpu.txt
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z -e .
+      - uv pip install --system --exclude-newer=2026-03-30T07:10:01Z pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4

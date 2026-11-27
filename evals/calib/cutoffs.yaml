@@ -13,6 +13,9 @@
 as_of: "2026-11-27"
 cutoffs:
   claude-fable-5-1: "2026-06"
+  claude-fable-5-2: "2026-06"
   claude-opus-5-5: "2026-06"
-  claude-sonnet-5-5: unknown
-  claude-haiku-5-5: unknown
+  claude-sonnet-5-5: "2026-06"
+  claude-haiku-5-5: "2026-06"
+# Source for all four current models: platform.claude.com/docs/en/models/overview, "Training data cutoff: Jun 2026"
+# (read 2026-11-27). Reliable knowledge cutoff is also Jun 2026. Pre/post bins use the month boundary.

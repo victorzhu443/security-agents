@@ -1,0 +1,507 @@
+diff --git a/lib/streamlit/components/v2/component_path_utils.py b/lib/streamlit/components/v2/component_path_utils.py
+index 73c1b7224d..221197a3b1 100644
+--- a/lib/streamlit/components/v2/component_path_utils.py
++++ b/lib/streamlit/components/v2/component_path_utils.py
+@@ -22,12 +22,12 @@ outside of a declared package root.
+ 
+ from __future__ import annotations
+ 
+-import os
+ from pathlib import Path
+ from typing import Final
+ 
+ from streamlit.errors import StreamlitComponentRegistryError
+ from streamlit.logger import get_logger
++from streamlit.path_security import is_unsafe_path_pattern
+ 
+ _LOGGER: Final = get_logger(__name__)
+ 
+@@ -132,7 +132,12 @@ class ComponentPathUtils:
+ 
+     @staticmethod
+     def _assert_relative_no_traversal(path: str, *, label: str) -> None:
+-        """Raise if ``path`` is absolute or contains ``..`` segments.
++        """Raise if ``path`` is absolute, contains traversal, or has unsafe patterns.
++
++        This method uses the shared ``is_unsafe_path_pattern`` function to ensure
++        consistent security checks across the codebase. The shared function also
++        checks for additional patterns like null bytes, forward-slash UNC paths,
++        and drive-relative paths (e.g., ``C:foo``).
+ 
+         Parameters
+         ----------
+@@ -141,34 +146,17 @@ class ComponentPathUtils:
+         label : str
+             Human-readable label used in error messages (e.g., "component paths").
+         """
+-        # Absolute path checks (POSIX, Windows drive-letter, UNC)
+-        is_windows_drive_abs = (
+-            len(path) >= 3
+-            and path[0].isalpha()
+-            and path[1] == ":"
+-            and path[2] in {"/", "\\"}
+-        )
+-        is_unc_abs = path.startswith("\\\\")
+-
+-        # Consider rooted backslash paths "\\dir" as absolute on Windows-like inputs
+-        is_rooted_backslash = path.startswith("\\") and not is_unc_abs
+-
+-        if (
+-            os.path.isabs(path)
+-            or is_windows_drive_abs
+-            or is_unc_abs
+-            or is_rooted_backslash
+-        ):
+-            raise StreamlitComponentRegistryError(
+-                f"Absolute paths are not allowed in {label}: {path}"
+-            )
+-
+-        # Segment-based traversal detection to avoid false positives (e.g. "file..js")
+-        normalized = path.replace("\\", "/")
+-        segments = [seg for seg in normalized.split("/") if seg != ""]
+-        if any(seg == ".." for seg in segments):
++        if is_unsafe_path_pattern(path):
++            # Determine appropriate error message based on pattern.
++            # Use segment-based check to avoid false positives like "file..js"
++            normalized = path.replace("\\", "/")
++            segments = [seg for seg in normalized.split("/") if seg]
++            if ".." in segments:
++                raise StreamlitComponentRegistryError(
++                    f"Path traversal attempts are not allowed in {label}: {path}"
++                )
+             raise StreamlitComponentRegistryError(
+-                f"Path traversal attempts are not allowed in {label}: {path}"
++                f"Unsafe paths are not allowed in {label}: {path}"
+             )
+ 
+     @staticmethod
+diff --git a/lib/streamlit/path_security.py b/lib/streamlit/path_security.py
+new file mode 100644
+index 0000000000..76d43fb7d9
+--- /dev/null
++++ b/lib/streamlit/path_security.py
+@@ -0,0 +1,98 @@
++# Copyright (c) Streamlit Inc. (2018-2022) Snowflake Inc. (2022-2026)
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Shared path security utilities for preventing path traversal and SSRF attacks.
++
++This module provides a centralized implementation for path validation that is
++used by multiple parts of the codebase. Having a single implementation ensures
++consistent security checks and avoids divergent behavior between components.
++
++Security Context
++----------------
++These checks are designed to run BEFORE any filesystem operations (like
++``os.path.realpath()``) to prevent Windows from triggering SMB connections
++to attacker-controlled servers when resolving UNC paths. This prevents
++SSRF attacks and NTLM hash disclosure.
++"""
++
++from __future__ import annotations
++
++import os
++import string
++
++
++def is_unsafe_path_pattern(path: str) -> bool:
++    r"""Return True if path contains UNC, absolute, drive, or traversal patterns.
++
++    This function checks for dangerous path patterns that could lead to:
++    - SSRF attacks via Windows UNC path resolution
++    - NTLM hash disclosure via SMB connections
++    - Path traversal outside intended directories
++    - Path truncation via null bytes
++
++    IMPORTANT: This check must run BEFORE any ``os.path.realpath()`` calls
++    to prevent Windows from triggering SMB connections to attacker-controlled
++    servers.
++
++    Parameters
++    ----------
++    path : str
++        The path string to validate.
++
++    Returns
++    -------
++    bool
++        True if the path contains unsafe patterns, False if it appears safe
++        for further processing.
++
++    Examples
++    --------
++    >>> is_unsafe_path_pattern("subdir/file.js")
++    False
++    >>> is_unsafe_path_pattern("\\\\server\\share")
++    True
++    >>> is_unsafe_path_pattern("../../../etc/passwd")
++    True
++    >>> is_unsafe_path_pattern("C:\\Windows\\system32")
++    True
++    """
++    # Null bytes can be used for path truncation attacks
++    if "\x00" in path:
++        return True
++
++    # UNC paths (Windows network shares, including \\?\ and \\.\ prefixes)
++    if path.startswith(("\\\\", "//")):
++        return True
++
++    # Windows drive paths (e.g. C:\, D:foo) - on Windows, os.path.realpath() on a
++    # drive path can trigger SMB connections if the drive is mapped to a network share.
++    # This enables SSRF attacks and NTLM hash disclosure. We reject all drive-qualified
++    # paths including drive-relative paths like "C:foo" which resolve against the current
++    # directory of that drive. Checked on all platforms for defense-in-depth and
++    # testability (CI runs on Linux).
++    if len(path) >= 2 and path[0] in string.ascii_letters and path[1] == ":":
++        return True
++
++    # Rooted backslash or forward slash (absolute paths)
++    if path.startswith(("\\", "/")):
++        return True
++
++    # Also check os.path.isabs for platform-specific absolute path detection
++    if os.path.isabs(path):
++        return True
++
++    # Path traversal - check segments after normalizing separators
++    normalized = path.replace("\\", "/")
++    segments = [seg for seg in normalized.split("/") if seg]
++    return ".." in segments
+diff --git a/lib/streamlit/web/server/app_static_file_handler.py b/lib/streamlit/web/server/app_static_file_handler.py
+index e12f2bb61c..59b6a614ae 100644
+--- a/lib/streamlit/web/server/app_static_file_handler.py
++++ b/lib/streamlit/web/server/app_static_file_handler.py
+@@ -21,6 +21,7 @@ from typing import Final
+ import tornado.web
+ 
+ from streamlit.logger import get_logger
++from streamlit.path_security import is_unsafe_path_pattern
+ 
+ _LOGGER: Final = get_logger(__name__)
+ 
+@@ -53,6 +54,14 @@ class AppStaticFileHandler(tornado.web.StaticFileHandler):
+     def initialize(self, path: str, default_filename: str | None = None) -> None:
+         super().initialize(path, default_filename)
+ 
++    @classmethod
++    def get_absolute_path(cls, root: str, path: str) -> str:
++        # SECURITY: Validate path pattern BEFORE any filesystem operations.
++        # See is_unsafe_path_pattern() docstring for details.
++        if is_unsafe_path_pattern(path):
++            raise tornado.web.HTTPError(400, "Bad Request")
++        return super().get_absolute_path(root, path)
++
+     def validate_absolute_path(self, root: str, absolute_path: str) -> str | None:
+         full_path = os.path.abspath(absolute_path)
+ 
+diff --git a/lib/streamlit/web/server/bidi_component_request_handler.py b/lib/streamlit/web/server/bidi_component_request_handler.py
+index e68f672ed5..05190c4772 100644
+--- a/lib/streamlit/web/server/bidi_component_request_handler.py
++++ b/lib/streamlit/web/server/bidi_component_request_handler.py
+@@ -77,8 +77,8 @@ class BidiComponentRequestHandler(tornado.web.RequestHandler):
+         Notes
+         -----
+         This method writes directly to the response and sets appropriate HTTP
+-        status codes on error (``404`` for missing components/files, ``403`` for
+-        forbidden paths).
++        status codes on error (``404`` for missing components/files, ``400`` for
++        unsafe paths).
+         """
+         parts = path.split("/")
+         component_name = parts[0]
+@@ -105,8 +105,8 @@ class BidiComponentRequestHandler(tornado.web.RequestHandler):
+             return
+         abspath = build_safe_abspath(component_path, filename)
+         if abspath is None:
+-            self.write("forbidden")
+-            self.set_status(403)
++            self.write("Bad Request")
++            self.set_status(400)
+             return
+ 
+         # If the resolved path is a directory, return 404 not found.
+diff --git a/lib/streamlit/web/server/component_file_utils.py b/lib/streamlit/web/server/component_file_utils.py
+index 4717501908..ad03b3bc12 100644
+--- a/lib/streamlit/web/server/component_file_utils.py
++++ b/lib/streamlit/web/server/component_file_utils.py
+@@ -27,15 +27,18 @@ import mimetypes
+ import os
+ from typing import Final
+ 
++from streamlit.path_security import is_unsafe_path_pattern
++
+ _OCTET_STREAM: Final[str] = "application/octet-stream"
+ 
+ 
+ def build_safe_abspath(component_root: str, relative_url_path: str) -> str | None:
+-    """Build an absolute path inside ``component_root`` if safe.
++    r"""Build an absolute path inside ``component_root`` if safe.
+ 
+-    The function joins ``relative_url_path`` with ``component_root`` and
+-    normalizes and resolves symlinks. If the resulting path escapes the
+-    component root, ``None`` is returned to indicate a forbidden traversal.
++    The function first validates that ``relative_url_path`` does not contain
++    dangerous patterns using :func:`~streamlit.path_security.is_unsafe_path_pattern`,
++    then joins it with ``component_root`` and resolves symlinks.
++    Returns ``None`` if the path is rejected by security checks or escapes the root.
+ 
+     Parameters
+     ----------
+@@ -43,13 +46,18 @@ def build_safe_abspath(component_root: str, relative_url_path: str) -> str | Non
+         Absolute path to the component's root directory.
+     relative_url_path : str
+         Relative URL path from the component root to the requested file.
++        Must be a simple relative path without dangerous patterns.
+ 
+     Returns
+     -------
+     str or None
+-        The resolved absolute path if it stays within ``component_root``;
+-        otherwise ``None`` when the path would traverse outside the root.
++        The resolved absolute path if it passes all validation and stays
++        within ``component_root``; otherwise ``None``.
+     """
++    # See is_unsafe_path_pattern() for security details.
++    if is_unsafe_path_pattern(relative_url_path):
++        return None
++
+     root_real = os.path.realpath(component_root)
+     candidate = os.path.normpath(os.path.join(root_real, relative_url_path))
+     candidate_real = os.path.realpath(candidate)
+diff --git a/lib/streamlit/web/server/component_request_handler.py b/lib/streamlit/web/server/component_request_handler.py
+index d0cb1beee7..8479617ee7 100644
+--- a/lib/streamlit/web/server/component_request_handler.py
++++ b/lib/streamlit/web/server/component_request_handler.py
+@@ -48,8 +48,8 @@ class ComponentRequestHandler(tornado.web.RequestHandler):
+         filename = "/".join(parts[1:])
+         abspath = build_safe_abspath(component_root, filename)
+         if abspath is None:
+-            self.write("forbidden")
+-            self.set_status(403)
++            self.write("Bad Request")
++            self.set_status(400)
+             return
+         try:
+             with open(abspath, "rb") as file:
+diff --git a/lib/streamlit/web/server/starlette/starlette_app.py b/lib/streamlit/web/server/starlette/starlette_app.py
+index 5e4c2eb561..51e4c9540c 100644
+--- a/lib/streamlit/web/server/starlette/starlette_app.py
++++ b/lib/streamlit/web/server/starlette/starlette_app.py
+@@ -140,7 +140,7 @@ def create_streamlit_middleware() -> list[Middleware]:
+     """Create the Streamlit-internal middleware stack.
+ 
+     This function creates the middleware required for Streamlit's core functionality
+-    including session management and GZip compression.
++    including path security, session management, and GZip compression.
+ 
+     Returns
+     -------
+@@ -153,9 +153,15 @@ def create_streamlit_middleware() -> list[Middleware]:
+     from streamlit.web.server.starlette.starlette_gzip_middleware import (
+         MediaAwareGZipMiddleware,
+     )
++    from streamlit.web.server.starlette.starlette_path_security_middleware import (
++        PathSecurityMiddleware,
++    )
+ 
+     middleware: list[Middleware] = []
+ 
++    # FIRST: Path security middleware to block dangerous paths before any other processing.
++    middleware.append(Middleware(PathSecurityMiddleware))
++
+     # Add session middleware
+     middleware.append(
+         Middleware(
+diff --git a/lib/streamlit/web/server/starlette/starlette_path_security_middleware.py b/lib/streamlit/web/server/starlette/starlette_path_security_middleware.py
+new file mode 100644
+index 0000000000..489bd46f78
+--- /dev/null
++++ b/lib/streamlit/web/server/starlette/starlette_path_security_middleware.py
+@@ -0,0 +1,97 @@
++# Copyright (c) Streamlit Inc. (2018-2022) Snowflake Inc. (2022-2026)
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Path security middleware for blocking unsafe path patterns.
++
++This middleware implements the "Swiss Cheese" defense model - it provides
++an additional layer of protection that catches dangerous path patterns even
++if individual route handlers forget to validate paths. This is especially
++important for preventing SSRF attacks via Windows UNC paths.
++
++Defense Layers
++--------------
++Layer 1 (this middleware): Catch-all for any route, including future routes
++Layer 2 (route handlers): Defense-in-depth via build_safe_abspath() and
++                          explicit is_unsafe_path_pattern() checks
++
++Each layer has potential "holes" (ways it could fail):
++- Middleware: Could be accidentally removed, misconfigured, or bypassed
++- Route handlers: Developer could forget to add checks to new routes
++
++By keeping both layers, an attack only succeeds if BOTH fail simultaneously.
++
++See Also
++--------
++streamlit.path_security : Core path validation functions used by this middleware
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++from starlette.responses import Response
++
++from streamlit.path_security import is_unsafe_path_pattern
++
++if TYPE_CHECKING:
++    from starlette.types import ASGIApp, Receive, Scope, Send
++
++
++class PathSecurityMiddleware:
++    """ASGI middleware that blocks requests with unsafe path patterns.
++
++    Implements Swiss Cheese defense - catches dangerous patterns even if
++    route handlers forget to validate paths. This prevents SSRF attacks
++    via Windows UNC paths and other path traversal vulnerabilities.
++
++    Parameters
++    ----------
++    app
++        The ASGI application to wrap.
++    """
++
++    def __init__(self, app: ASGIApp) -> None:
++        self.app = app
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        """Process incoming requests and block unsafe paths.
++
++        Only validates HTTP requests; WebSocket and lifespan scopes are
++        passed through without validation since they don't serve file content.
++        """
++        # Only validate HTTP requests (skip WebSocket, lifespan)
++        if scope["type"] != "http":
++            await self.app(scope, receive, send)
++            return
++
++        path = scope.get("path", "")
++
++        # SECURITY: Check for double-slash patterns BEFORE stripping slashes.
++        # UNC paths like "//server/share" would be normalized to "server/share"
++        # by lstrip("/"), making them look safe. We must reject these early.
++        if path.startswith(("//", "\\\\")):
++            response = Response(content="Bad Request", status_code=400)
++            await response(scope, receive, send)
++            return
++
++        # Strip leading slash to get the relative path for validation
++        relative_path = path.lstrip("/")
++
++        # Check if the path contains unsafe patterns
++        if relative_path and is_unsafe_path_pattern(relative_path):
++            response = Response(content="Bad Request", status_code=400)
++            await response(scope, receive, send)
++            return
++
++        await self.app(scope, receive, send)
+diff --git a/lib/streamlit/web/server/starlette/starlette_routes.py b/lib/streamlit/web/server/starlette/starlette_routes.py
+index 4b3ac9cc57..49e5fafd71 100644
+--- a/lib/streamlit/web/server/starlette/starlette_routes.py
++++ b/lib/streamlit/web/server/starlette/starlette_routes.py
+@@ -701,7 +701,8 @@ def create_component_routes(
+         # Use build_safe_abspath to properly resolve symlinks and prevent traversal
+         abspath = build_safe_abspath(component_root, filename)
+         if abspath is None:
+-            raise HTTPException(status_code=403, detail="Forbidden")
++            # Return 400 for malicious paths (consistent with middleware behavior)
++            raise HTTPException(status_code=400, detail="Bad Request")
+ 
+         try:
+             async with await anyio.open_file(abspath, "rb") as file:
+@@ -772,7 +773,8 @@ def create_bidi_component_routes(
+ 
+         abspath = build_safe_abspath(component_root, filename)
+         if abspath is None:
+-            return await _text_response("forbidden", 403)
++            # Return 400 for unsafe paths (matches Tornado behavior for opacity)
++            return await _text_response("Bad Request", 400)
+ 
+         if await AsyncPath(abspath).is_dir():
+             return await _text_response("not found", 404)
+@@ -838,7 +840,8 @@ def create_app_static_serving_routes(
+         relative_path = request.path_params.get("path", "")
+         safe_path = build_safe_abspath(app_static_root, relative_path)
+         if safe_path is None:
+-            raise HTTPException(status_code=404, detail="File not found")
++            # Return 400 for malicious paths (consistent with middleware behavior)
++            raise HTTPException(status_code=400, detail="Bad Request")
+ 
+         async_path = AsyncPath(safe_path)
+         if not await async_path.exists() or await async_path.is_dir():
+diff --git a/lib/streamlit/web/server/starlette/starlette_static_routes.py b/lib/streamlit/web/server/starlette/starlette_static_routes.py
+index b5f1c2b5d6..01f9c31eca 100644
+--- a/lib/streamlit/web/server/starlette/starlette_static_routes.py
++++ b/lib/streamlit/web/server/starlette/starlette_static_routes.py
+@@ -24,6 +24,7 @@ import os
+ from typing import TYPE_CHECKING, Any, Final
+ 
+ from streamlit import file_util
++from streamlit.path_security import is_unsafe_path_pattern
+ from streamlit.url_util import make_url_path
+ from streamlit.web.server.routes import (
+     NO_CACHE_PATTERN,
+@@ -51,7 +52,7 @@ def create_streamlit_static_handler(
+     - Long-term caching of hashed assets
+     - No-cache for HTML/manifest files
+     - Trailing slash redirect (301)
+-    - Double-slash protection (403 for protocol-relative URL security)
++    - Double-slash protection (400 for protocol-relative URL security)
+     """
+     from starlette.exceptions import HTTPException
+     from starlette.responses import FileResponse, RedirectResponse, Response
+@@ -74,10 +75,19 @@ def create_streamlit_static_handler(
+             # Security check: Block paths starting with double slash (protocol-relative
+             # URL protection). A path like //example.com could be misinterpreted as a
+             # protocol-relative URL if redirected, which is a security risk.
+-            # This matches Tornado's behavior where such paths would escape the static
+-            # directory and trigger a 403 Forbidden.
+             if path.startswith("//"):
+-                response = Response(content="Forbidden", status_code=403)
++                response = Response(content="Bad Request", status_code=400)
++                await response(scope, receive, send)
++                return
++
++            # Security check: Block UNC paths, absolute paths, drive-qualified paths,
++            # and path traversal patterns BEFORE any filesystem operations.
++            # See is_unsafe_path_pattern() docstring for details.
++            # Strip the leading slash since paths come in as "/filename" but we check
++            # the relative portion.
++            relative_path = path.lstrip("/")
++            if relative_path and is_unsafe_path_pattern(relative_path):
++                response = Response(content="Bad Request", status_code=400)
+                 await response(scope, receive, send)
+                 return
+ 
