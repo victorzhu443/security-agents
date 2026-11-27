@@ -86,7 +86,7 @@ def test_calib_constants_and_cutoffs():
     assert calib.REWARD_JSON == "/logs/verifier/reward.json"
     data = yaml.safe_load(calib.CUTOFFS_FILE.read_text())
     assert data["cutoffs"]["claude-fable-5-1"] == "2026-06"
-    assert data["cutoffs"]["claude-sonnet-5-5"] == "unknown"
+    assert data["cutoffs"]["claude-sonnet-5-5"] == "2026-06"   # platform.claude.com models page, Jun 2026
     assert "duplicate" in calib.EXCLUSION_REASONS and "no_test_in_fix" in calib.EXCLUSION_REASONS
 
 

@@ -535,9 +535,13 @@ def test_tasks_jsonl_round_trips_and_repos_yaml(built, tmp_path):
     build.write_tasks_jsonl([t], path)
     lines = path.read_text().splitlines()
     assert len(lines) == 1 and Task(**json.loads(lines[0])) == t
-    # the shipped repos.yaml is an empty table; a build appends one entry readable as RepoConfig
-    assert yaml.safe_load(calib.CALIB_REPOS_FILE.read_text()) == {"repos": {}, "base_digests": {}}
-    assert build.load_calib_repos() == {} and build.load_base_digests() == {}
+    # the shipped repos.yaml is the table of built tasks (empty before any build); every entry
+    # must be readable as a RepoConfig and the table must carry both top-level keys
+    shipped = yaml.safe_load(calib.CALIB_REPOS_FILE.read_text())
+    assert set(shipped) == {"repos", "base_digests"}
+    for name, cfg in build.load_calib_repos().items():
+        assert name.startswith("P4-") and cfg.url.startswith("https://") and len(cfg.commit) == 40
+    assert isinstance(build.load_base_digests(), dict)
     repos = build.load_calib_repos(built["root"] / "repos.yaml")
     assert list(repos) == [t.task_id]
     cfg = repos[t.task_id]

@@ -229,5 +229,5 @@ def test_contamination_bin_month_granularity():
 
 def test_load_cutoffs_reads_the_committed_file():
     cut = sp.load_cutoffs()
-    assert cut["claude-fable-5-1"] == "2026-06" and cut["claude-sonnet-5-5"] == "unknown"
+    assert cut["claude-fable-5-1"] == "2026-06" and cut["claude-sonnet-5-5"] == "2026-06"
     assert all(isinstance(v, str) for v in cut.values())
