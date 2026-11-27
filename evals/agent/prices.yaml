@@ -23,3 +23,11 @@ models:
     output: 20.00
     cache_read: 0.20
     cache_write: 5.00
+  # Fable 5.1: cache reads are 0.025x input; 5-minute cache writes $12.50 (claude-api skill,
+  # models.md + model-migration.md "Pricing", checked 2026-11-27). Fable 5.2 is not in that
+  # table, so it gets no row until a primary source confirms its prices.
+  claude-fable-5-1:
+    input: 10.00
+    output: 50.00
+    cache_read: 0.25
+    cache_write: 12.50
