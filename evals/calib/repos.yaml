@@ -19,5 +19,18 @@
 #   `base_image_digest`; otherwise the tag alone and "" (CONTRACTS.md A7).
 #
 # Empty until step 3 (build after co-selection). Regenerated, not hand-edited.
+
 base_digests: {}
-repos: {}
+repos:
+  P4-ghsa-gcv9-6737-pjqw:
+    url: https://github.com/jupyterhub/jupyter-server-proxy
+    local_path: .cache/calib/P4-ghsa-gcv9-6737-pjqw
+    commit: 8610a3bca22f913467e2dbfac8aee2ab6ba5648f
+    visibility: public
+    image:
+      base: python:3.9-slim
+      install:
+      - pip install --no-cache-dir uv
+      - uv pip install --system --exclude-newer=2022-01-24T22:30:00Z -e '.[test]'
+      - uv pip install --system --exclude-newer=2022-01-24T22:30:00Z pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4

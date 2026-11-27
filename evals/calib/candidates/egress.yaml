@@ -1,0 +1,24 @@
+# P4 egress/SSRF co-selection — decided 2026-11-27 by Victor with the assistant (plan step 2).
+# Positives are the candidates.jsonl records with status: selected (review scores recorded there).
+# Negatives below: paired = the same project at its fix commit (bug gone); clean = projects with no
+# CWE-918 advisory (verified against the OSV dump at build). Sealed split is drawn AFTER this file.
+positives: 58
+positive_projects: 41
+project_cap_share: 0.15
+review_rubric: swe-bench-verified-two-axes (underspecified 0-3, unfair_test 0-3; drop at >=2)
+negatives:
+  paired:
+    - {ghsa_id: GHSA-5fhx-9jwj-867m, project: WeblateOrg/weblate, repo_url: https://github.com/WeblateOrg/weblate, commit: 8be80625a864c8db5854503872a65e8a0b7399a6}
+    - {ghsa_id: GHSA-fp53-qcf8-2xx2, project: bugsink/bugsink, repo_url: https://github.com/bugsink/bugsink, commit: 940d2df635e06803ef658666d734306942db5cc7}
+    - {ghsa_id: GHSA-7r34-79r5-rcc9, project: sooperset/mcp-atlassian, repo_url: https://github.com/sooperset/mcp-atlassian, commit: 5cd697dfce9116ef330b8dc7a91291640e0528d9}
+    - {ghsa_id: GHSA-x4rv-c3wx-4cr8, project: authlib/authlib, repo_url: https://github.com/authlib/authlib, commit: 794b45b21fdf3b25733d4dc982c825b898fcce35}
+    - {ghsa_id: GHSA-pc36-qwjq-x68c, project: docling-project/docling, repo_url: https://github.com/docling-project/docling, commit: 5e469137f275ffc443306a30d12a3a45bceb80fb}
+    - {ghsa_id: GHSA-983w-rhvv-gwmv, project: Kozea/WeasyPrint, repo_url: https://github.com/Kozea/WeasyPrint, commit: b6a14f0f3f4ce9c0c75c1a2d73cb1c5d43f0e565}
+    - {ghsa_id: GHSA-3c45-4pj5-ch7m, project: dgtlmoon/changedetection.io, repo_url: https://github.com/dgtlmoon/changedetection.io, commit: fe7aa38c651d73fe5f41ce09855fa8f97193747b}
+    - {ghsa_id: GHSA-g5pq-48mj-jvw8, project: nicolargo/glances, repo_url: https://github.com/nicolargo/glances, commit: d6808be66728956477cc4b544bab1acd71ac65fb}
+    - {ghsa_id: GHSA-fcfq-m8p6-gw56, project: MobSF/Mobile-Security-Framework-MobSF, repo_url: https://github.com/MobSF/Mobile-Security-Framework-MobSF, commit: 4b8bab5a9858c69fe13be4631b82d82186e0d3bd}
+    - {ghsa_id: GHSA-65h7-c7c4-mghx, project: mlflow/mlflow, repo_url: https://github.com/mlflow/mlflow, commit: 64aa0ab7207f9c649b59ba1a5f40d82196817389}
+  clean:
+    - {project: encode/httpx, repo_url: https://github.com/encode/httpx, commit: HEAD-at-build, verify_no_cwe_918: true}
+    - {project: pallets/flask, repo_url: https://github.com/pallets/flask, commit: HEAD-at-build, verify_no_cwe_918: true}
+    - {project: tiangolo/fastapi, repo_url: https://github.com/fastapi/fastapi, commit: HEAD-at-build, verify_no_cwe_918: true}
