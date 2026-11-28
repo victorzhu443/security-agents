@@ -49,6 +49,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tomllib
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -963,16 +964,53 @@ def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, wo
     return problems
 
 
+def build_images(*, tasks_dir: Path = TASKS_DIR, out: Path, log: Optional[Callable] = print,
+                 runner: Callable = subprocess.run) -> List[Dict]:
+    """Build each task image once, one at a time, before the gate: `docker build` of the task's
+    environment/ under its own build_timeout_sec, then remove the image and clear the build cache.
+    A build failure is then a fact about the image, found in one pass and kept apart from the gate's
+    pass/fail. Writes `out` (JSON rows {task_id, ok, seconds, tail}); -> the rows."""
+    rows: List[Dict] = []
+    dirs = sorted(d for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file())
+    for i, d in enumerate(dirs, 1):
+        limit = tomllib.loads((d / "task.toml").read_text()).get("environment", {}).get("build_timeout_sec", 1800)
+        tag = f"calib-preflight:{d.name.lower()}"
+        t0 = dt.datetime.now()
+        try:
+            r = runner(["docker", "build", "-q", "-t", tag, str(d / "environment")], capture_output=True, text=True,
+                       timeout=float(limit), check=False)
+            ok, tail = r.returncode == 0, (r.stderr or "")[-1500:]
+        except subprocess.TimeoutExpired:
+            ok, tail = False, f"build passed build_timeout_sec {limit}"
+        secs = round((dt.datetime.now() - t0).total_seconds())
+        runner(["docker", "rmi", "-f", tag], capture_output=True, check=False)
+        runner(PRUNE_BUILD_CACHE, capture_output=True, check=False)
+        rows.append({"task_id": d.name, "ok": ok, "seconds": secs, "tail": "" if ok else tail})
+        Path(out).write_text(json.dumps(rows, indent=1))
+        if log:
+            log(f"[{i}/{len(dirs)}] {d.name}: {'ok' if ok else 'FAILED'} ({secs}s)")
+    return rows
+
+
 def _preflight_main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(prog="python -m evals calib-preflight",
                                  description="Docker-free checks to run before calib-validate.")
     ap.add_argument("--work", default=None, metavar="DIR", help="calib-build's clone dir (enables the conftest check)")
+    ap.add_argument("--build", default=None, metavar="OUT.json",
+                    help="also build every task image once (docker), one at a time; rows to OUT.json")
     args = ap.parse_args(argv)
     problems = preflight(work=Path(args.work) if args.work else None)
     for p in problems:
         print(p)
     print(f"preflight: {len(problems)} problem(s)")
-    return 1 if problems else 0
+    if problems:
+        return 1
+    if args.build:
+        rows = build_images(out=Path(args.build))
+        failed = [r["task_id"] for r in rows if not r["ok"]]
+        print(f"images: {len(rows) - len(failed)} built · {len(failed)} failed" + (f": {', '.join(failed)}" if failed else ""))
+        return 1 if failed else 0
+    return 0
 
 
 # ----------------------------------------------------------------- calib-split

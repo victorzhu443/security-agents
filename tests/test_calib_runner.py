@@ -464,6 +464,28 @@ def test_preflight_finds_stale_dirs_old_recipes_and_uninstalled_conftest_plugins
                                                                      if "imports" in p)
 
 
+def test_build_images_builds_each_once_then_clears_and_records_failures_and_timeouts(tmp_path: Path):
+    import subprocess as sp
+    tasks_dir = _task_dirs(tmp_path, 3)
+    (tasks_dir / "P4-t2" / "task.toml").write_text("[environment]\nbuild_timeout_sec = 7\n")
+    calls = []
+
+    def fake(argv, **kw):
+        calls.append((list(argv), kw.get("timeout")))
+        if argv[:2] == ["docker", "build"] and "p4-t1" in argv[4]:
+            return sp.CompletedProcess(argv, 1, "", "E: no space left on device")
+        if argv[:2] == ["docker", "build"] and "p4-t2" in argv[4]:
+            raise sp.TimeoutExpired(argv, kw["timeout"])
+        return sp.CompletedProcess(argv, 0, "", "")
+
+    rows = R.build_images(tasks_dir=tasks_dir, out=tmp_path / "images.json", log=None, runner=fake)
+    assert [(r["task_id"], r["ok"]) for r in rows] == [("P4-t0", True), ("P4-t1", False), ("P4-t2", False)]
+    assert "no space" in rows[1]["tail"] and "7" in rows[2]["tail"]
+    builds = [c for c in calls if c[0][:2] == ["docker", "build"]]
+    assert [t for _, t in builds] == [1800.0, 1800.0, 7.0]
+    assert sum(c[0] == R.PRUNE_BUILD_CACHE for c in calls) == 3 and json.loads((tmp_path / "images.json").read_text()) == rows
+
+
 def _rec(task, hidden, hrc, suite=1.0, error="", hidden_reason=""):
     return {"task_id": task, "error": error,
             "details": R.parse_reward_details(_details(hidden, hrc, suite, hidden_reason=hidden_reason))}
