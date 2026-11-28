@@ -911,6 +911,70 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     return {"run_id": run_id, "run_dir": str(run_dir), "valid": doc["valid"], "quarantined": doc["quarantined"]}
 
 
+# ----------------------------------------------------------------- calib-preflight
+
+_PYTEST_PLUGIN_IMPORT = re.compile(r"^\s*(?:from|import)\s+(pytest_[A-Za-z0-9_]+)", re.M)
+
+
+def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, work: Optional[Path] = None) -> List[str]:
+    """Checks that need no docker, run before a container gate (each one a bug a multi-hour run
+    found): tasks.jsonl names exactly the task dirs; every Dockerfile carries the current apt line;
+    every `pytest_*` plugin a conftest imports (in the clone under `work`, at the task commit) is
+    in the image's install lines. -> problems, empty when clean."""
+    from .build import APT_LINE
+    problems: List[str] = []
+    tasks = _load_tasks(tasks_path)
+    dirs = sorted(d.name for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()) if Path(tasks_dir).is_dir() else []
+    ids = sorted(t.task_id for t in tasks)
+    if not tasks:
+        problems.append(f"no tasks at {tasks_path}")
+    for x in sorted(set(dirs) - set(ids)):
+        problems.append(f"{x}: task dir not in tasks.jsonl (stale)")
+    for x in sorted(set(ids) - set(dirs)):
+        problems.append(f"{x}: in tasks.jsonl but no task dir")
+    for t in tasks:
+        df_path = Path(tasks_dir) / t.task_id / "environment" / "Dockerfile"
+        if not df_path.is_file():
+            continue
+        df = df_path.read_text()
+        if APT_LINE not in df:
+            problems.append(f"{t.task_id}: Dockerfile apt line is not the current recipe (rebuild)")
+        clone = Path(work) / t.task_id if work else None
+        if clone is None or not (clone / ".git").exists():
+            continue
+        commit = t.vuln_commit or t.commit
+        listing = subprocess.run(["git", "-C", str(clone), "ls-tree", "-r", "--name-only", commit],
+                                 capture_output=True, text=True, check=False).stdout.split()
+        def show(path: str) -> str:
+            return subprocess.run(["git", "-C", str(clone), "show", f"{commit}:{path}"],
+                                  capture_output=True, text=True, check=False).stdout
+        # what the install lines name: the Dockerfile, the requirement files it installs (`-r X`),
+        # and the project metadata `-e .[extras]` reads (an over-approximation: any extra counts)
+        named = [df] + [show(r) for r in re.findall(r"-r\s+'?([^\s']+)", df) if not r.startswith("/")]
+        for target in re.findall(r" -e '?([^'\s\[]+)", df):            # every editable install's metadata
+            d = "" if target in (".", "./") else target.rstrip("/") + "/"
+            named += [show(d + f) for f in ("pyproject.toml", "setup.py", "setup.cfg") if d + f in listing]
+        installed = re.sub(r"[-_.]+", "_", "\n".join(named).lower())
+        for conf in (f for f in listing if f.endswith("conftest.py")):
+            src = show(conf)
+            for mod in sorted(set(_PYTEST_PLUGIN_IMPORT.findall(src))):
+                if mod.lower() not in installed:
+                    problems.append(f"{t.task_id}: {conf} imports {mod}, which no install line names")
+    return problems
+
+
+def _preflight_main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(prog="python -m evals calib-preflight",
+                                 description="Docker-free checks to run before calib-validate.")
+    ap.add_argument("--work", default=None, metavar="DIR", help="calib-build's clone dir (enables the conftest check)")
+    args = ap.parse_args(argv)
+    problems = preflight(work=Path(args.work) if args.work else None)
+    for p in problems:
+        print(p)
+    print(f"preflight: {len(problems)} problem(s)")
+    return 1 if problems else 0
+
+
 # ----------------------------------------------------------------- calib-split
 
 def _write_registry(path: Path, entry: Dict) -> None:
@@ -1182,6 +1246,7 @@ def _compare_main(argv: List[str]) -> int:
 
 
 COMMANDS = {"calib-ingest": _ingest_main, "calib-build": _build_main, "calib-validate": _validate_main,
+            "calib-preflight": _preflight_main,
             "calib-split": _split_main, "calib-run": _run_main, "calib-compare": _compare_main}
 
 

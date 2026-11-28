@@ -85,6 +85,8 @@ EXCLUSION_REASONS = (
     "no_python_fix",          # the fix changes no Python source file (docs/frontends only)
     "fix_adds_files_only",    # every Python file the fix touches is new: nothing at vuln to find
     "repo_too_large",         # > 3000 Python files
+    "env_too_heavy",          # measured: the date-pinned image exceeds the local sandbox (disk or the
+                              # 30-minute build limit); set on the candidate, evidence in candidates/egress.yaml
     "duplicate",              # same (project, fix_commit) as a kept candidate
     "not_selected",           # left out at co-selection
     "other",                  # must come with a note

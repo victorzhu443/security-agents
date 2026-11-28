@@ -397,11 +397,30 @@ def python_requires(repo: Path, commit: str) -> str:
 
 _TEST_EXTRAS = ("test", "tests", "testing", "dev", "develop", "all")
 _REQ_FILES = re.compile(r"^(requirements/.*\.txt|(dev-|test-|tests-)?requirements([-_](dev|test|tests|testing|ci))?\.txt)$")
+#: test requirement files one directory down (label-studio keeps pytest-env in deploy/requirements-test.txt)
+_TEST_REQ_NESTED = re.compile(r"^[^/]+/((test-|tests-)requirements|requirements[-_](test|tests|testing))\.txt$")
 
 
-def _extras_at(repo: Path, commit: str) -> List[str]:
+_PROJECT_FILES = ("pyproject.toml", "setup.py")
+
+
+def project_subdir(tree: Sequence[str], test_files: Sequence[str]) -> str:
+    """The sub-project holding the fix tests in a monorepo: the nearest ancestor directory of the
+    first test file with its own pyproject.toml/setup.py, as "dir/" ("" = the repository root).
+    (langchain's fix test is in libs/core, which the root install never installed.)"""
+    files = set(tree)
+    for t in test_files:
+        parts = PurePosixPath(t).parts[:-1]
+        for i in range(len(parts), 0, -1):
+            d = "/".join(parts[:i]) + "/"
+            if any(d + f in files for f in _PROJECT_FILES):
+                return d
+    return ""
+
+
+def _extras_at(repo: Path, commit: str, base: str = "") -> List[str]:
     names: List[str] = []
-    py = _show(repo, commit, "pyproject.toml")
+    py = _show(repo, commit, f"{base}pyproject.toml")
     if py:
         try:
             data = tomllib.loads(py)
@@ -409,7 +428,7 @@ def _extras_at(repo: Path, commit: str) -> List[str]:
             names += list(((data.get("tool") or {}).get("poetry") or {}).get("extras") or {})
         except tomllib.TOMLDecodeError:
             pass
-    cfg = _show(repo, commit, "setup.cfg")
+    cfg = _show(repo, commit, f"{base}setup.cfg")
     if cfg:
         cp = configparser.ConfigParser()
         try:
@@ -418,7 +437,7 @@ def _extras_at(repo: Path, commit: str) -> List[str]:
                 names += list(cp["options.extras_require"])
         except configparser.Error:
             pass
-    sp = _show(repo, commit, "setup.py")
+    sp = _show(repo, commit, f"{base}setup.py")
     if sp:
         names += re.findall(r"extras_require\s*=\s*\{[^}]*?['\"](\w+)['\"]\s*:", sp)
         names += re.findall(r"['\"](\w+)['\"]\s*:\s*\[", sp)
@@ -471,13 +490,13 @@ def _poetry_spec(name: str, spec: Any) -> Optional[str]:
     return f"{name}{extras}"
 
 
-def _groups_at(repo: Path, commit: str) -> Tuple[List[str], List[str]]:
+def _groups_at(repo: Path, commit: str, base: str = "") -> Tuple[List[str], List[str]]:
     """(group names installed, requirement strings) for the test-ish groups: PEP 735
     `[dependency-groups]` (`{include-group = ...}` entries resolved, cycles ignored), then Poetry's
     `[tool.poetry.group.<name>.dependencies]` and legacy `[tool.poetry.dev-dependencies]` (as
     `dev`), translated by `_poetry_spec`. (bbot keeps pytest-httpserver, which its conftest
     imports, only in its Poetry `dev` group: without it no test collects.)"""
-    py = _show(repo, commit, "pyproject.toml")
+    py = _show(repo, commit, f"{base}pyproject.toml")
     if not py:
         return [], []
     try:
@@ -552,7 +571,7 @@ TIMEMACHINE_PORT = 8040
 
 
 def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Sequence[str] = (),
-                 install_mode: str = "uv") -> Tuple[str, List[str]]:
+                 install_mode: str = "uv", subdir: str = "") -> Tuple[str, List[str]]:
     """(base_image, Dockerfile RUN lines) for the project at `commit`.
 
     `cutoff_date` is the FIX commit's committer date (`commit_date(repo, fix)`), passed to every
@@ -583,13 +602,27 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
     if "uv.lock" in top:
         steps.append("uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.lock.txt "
                      f"&& {pin} -r /tmp/requirements.lock.txt")
-    for req in sorted(n for n in tree if _REQ_FILES.match(n)):
+    for req in sorted(n for n in tree if _REQ_FILES.match(n) or _TEST_REQ_NESTED.match(n)):
         steps.append(f"{pin} -r {shlex.quote(req)}")
     if top & {"pyproject.toml", "setup.py", "setup.cfg"}:
         extras = _extras_at(repo, commit)
         target = f".[{','.join(extras)}]" if extras else "."
         steps.append(f"{pin} -e {shlex.quote(target)}")
     groups, group_reqs = _groups_at(repo, commit)
+    if subdir:
+        # the sub-project that holds the fix tests (monorepo): its lock, requirement files, editable
+        # install with its test extras, and its test groups, after the root's
+        sub = [n[len(subdir):] for n in tree if n.startswith(subdir)]
+        if "uv.lock" in sub:
+            steps.append(f"cd {shlex.quote(subdir)} && uv export --frozen --no-hashes --no-emit-project "
+                         f"-o /tmp/requirements.sub.lock.txt && {pin} -r /tmp/requirements.sub.lock.txt")
+        for req in sorted(n for n in sub if _REQ_FILES.match(n) or _TEST_REQ_NESTED.match(n)):
+            steps.append(f"{pin} -r {shlex.quote(subdir + req)}")
+        extras = _extras_at(repo, commit, subdir)
+        steps.append(f"{pin} -e {shlex.quote(subdir + (f'[{chr(44).join(extras)}]' if extras else ''))}")
+        sub_groups, sub_reqs = _groups_at(repo, commit, subdir)
+        groups += [g for g in sub_groups if g not in groups]
+        group_reqs += [r for r in sub_reqs if r not in group_reqs]
     if group_reqs:
         # Tolerant: a dev group can name tools that do not build on this base image. A missing
         # test dependency then shows up at the gate (no_test_ran / noop_collection_error).
@@ -1017,7 +1050,8 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     suite = suite_test_argv(repo, vuln)
     cutoff = commit_date(repo, fix)
     install_mode = str(cand.get("install_mode") or "uv")
-    base_image, install = image_recipe(repo, vuln, cutoff, sast_tools=sast_tools, install_mode=install_mode)
+    base_image, install = image_recipe(repo, vuln, cutoff, sast_tools=sast_tools, install_mode=install_mode,
+                                       subdir=project_subdir(sorted(present), test_files))
     base_digest = load_base_digests(Path(repos_file)).get(base_image, "")
     reference = reference_patch(repo, vuln, fix, all_fix_files)
     hidden = hidden_patch(repo, vuln, fix, test_files)
@@ -1078,6 +1112,12 @@ def build_all(cands: Iterable[Dict], *, work: Path, dry_run: bool = False, log=p
     for cand in cands:
         total += 1
         note = ""
+        if cand.get("exclusion_reason"):            # a measured exclusion recorded on the candidate
+            reason = cand["exclusion_reason"]
+            excluded[reason] = excluded.get(reason, 0) + 1
+            exclusions.append({"ghsa_id": str(cand.get("ghsa_id", "")), "project": str(cand.get("project", "")),
+                               "reason": reason, "note": "recorded on the candidate"})
+            continue
         try:
             task, reason = build_task(cand, work=work, **build_kwargs)
         except Exception as e:                      # one bad candidate never stops the funnel
@@ -1103,6 +1143,12 @@ def build_all(cands: Iterable[Dict], *, work: Path, dry_run: bool = False, log=p
         p = Path(exclusions_file)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in exclusions))
+    if not dry_run and tasks_dir.is_dir():
+        # a task dir left from an earlier build would still run under `harbor run -p tasks/`
+        keep = {t.task_id for t in tasks}
+        for d in tasks_dir.iterdir():
+            if d.is_dir() and d.name not in keep and (d / "task.toml").is_file():
+                shutil.rmtree(d)
     if not dry_run:
         # tasks.jsonl sits beside tasks/ (TASKS_JSONL for the default dir): calib-validate's gate and
         # calib-split read it. It was never written, so the gate saw no tasks and judged nothing.

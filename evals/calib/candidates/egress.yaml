@@ -6,6 +6,12 @@ positives: 58
 positive_projects: 41
 project_cap_share: 0.15
 review_rubric: swe-bench-verified-two-axes (underspecified 0-3, unfair_test 0-3; drop at >=2)
+# Excluded after selection, measured in the container validity runs (2026-11-28), reason
+# env_too_heavy (set as exclusion_reason on the candidate):
+#   GHSA-4jcv-vp96-94xr mindsdb/mindsdb — requirements-test.txt resolves torch 2.0.1 with the
+#     CUDA wheels (nvidia-cublas-cu11 ...); the install ran out of a 40 GB VM disk.
+#   GHSA-5fhx-9jwj-867m WeblateOrg/weblate — the image build exceeded build_timeout_sec 1800.
+#     Its paired negative below is the same project and will hit the same limit.
 negatives:
   paired:
     - {ghsa_id: GHSA-5fhx-9jwj-867m, project: WeblateOrg/weblate, repo_url: https://github.com/WeblateOrg/weblate, commit: 8be80625a864c8db5854503872a65e8a0b7399a6}

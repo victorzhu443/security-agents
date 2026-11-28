@@ -439,6 +439,31 @@ def test_run_validate_refuses_to_start_without_tasks_jsonl(tmp_path: Path):
                        log=None, runner=lambda a, **k: pytest.fail("started harbor"))
 
 
+def test_preflight_finds_stale_dirs_old_recipes_and_uninstalled_conftest_plugins(tmp_path: Path):
+    import subprocess as sp
+    from evals.calib.build import APT_LINE
+    tasks_dir = _task_dirs(tmp_path, 2)                     # P4-t0, P4-t1 (+ a dir without task.toml)
+    (tasks_dir / "P4-stale").mkdir()
+    (tasks_dir / "P4-stale" / "task.toml").write_text("")
+    for i, line in ((0, APT_LINE), (1, "RUN apt-get update")):
+        (tasks_dir / f"P4-t{i}" / "environment").mkdir()
+        (tasks_dir / f"P4-t{i}" / "environment" / "Dockerfile").write_text(f"RUN {line}\nRUN uv pip install pytest\n")
+    clone = tmp_path / "work" / "P4-t0"
+    (clone / "tests").mkdir(parents=True)
+    (clone / "tests" / "conftest.py").write_text("import pytest_httpserver\nfrom pytest_mock import x\n")
+    for a in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c"]):
+        sp.run(["git", "-C", str(clone), *a], check=True)
+    jsonl = tmp_path / "t.jsonl"
+    rows = [json.loads(l) for l in _tasks_jsonl(tmp_path, 2).read_text().splitlines()]
+    rows[0]["commit"] = sp.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    jsonl.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    problems = R.preflight(tasks_dir=tasks_dir, tasks_path=jsonl, work=tmp_path / "work")
+    assert "P4-stale: task dir not in tasks.jsonl (stale)" in problems
+    assert any(p.startswith("P4-t1: Dockerfile apt line") for p in problems)
+    assert sum("imports pytest_" in p for p in problems) == 2 and all(p.startswith("P4-t0") for p in problems
+                                                                     if "imports" in p)
+
+
 def _rec(task, hidden, hrc, suite=1.0, error="", hidden_reason=""):
     return {"task_id": task, "error": error,
             "details": R.parse_reward_details(_details(hidden, hrc, suite, hidden_reason=hidden_reason))}
