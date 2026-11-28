@@ -833,7 +833,7 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
 
 #: Docker's build cache outlives Harbor's `down --rmi local` (which removes only the task image):
 #: across 33 projects it reached 20 GB of a 40 GB VM disk and later builds began to fail. Batched
-#: validation clears it between batches.
+#: validation clears it before each batch.
 PRUNE_BUILD_CACHE = ["docker", "builder", "prune", "-f"]
 
 
@@ -851,7 +851,7 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     """The validity gate as two Harbor jobs over tasks/: `-a nop` and `-a oracle`, then the rc
     rules of `validity_from_records`. `mode` is recorded; only Harbor ("container") exists.
     With `batch` N > 0 the tasks run N at a time (`-i <task>` per task, both legs per batch) and,
-    on the docker backend, the build cache is cleared after each batch (PRUNE_BUILD_CACHE)."""
+    on the docker backend, the build cache is cleared before each batch (PRUNE_BUILD_CACHE)."""
     if mode != "container":
         raise CalibError(f"calib-validate runs through Harbor only (mode container), got {mode!r}")
     if env not in ENVS:
@@ -879,12 +879,12 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
         return {"run_id": run_id, "argv": argvs, "dry_run": True}
     run_dir.mkdir(parents=True, exist_ok=True)
     recs: Dict[str, List[Dict]] = {"nop": [], "oracle": []}
-    for n, (leg, job, a) in enumerate(plan, 1):
+    for leg, job, a in plan:
+        if prune and leg == "nop":                        # before each batch, the first included: a
+            runner(PRUNE_BUILD_CACHE, check=False, capture_output=True)   # full disk fails the first build too
         runner(a, cwd=str(REPO), check=False)
         jd = jobs_dir / job
         recs[leg] += parse_job(jd) if (jd / "result.json").is_file() else []
-        if prune and n % 2 == 0:                          # both legs of a batch done
-            runner(PRUNE_BUILD_CACHE, check=False, capture_output=True)
     tasks = _load_tasks(tasks_path)
     results = validity_from_records(recs["nop"], recs["oracle"], tasks)
     doc = {"run_id": run_id, "generated": dt.datetime.now(dt.timezone.utc).isoformat(), "mode": "harbor", "backend": env,
@@ -1124,7 +1124,7 @@ def _validate_main(argv: List[str]) -> int:
     ap.add_argument("--harbor-bin", default="harbor", dest="harbor_bin")
     ap.add_argument("-n", "--concurrency", type=int, default=4)
     ap.add_argument("--batch", type=int, default=4, metavar="N",
-                    help="tasks per batch; the docker build cache is cleared between batches (0: one job, no clearing)")
+                    help="tasks per batch; the docker build cache is cleared before each batch (0: one job, no clearing)")
     args = ap.parse_args(argv)
     run_validate(out_dir=Path(args.out), mode=args.mode, dry_run=args.dry_run, env=args.env, harbor_bin=args.harbor_bin,
                  concurrency=args.concurrency, batch=args.batch)

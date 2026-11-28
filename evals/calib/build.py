@@ -431,21 +431,69 @@ def _extras_at(repo: Path, commit: str) -> List[str]:
 _TEST_GROUPS = ("test", "tests", "testing", "dev")
 
 
+def _caret(v: str) -> str:
+    """Poetry `^X.Y.Z` -> PEP 440: up to the next change of the left-most non-zero component."""
+    parts = [int(x) for x in v.split(".")]
+    i = next((k for k, x in enumerate(parts) if x), len(parts) - 1)
+    upper = parts[:i] + [parts[i] + 1]
+    return f">={v},<{'.'.join(map(str, upper))}"
+
+
+def _poetry_spec(name: str, spec: Any) -> Optional[str]:
+    """One Poetry dependency -> a PEP 508 string, or None for what pip cannot take (git/path/url
+    sources, the `python` constraint). An unparseable version keeps the bare name: the install is
+    date-pinned (`--exclude-newer`), so the name alone still resolves to the fix's era."""
+    if name.lower() == "python":
+        return None
+    extras = ""
+    if isinstance(spec, list):                          # multiple-constraints form: take the name
+        spec = "*"
+    if isinstance(spec, dict):
+        if any(k in spec for k in ("git", "path", "url")):
+            return None
+        if spec.get("extras"):
+            extras = "[" + ",".join(str(e) for e in spec["extras"]) + "]"
+        spec = spec.get("version", "*")
+    v = str(spec).strip()
+    if v in ("", "*") or "||" in v:
+        return f"{name}{extras}"
+    m = re.fullmatch(r"([\^~])\s*(\d+(?:\.\d+)*)", v)
+    if m:
+        if m.group(1) == "^":
+            return f"{name}{extras}{_caret(m.group(2))}"
+        parts = [int(x) for x in m.group(2).split(".")]   # ~1 -> <2; ~1.2 and ~1.2.3 -> <1.3
+        upper = [parts[0] + 1] if len(parts) == 1 else [parts[0], parts[1] + 1]
+        return f"{name}{extras}>={m.group(2)},<{'.'.join(map(str, upper))}"
+    if re.fullmatch(r"\d+(?:\.\d+)*", v):
+        return f"{name}{extras}=={v}"
+    if re.fullmatch(r"[<>=!~][^\^]*", v):
+        return f"{name}{extras}{v.replace(' ', '')}"
+    return f"{name}{extras}"
+
+
 def _groups_at(repo: Path, commit: str) -> Tuple[List[str], List[str]]:
-    """(group names installed, requirement strings) from pyproject's `[dependency-groups]` for
-    the test-ish groups, `{include-group = ...}` entries resolved (cycles ignored)."""
+    """(group names installed, requirement strings) for the test-ish groups: PEP 735
+    `[dependency-groups]` (`{include-group = ...}` entries resolved, cycles ignored), then Poetry's
+    `[tool.poetry.group.<name>.dependencies]` and legacy `[tool.poetry.dev-dependencies]` (as
+    `dev`), translated by `_poetry_spec`. (bbot keeps pytest-httpserver, which its conftest
+    imports, only in its Poetry `dev` group: without it no test collects.)"""
     py = _show(repo, commit, "pyproject.toml")
     if not py:
         return [], []
     try:
-        groups = tomllib.loads(py).get("dependency-groups") or {}
+        doc = tomllib.loads(py)
     except tomllib.TOMLDecodeError:
         return [], []
+    groups = doc.get("dependency-groups") or {}
     if not isinstance(groups, dict):
-        return [], []
+        groups = {}
     names = [g for g in _TEST_GROUPS if g in groups]
     reqs: List[str] = []
     seen: set = set()
+
+    def add(r: Optional[str]) -> None:
+        if r and r not in reqs:
+            reqs.append(r)
 
     def walk(name: str) -> None:
         if name in seen or not isinstance(groups.get(name), list):
@@ -453,13 +501,23 @@ def _groups_at(repo: Path, commit: str) -> Tuple[List[str], List[str]]:
         seen.add(name)
         for item in groups[name]:
             if isinstance(item, str) and item.strip():
-                if item not in reqs:
-                    reqs.append(item)
+                add(item)
             elif isinstance(item, dict) and isinstance(item.get("include-group"), str):
                 walk(item["include-group"])
 
     for g in names:
         walk(g)
+    poetry = (doc.get("tool") or {}).get("poetry") or {}
+    pgroups = {k: (v or {}).get("dependencies") for k, v in (poetry.get("group") or {}).items() if isinstance(v, dict)}
+    if isinstance(poetry.get("dev-dependencies"), dict):
+        pgroups["dev"] = {**poetry["dev-dependencies"], **(pgroups.get("dev") or {})}
+    for g in _TEST_GROUPS:
+        deps = pgroups.get(g)
+        if isinstance(deps, dict) and deps:
+            if g not in names:
+                names.append(g)
+            for name, spec in deps.items():
+                add(_poetry_spec(str(name), spec))
     return names, reqs
 
 
@@ -535,8 +593,11 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
     if group_reqs:
         # Tolerant: a dev group can name tools that do not build on this base image. A missing
         # test dependency then shows up at the gate (no_test_ran / noop_collection_error).
-        steps.append(f"({pin} {' '.join(shlex.quote(r) for r in group_reqs)} "
-                     f"|| echo 'calib: dependency groups {','.join(groups)} failed to install' >&2)")
+        # All at once first; if the set does not resolve together, each one alone, so one tool that
+        # does not build on this base (a linter, a docs plugin) cannot take the test plugins with it.
+        quoted = " ".join(shlex.quote(r) for r in group_reqs)
+        steps.append(f"({pin} {quoted} || for r in {quoted}; do {pin} \"$r\" "
+                     f"|| echo \"calib: dependency group requirement $r ({','.join(groups)}) failed to install\" >&2; done)")
     steps.append(f"{pin} pytest")
     if install_mode == "timemachine":
         # one RUN: start the proxy, install through it, stop it (nothing listens in the final image)

@@ -742,6 +742,43 @@ docs = ["sphinx"]
 """
 
 
+POETRY_PYPROJECT = """
+[tool.poetry]
+name = "demo"
+version = "0.1.0"
+
+[tool.poetry.dependencies]
+python = "^3.9"
+
+[tool.poetry.dev-dependencies]
+coverage = "~7.2"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^9.0.3"
+pytest-httpserver = "^0.4.1"
+werkzeug = ">=2.3.4,<4.0.0"
+ruff = "0.15.4"
+uvicorn = { version = "^0.32", extras = ["standard"] }
+local = { path = "../local" }
+anything = "*"
+
+[tool.poetry.group.docs.dependencies]
+mkdocs = "^1"
+"""
+
+
+def test_poetry_groups_translate_to_pep508_and_skip_non_test_groups(tmp_path):
+    """bbot keeps pytest-httpserver (imported by its conftest) only in a Poetry `dev` group."""
+    fx = _repo_with_fix(tmp_path / "r", {}, pyproject=POETRY_PYPROJECT)
+    names, reqs = build._groups_at(fx["path"], fx["vuln"])
+    assert names == ["dev"]
+    assert reqs == ["coverage>=7.2,<7.3", "pytest>=9.0.3,<10", "pytest-httpserver>=0.4.1,<0.5",
+                    "werkzeug>=2.3.4,<4.0.0", "ruff==0.15.4", "uvicorn[standard]>=0.32,<0.33", "anything"]
+    _, lines = build.image_recipe(fx["path"], fx["vuln"], "2026-06-16T10:12:10-04:00")
+    line = next(ln for ln in lines if "pytest-httpserver" in ln)
+    assert "mkdocs" not in line and "|| for r in" in line          # one failing tool cannot drop the rest
+
+
 def test_image_recipe_installs_test_dependency_groups(tmp_path):
     """PEP 735 groups (pyjwt keeps pytest in `tests` and its crypto test dep in `dev`)."""
     fx2 = _repo_with_fix(tmp_path / "r", {}, pyproject=GROUPS_PYPROJECT)

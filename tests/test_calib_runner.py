@@ -399,7 +399,7 @@ def _tasks_jsonl(tmp_path: Path, n: int) -> Path:
     return p
 
 
-def test_run_validate_batches_tasks_and_clears_the_build_cache_between_batches(tmp_path: Path):
+def test_run_validate_batches_tasks_and_clears_the_build_cache_before_each_batch(tmp_path: Path):
     calls = []
     R.run_validate(out_dir=tmp_path / "res", tasks_dir=Path("/t/tasks"), tasks_path=_tasks_jsonl(tmp_path, 5),
                    batch=2, log=None, runner=lambda a, **kw: calls.append(list(a)))
@@ -409,7 +409,8 @@ def test_run_validate_batches_tasks_and_clears_the_build_cache_between_batches(t
     assert [c[c.index("-a") + 1] for c in harbor] == ["nop", "oracle"] * 3
     first = harbor[0]
     assert [first[i + 1] for i, x in enumerate(first) if x == "-i"] == ["P4-t0", "P4-t1"]
-    assert all(calls[i - 1][calls[i - 1].index("-a") + 1] == "oracle" for i in prunes)   # after both legs
+    assert all(calls[i + 1][calls[i + 1].index("-a") + 1] == "nop" for i in prunes)      # before each batch
+    assert prunes[0] == 0                                               # the first batch too
     assert len({c[c.index("--job-name") + 1] for c in harbor}) == 6
     # unbatched, or not docker: one job per leg and no clearing
     calls.clear()
