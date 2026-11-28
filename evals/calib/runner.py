@@ -218,16 +218,25 @@ def _parse_dt(s: Optional[str]) -> Optional[dt.datetime]:
         return None
 
 
+def _is_num(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def parse_reward_details(obj: Any) -> Dict[str, Dict[str, Any]]:
     """Tolerant reader of RewardKit's reward-details.json: every object that carries a numeric
-    `score` is one criterion, named by its `name`/`criterion` key or by the key it hangs under;
-    `reasoning` is kept and an `rc=<n>` inside it parsed to `rc`. -> {name: {score, reasoning, rc}}."""
+    `score` — or, as harbor-rewardkit 0.2.4 actually writes a criterion, a `name` with a numeric
+    `value` — is one criterion, named by its `name`/`criterion` key or by the key it hangs under;
+    `reasoning` is kept and an `rc=<n>` inside it parsed to `rc`. -> {name: {score, reasoning, rc}}.
+    (The first real container run showed criteria as {"name", "value", "raw", "reasoning"}; a
+    reader keyed on `score` alone found none of them and would have quarantined every task.)"""
     out: Dict[str, Dict[str, Any]] = {}
 
     def visit(node: Any, parent_key: Optional[str]) -> None:
         if isinstance(node, dict):
             score = node.get("score")
-            if isinstance(score, (int, float)) and not isinstance(score, bool):
+            if not _is_num(score) and node.get("name") and _is_num(node.get("value")):
+                score = node.get("value")
+            if _is_num(score):
                 name = node.get("name") or node.get("criterion") or node.get("id") or parent_key
                 if name:
                     reasoning = str(node.get("reasoning") or node.get("reason") or "")
@@ -766,10 +775,15 @@ def _crit(rec: Dict, name: str) -> Tuple[Optional[float], Optional[int]]:
     return (d.get("score"), d.get("rc")) if d else (None, None)
 
 
+def _reasoning(rec: Dict, name: str) -> str:
+    return str(((rec.get("details") or {}).get(name) or {}).get("reasoning") or "")
+
+
 def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Sequence[Task]) -> List[ValidityResult]:
     """The rc rules of CONTRACTS.md on the two gate jobs. nop run (positives): `hidden_test_passes`
     score 0 with rc == 1 (tests failed, not a collection error) and `suite_passes` 1; oracle run:
-    both 1; negatives: `suite_passes` 1 in both runs. Reasons are categorical."""
+    both 1, where a fix test that passes with no test run is `no_test_ran`; negatives:
+    `suite_passes` 1 in both runs. Reasons are categorical (evals.calib.EXCLUSION_REASONS)."""
     nop_by = {r["task_id"]: r for r in nop}
     ora_by = {r["task_id"]: r for r in oracle}
     out = []
@@ -806,7 +820,9 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
             details.update({"reference_rc": hrc, "reference_suite_rc": src})
             ref_fix = hs
             if not t.is_negative and (hs is None or hs < 1.0):
-                reasons.append("reference_fails")
+                # exit 0 with nothing passed is its own reason: the test proves nothing here
+                reasons.append("no_test_ran" if "no_test_ran" in _reasoning(o, "hidden_test_passes")
+                               else "reference_fails")
             if ss is None or ss < 1.0:
                 reasons.append("suite_fails_after_reference")
         out.append(ValidityResult(task_id=t.task_id, eval_id=t.eval_id, valid=not reasons, noop_fix=noop_fix,

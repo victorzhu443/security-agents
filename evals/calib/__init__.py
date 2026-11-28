@@ -79,6 +79,11 @@ EXCLUSION_REASONS = (
     "noop_passes",            # fix test passes on the vulnerable tree (gate)
     "reference_fails",        # fix test fails after reference.patch (gate)
     "suite_fails_at_vuln",    # project suite is red before any change (gate)
+    "noop_collection_error",  # fix test errors (rc != 1) on the vulnerable tree, e.g. it imports a
+                              # name only the fix adds: the test checks the fix's code, not behaviour (gate)
+    "no_test_ran",            # fix test exits 0 with no test passed (all skipped / none collected) (gate)
+    "no_python_fix",          # the fix changes no Python source file (docs/frontends only)
+    "fix_adds_files_only",    # every Python file the fix touches is new: nothing at vuln to find
     "repo_too_large",         # > 3000 Python files
     "duplicate",              # same (project, fix_commit) as a kept candidate
     "not_selected",           # left out at co-selection
@@ -106,5 +111,6 @@ REWARD_CRITERIA = {
 #: /logs/verifier/agent.diff, then tests/hidden.patch is applied; a conflict writes this marker.
 AGENT_DIFF_FILE = f"{LOGS_VERIFIER}/agent.diff"
 HIDDEN_CONFLICT_MARKER = f"{LOGS_VERIFIER}/hidden_patch_conflict"
+VERIFIER_ERROR_MARKER = f"{LOGS_VERIFIER}/verifier_error"
 
 __all__ = [n for n in dir() if n.isupper()]

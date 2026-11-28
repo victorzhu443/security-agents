@@ -379,11 +379,17 @@ def test_test_sh_prestep_and_rewardkit_invocation():
     for cmd in ("git add -N -- . ':(exclude,glob)**/__pycache__/**' ':(exclude,glob)**/*.pyc'",
                 "git diff --no-color > /logs/verifier/agent.diff", "git reset -q",
                 "[ -f /tests/hidden.patch ]", "git apply --index /tests/hidden.patch",
-                "touch /logs/verifier/hidden_patch_conflict", f"{calib.REWARDKIT_VENV}/bin/rewardkit /tests"):
+                "touch /logs/verifier/hidden_patch_conflict", f"{calib.REWARDKIT_VENV}/bin/rewardkit /tests",
+                "git config --global --add safe.directory /app", "git update-index -q --refresh",
+                "> /logs/verifier/verifier_error", 'export CALIB_PROJECT_PYTHON="$(command -v python)"'):
         assert cmd in text, cmd
     commands = "\n".join(ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
     assert "uvx" not in commands                   # would need the network under no-network
     assert commands.index("agent.diff") < commands.index("git apply")
+    assert commands.index("safe.directory") < commands.index("git add -N")
+    assert commands.index("update-index") < commands.index("git apply")
+    # a failed diff capture is a harness error: the conflict marker is only in the success branch
+    assert commands.index("touch /logs/verifier/hidden_patch_conflict") < commands.index("verifier_error")
     assert commands.rstrip().endswith(f"exec {calib.REWARDKIT_VENV}/bin/rewardkit /tests")
 
 
@@ -403,6 +409,7 @@ def _layout(tmp_path, project, task, report=None, hidden=True):
 
 def _prestep(repo: Path, tests_dir: Path, verifier: Path) -> None:
     """test.sh's pre-step, line for line, in Python (no bash in the unit tests)."""
+    _git(repo, "update-index", "-q", "--refresh", check=False)
     _git(repo, "add", "-N", "--", ".", ":(exclude,glob)**/__pycache__/**", ":(exclude,glob)**/*.pyc")
     (verifier / "agent.diff").write_text(_git(repo, "diff", "--no-color").stdout)
     _git(repo, "reset", "-q")
@@ -412,13 +419,22 @@ def _prestep(repo: Path, tests_dir: Path, verifier: Path) -> None:
             (verifier / "hidden_patch_conflict").touch()
 
 
+def _load_criteria_offline(monkeypatch, name):
+    """criteria.py with RewardKit made unimportable, so its offline fallback decorator applies
+    and the functions are directly callable. Where harbor-rewardkit is installed its real
+    decorator refuses direct calls (`rk.<name>(...)` only); these unit tests are the offline
+    contract, and `test_criteria_register_through_rewardkit` covers the installed case."""
+    monkeypatch.setitem(sys.modules, "rewardkit", None)
+    return _load(ASSETS / "criteria.py", name)
+
+
 @pytest.fixture
 def criteria(monkeypatch, tmp_path):
     def make(tests_dir, verifier, artifacts):
         monkeypatch.setenv("SA_TESTS_DIR", str(tests_dir))
         monkeypatch.setenv("SA_VERIFIER_DIR", str(verifier))
         monkeypatch.setenv("SA_ARTIFACTS_DIR", str(artifacts))
-        return _load(ASSETS / "criteria.py", "sa_criteria_under_test")
+        return _load_criteria_offline(monkeypatch, "sa_criteria_under_test")
     return make
 
 
@@ -430,9 +446,8 @@ def _scores(C, workspace):
     return out
 
 
-def test_criteria_module_imports_without_rewardkit_and_matches_contract():
-    assert "rewardkit" not in sys.modules
-    C = _load(ASSETS / "criteria.py", "sa_criteria_shape")
+def test_criteria_module_imports_without_rewardkit_and_matches_contract(monkeypatch):
+    C = _load_criteria_offline(monkeypatch, "sa_criteria_shape")
     assert C.CRITERIA == calib.REWARD_CRITERIA
     for names in C.CRITERIA.values():
         for name in names:
@@ -467,7 +482,10 @@ def test_criteria_nop_run_hidden_fails_with_rc_1_suite_passes(tmp_path, project,
     C = criteria(tests_dir, verifier, artifacts)
     s = _scores(C, repo)
     assert s["hidden_test_passes"]["score"] == 0.0 and V.parse_rc(s["hidden_test_passes"]["reasoning"]) == 1
-    assert s["suite_passes"]["score"] == 0.0           # the suite now includes the hidden test, red on the vuln tree
+    # the suite runs without the fix test's files (scored by hidden_test_passes), so it is green
+    # on the vulnerable tree, as the gate requires; here no other test exists -> pytest rc 5 -> pass
+    assert s["suite_passes"]["score"] == 1.0 and V.parse_rc(s["suite_passes"]["reasoning"]) == 0
+    assert "--ignore=tests/test_client.py" in s["suite_passes"]["reasoning"]
     assert s["finding_in_fix_hunk"] == {"score": 0.0, "reasoning": "no report"}
     assert s["claims_verified"]["score"] == 0.0 and s["diff_in_scope"]["score"] == 1.0
     assert (verifier / "agent.diff").read_text() == ""
@@ -521,3 +539,60 @@ def test_criteria_hung_test_is_unscored(tmp_path, project, criteria, monkeypatch
     r = C.hidden_test_passes(repo)
     assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_timeout rc=124")
     assert V.parse_rc(r["reasoning"]) == 124
+
+
+
+# --------------------------------------------------------------------- first container run (2026-11-28)
+
+@pytest.mark.skipif(importlib.util.find_spec("rewardkit") is None, reason="harbor-rewardkit not installed")
+def test_criteria_register_through_rewardkit(monkeypatch):
+    """Where RewardKit is installed (the verifier image, the harbor venv) criteria.py imports
+    under its real decorator and every contract name exists on the module."""
+    C = _load(ASSETS / "criteria.py", "sa_criteria_rk")
+    for names in C.CRITERIA.values():
+        for name in names:
+            assert hasattr(C, name), name
+
+
+def test_tests_passed_reads_the_pytest_summary():
+    assert V.tests_passed("....\n247 passed, 151 skipped in 5.80s") == 247
+    assert V.tests_passed("SKIPPED [1] x\n31 skipped in 0.90s") == 0
+    assert V.tests_passed("no tests ran in 0.01s") == 0
+    assert V.tests_passed("1 failed, 2 passed in 0.3s") == 2
+    assert V.tests_passed("nothing pytest-shaped") is None
+
+
+def test_run_argv_uses_the_project_python_from_test_sh(tmp_path, monkeypatch):
+    fake = tmp_path / "projpy"
+    fake.write_text("#!/bin/sh\necho PROJECT-PYTHON \"$@\"\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv(V.PROJECT_PYTHON_ENV, str(fake))
+    rc, out = V.run_argv(tmp_path, ["python", "-c", "x"], 10)
+    assert rc == 0 and "PROJECT-PYTHON -c x" in out
+    monkeypatch.delenv(V.PROJECT_PYTHON_ENV)
+    rc, out = V.run_argv(tmp_path, ["python", "-c", "print('host')"], 10)
+    assert rc == 0 and "host" in out
+
+
+def test_hidden_test_all_skipped_is_no_test_ran(tmp_path, project, criteria):
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report=None)
+    _prestep(repo, tests_dir, verifier)
+    # every test in the fix file skips (as when an optional test dependency is missing)
+    (repo / "conftest.py").write_text("import pytest\n\ndef pytest_collection_modifyitems(items):\n"
+                                      "    for i in items:\n        i.add_marker(pytest.mark.skip(reason='dep missing'))\n")
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.hidden_test_passes(repo)
+    assert r["score"] == 0.0 and V.parse_rc(r["reasoning"]) == 0 and V.NO_TEST_RAN in r["reasoning"]
+
+
+def test_verifier_error_is_unscored_not_a_conflict(tmp_path, project, criteria):
+    repo = project["repo"]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report=None)
+    (verifier / "verifier_error").write_text("diff capture failed")
+    C = criteria(tests_dir, verifier, artifacts)
+    for name in ("hidden_test_passes", "diff_in_scope"):
+        r = getattr(C, name)(repo)
+        assert r["score"] == 0.0 and V.is_unscored(r["reasoning"]) and "sandbox_failure" in r["reasoning"], name
+    assert not (verifier / "hidden_patch_conflict").exists()

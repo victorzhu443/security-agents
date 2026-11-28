@@ -5,6 +5,7 @@ fake analyser through a fake adapter. No model, no key, no docker, no harbor, no
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import re
 import sys
@@ -59,6 +60,8 @@ class FakeEnvironment:
 
 # --------------------------------------------------------------------- import / construction
 
+@pytest.mark.skipif(importlib.util.find_spec("harbor") is not None,
+                    reason="harbor is installed here; this checks the no-harbor import path")
 def test_module_imports_without_harbor():
     assert ha.HARBOR_AVAILABLE is False and ha.BaseAgent is object
     assert "harbor" not in sys.modules

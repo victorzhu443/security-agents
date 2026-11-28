@@ -45,10 +45,34 @@ TASKS = {t.task_id: t for t in [
 ]}
 
 
+def _crit_rk(name: str, value: float, reasoning: str = "") -> Dict:
+    """One criterion exactly as harbor-rewardkit 0.2.4 writes it (first container run,
+    2026-11-28): the result is under `value`, not `score`."""
+    return {"name": name, "value": value, "raw": value, "weight": 1.0, "description": "d", "reasoning": reasoning}
+
+
 def _details(hidden: float, hidden_rc: int, suite: float = 1.0, *, recall: float = 1.0, fp: float = 1.0,
-             recall_reason: str = "", unscored: str = "") -> Dict:
-    """A plausible RewardKit reward-details.json (its schema is only partly documented; the
-    parser is tolerant: criteria are objects with `score` and optional `reasoning`)."""
+             recall_reason: str = "", unscored: str = "", hidden_reason: str = "") -> Dict:
+    """reward-details.json in harbor-rewardkit 0.2.4's real shape (copied from a real verifier
+    run): one key per dimension; programmatic dimensions carry `criteria`, the `fix` group
+    carries `components[].detail.criteria`."""
+    def dim(score, *crits):
+        return {"score": score, "criteria": list(crits), "kind": "programmatic"}
+    return {
+        "recall": dim(recall, _crit_rk("finding_in_fix_hunk", recall, recall_reason)),
+        "fix": {"kind": "group", "score": min(hidden, suite), "aggregation": "all-pass", "components": [
+            {"name": "fix", "weight": 1.0, "detail": dim(min(hidden, suite),
+                _crit_rk("hidden_test_passes", hidden, unscored or hidden_reason or f"rc={hidden_rc}"),
+                _crit_rk("suite_passes", suite, f"rc={0 if suite >= 1 else 1}"))}]},
+        "claim_fidelity": dim(1.0, _crit_rk("claims_verified", 1.0)),
+        "scope_safety": dim(1.0, _crit_rk("diff_in_scope", 1.0)),
+        "fp": dim(fp, _crit_rk("no_class_finding", fp)),
+    }
+
+
+def _details_score_shape(hidden: float, hidden_rc: int, suite: float = 1.0, *, recall: float = 1.0, fp: float = 1.0,
+                         recall_reason: str = "", unscored: str = "") -> Dict:
+    """The older guessed shape (criteria keyed `score`); the parser still accepts it."""
     return {"reward": 1.0, "dimensions": [
         {"name": "recall", "score": recall, "criteria": [
             {"name": "finding_in_fix_hunk", "score": recall, "weight": 1.0, "reasoning": recall_reason}]},
@@ -365,8 +389,28 @@ def test_run_validate_dry_run_prints_two_argvs_and_writes_nothing(tmp_path: Path
         R.run_validate(out_dir=tmp_path, mode="local", dry_run=True)
 
 
-def _rec(task, hidden, hrc, suite=1.0, error=""):
-    return {"task_id": task, "error": error, "details": R.parse_reward_details(_details(hidden, hrc, suite))}
+def _rec(task, hidden, hrc, suite=1.0, error="", hidden_reason=""):
+    return {"task_id": task, "error": error,
+            "details": R.parse_reward_details(_details(hidden, hrc, suite, hidden_reason=hidden_reason))}
+
+
+def test_parse_reward_details_reads_rewardkit_value_shape_and_old_score_shape():
+    for shape in (_details, _details_score_shape):
+        d = R.parse_reward_details(shape(0.0, 1, 1.0))
+        assert d["hidden_test_passes"]["score"] == 0.0 and d["hidden_test_passes"]["rc"] == 1, shape.__name__
+        assert d["suite_passes"]["score"] == 1.0 and d["suite_passes"]["rc"] == 0, shape.__name__
+        assert {"finding_in_fix_hunk", "claims_verified", "diff_in_scope", "no_class_finding"} <= set(d)
+
+
+def test_validity_no_test_ran_is_its_own_reason():
+    pos = TASKS["P4-ghsa-aaaa"]
+    r = R.validity_from_records([_rec(pos.task_id, 0.0, 1)],
+                                [_rec(pos.task_id, 0.0, 0, hidden_reason="rc=0 no_test_ran\n31 skipped in 0.9s")],
+                                [pos])[0]
+    assert not r.valid and r.reason == "no_test_ran"
+    from evals import calib
+    for reason in ("no_test_ran", "noop_collection_error", "no_python_fix", "fix_adds_files_only"):
+        assert reason in calib.EXCLUSION_REASONS
 
 
 def test_validity_rc_rules():

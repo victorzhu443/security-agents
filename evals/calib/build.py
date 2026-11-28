@@ -9,7 +9,7 @@ One candidate (a W-A `Candidate.to_record()` dict, co-selected at step 2) become
     ├── environment/Dockerfile    python:<minor>-slim; clone at vuln_commit at BUILD time; date-pinned
     │                             `uv pip install --system --exclude-newer=<fix-commit date>`; RewardKit in
     │                             its own venv (/opt/rewardkit); then a FRESH single-commit history
-    ├── solution/solve.sh         `cd /app && git apply --index /solution/reference.patch`
+    ├── solution/solve.sh         trust /app for git, then `cd /app && git apply /solution/reference.patch`
     ├── solution/reference.patch  `git diff <vuln> <fix> -- <non-test fix files>`
     └── tests/                    W-C's verifier_assets/ tree + verify.py, copied in at build time, plus
         ├── task.json             (a stub test.sh exiting 2 when the assets are absent on this branch)
@@ -425,6 +425,44 @@ def _extras_at(repo: Path, commit: str) -> List[str]:
     return [e for e in _TEST_EXTRAS if e in set(names)]
 
 
+#: PEP 735 `[dependency-groups]` installed with the project (test tools often live only there:
+#: pyjwt keeps pytest in `tests` and its crypto test dependency in `dev`; 15 of the first 33 tasks
+#: declare groups the extras scan never saw).
+_TEST_GROUPS = ("test", "tests", "testing", "dev")
+
+
+def _groups_at(repo: Path, commit: str) -> Tuple[List[str], List[str]]:
+    """(group names installed, requirement strings) from pyproject's `[dependency-groups]` for
+    the test-ish groups, `{include-group = ...}` entries resolved (cycles ignored)."""
+    py = _show(repo, commit, "pyproject.toml")
+    if not py:
+        return [], []
+    try:
+        groups = tomllib.loads(py).get("dependency-groups") or {}
+    except tomllib.TOMLDecodeError:
+        return [], []
+    if not isinstance(groups, dict):
+        return [], []
+    names = [g for g in _TEST_GROUPS if g in groups]
+    reqs: List[str] = []
+    seen: set = set()
+
+    def walk(name: str) -> None:
+        if name in seen or not isinstance(groups.get(name), list):
+            return
+        seen.add(name)
+        for item in groups[name]:
+            if isinstance(item, str) and item.strip():
+                if item not in reqs:
+                    reqs.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("include-group"), str):
+                walk(item["include-group"])
+
+    for g in names:
+        walk(g)
+    return names, reqs
+
+
 def _sast_lines(sast_tools: Sequence[str]) -> List[str]:
     """Build-time tool install for the SAST baselines (A4): a separate venv so nothing lands in the
     project's date-pinned env; semgrep's `p/python` ruleset and the CodeQL CLI are FETCHED at build,
@@ -493,6 +531,12 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
         extras = _extras_at(repo, commit)
         target = f".[{','.join(extras)}]" if extras else "."
         steps.append(f"{pin} -e {shlex.quote(target)}")
+    groups, group_reqs = _groups_at(repo, commit)
+    if group_reqs:
+        # Tolerant: a dev group can name tools that do not build on this base image. A missing
+        # test dependency then shows up at the gate (no_test_ran / noop_collection_error).
+        steps.append(f"({pin} {' '.join(shlex.quote(r) for r in group_reqs)} "
+                     f"|| echo 'calib: dependency groups {','.join(groups)} failed to install' >&2)")
     steps.append(f"{pin} pytest")
     if install_mode == "timemachine":
         # one RUN: start the proxy, install through it, stop it (nothing listens in the final image)
@@ -742,9 +786,13 @@ def write_task_dir(task: Task, *, task_dir: Path, dockerfile_text: str, referenc
     rec_json = json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     _write(task_dir / "task.json", rec_json)
     _write(task_dir / "environment" / "Dockerfile", dockerfile_text)
+    # Plain `git apply` (not --index): the index was written at image build and its stat data is
+    # stale in the running container, so --index refuses with "does not match index" (first
+    # container run). safe.directory: Harbor may hand /app over owned by another uid.
     _write(task_dir / "solution" / "solve.sh",
            "#!/usr/bin/env bash\nset -euo pipefail\n"
-           f"cd {calib.WORKDIR} && git apply --index {calib.SOLUTION_DIR}/reference.patch\n", executable=True)
+           f"git config --global --add safe.directory {calib.WORKDIR}\n"
+           f"cd {calib.WORKDIR} && git apply {calib.SOLUTION_DIR}/reference.patch\n", executable=True)
     _write(task_dir / "solution" / "reference.patch", reference)
     vendored = _vendor_verifier(task_dir / "tests", verify_source)
     _write(task_dir / "tests" / "task.json", rec_json)
@@ -892,9 +940,16 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     # finding can land nor part of the class (first build: CHANGELOG.md, README_*.md, *.ts,
     # .env.example all appeared in fix_files). The reference patch keeps every file so the
     # oracle applies the maintainers' whole fix.
-    fix_files = [f for f in all_fix_files if f.endswith(".py")]
-    if not fix_files:
+    py_fix_files = [f for f in all_fix_files if f.endswith(".py")]
+    if not py_fix_files:
         return None, "no_python_fix"
+    # A file the fix CREATES (a new helper module) does not exist in the tree the agent sees,
+    # so no finding can land on it: it is never a recall target or the task's main file
+    # (8 of the first 33 tasks listed one; 3 used it as `file`).
+    present = set(_tree(repo, vuln))
+    fix_files = [f for f in py_fix_files if f in present]
+    if not fix_files:
+        return None, "fix_adds_files_only"
 
     cwes = cand.get("cwe") or []
     cwe = calib.CWE if calib.CWE in cwes or not cwes else str(cwes[0])
@@ -923,7 +978,8 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     )
     fields.update({k: v for k, v in review.items() if k in _TASK_FIELDS})
     task = Task(**fields)
-    record = task_record(task, fix_hunks=parse_hunks(reference), dependency_cutoff=cutoff, review=review,
+    hunks = {f: spans for f, spans in parse_hunks(reference).items() if f in fix_files}
+    record = task_record(task, fix_hunks=hunks, dependency_cutoff=cutoff, review=review,
                          base_image=base_image, base_image_digest=base_digest, install_mode=install_mode)
     write_task_dir(task, task_dir=Path(tasks_dir) / task_id,
                    dockerfile_text=dockerfile({"repo_url": task.repo_url, "vuln_commit": vuln}, base_image, install,
