@@ -530,6 +530,9 @@ def test_build_all_writes_exclusions_and_survives_a_bad_candidate(fx, tmp_path):
     rows = [json.loads(ln) for ln in (tmp_path / "exclusions.jsonl").read_text().splitlines()]
     assert rows == [{"ghsa_id": "GHSA-zzzz-zzzz-zzzz", "note": "", "project": "x/y", "reason": "fix_ref_unresolvable"}]
     assert all(r["reason"] in calib.EXCLUSION_REASONS for r in rows)
+    # the gate and calib-split read tasks.jsonl beside tasks/; it was never written (validity run 2)
+    recs = [json.loads(ln) for ln in (tmp_path / "tasks.jsonl").read_text().splitlines()]
+    assert [r["task_id"] for r in recs] == res["task_ids"] and Task(**recs[0]) == res["tasks"][0]
 
 
 def test_tasks_jsonl_round_trips_and_repos_yaml(built, tmp_path):

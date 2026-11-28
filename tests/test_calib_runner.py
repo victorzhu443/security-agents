@@ -399,28 +399,44 @@ def _tasks_jsonl(tmp_path: Path, n: int) -> Path:
     return p
 
 
+def _task_dirs(tmp_path: Path, n: int) -> Path:
+    d = tmp_path / "tasks"
+    for i in range(n):
+        (d / f"P4-t{i}").mkdir(parents=True)
+        (d / f"P4-t{i}" / "task.toml").write_text("")
+    (d / "not-a-task").mkdir()
+    return d
+
+
 def test_run_validate_batches_tasks_and_clears_the_build_cache_before_each_batch(tmp_path: Path):
     calls = []
-    R.run_validate(out_dir=tmp_path / "res", tasks_dir=Path("/t/tasks"), tasks_path=_tasks_jsonl(tmp_path, 5),
-                   batch=2, log=None, runner=lambda a, **kw: calls.append(list(a)))
-    harbor = [c for c in calls if c[:2] == ["harbor", "run"]]
+    tasks_dir = _task_dirs(tmp_path, 5)
+
+    def go(out, **kw):
+        calls.clear()
+        R.run_validate(out_dir=tmp_path / out, tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 5), log=None,
+                       runner=lambda a, **k: calls.append(list(a)), **kw)
+        return [c for c in calls if c[:2] == ["harbor", "run"]]
+
+    harbor = go("res", batch=2)
     prunes = [i for i, c in enumerate(calls) if c == R.PRUNE_BUILD_CACHE]
     assert len(harbor) == 6 and len(prunes) == 3                       # 3 batches x (nop, oracle), one prune each
     assert [c[c.index("-a") + 1] for c in harbor] == ["nop", "oracle"] * 3
     first = harbor[0]
-    assert [first[i + 1] for i, x in enumerate(first) if x == "-i"] == ["P4-t0", "P4-t1"]
+    assert [first[i + 1] for i, x in enumerate(first) if x == "-i"] == ["P4-t0", "P4-t1"]   # the task dirs
     assert all(calls[i + 1][calls[i + 1].index("-a") + 1] == "nop" for i in prunes)      # before each batch
     assert prunes[0] == 0                                               # the first batch too
     assert len({c[c.index("--job-name") + 1] for c in harbor}) == 6
-    # unbatched, or not docker: one job per leg and no clearing
-    calls.clear()
-    R.run_validate(out_dir=tmp_path / "res2", tasks_dir=Path("/t/tasks"), tasks_path=_tasks_jsonl(tmp_path, 5),
-                   batch=2, env="modal", log=None, runner=lambda a, **kw: calls.append(list(a)))
-    assert len(calls) == 6 and R.PRUNE_BUILD_CACHE not in calls          # no local build cache to clear
-    calls.clear()
-    R.run_validate(out_dir=tmp_path / "res3", tasks_dir=Path("/t/tasks"), tasks_path=_tasks_jsonl(tmp_path, 5),
-                   log=None, runner=lambda a, **kw: calls.append(list(a)))
-    assert len(calls) == 2 and "-i" not in calls[0] and R.PRUNE_BUILD_CACHE not in calls
+    assert len(go("res2", batch=2, env="modal")) == 6 and R.PRUNE_BUILD_CACHE not in calls   # no local cache
+    harbor = go("res3")                                                  # unbatched: one job per leg
+    assert len(calls) == 2 and "-i" not in harbor[0]
+
+
+def test_run_validate_refuses_to_start_without_tasks_jsonl(tmp_path: Path):
+    """Validity run 2 batched nothing and would have judged nothing: tasks.jsonl did not exist."""
+    with pytest.raises(R.CalibError, match="no tasks"):
+        R.run_validate(out_dir=tmp_path / "res", tasks_dir=_task_dirs(tmp_path, 2), tasks_path=tmp_path / "none.jsonl",
+                       log=None, runner=lambda a, **k: pytest.fail("started harbor"))
 
 
 def _rec(task, hidden, hrc, suite=1.0, error="", hidden_reason=""):

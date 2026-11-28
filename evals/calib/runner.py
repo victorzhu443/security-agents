@@ -859,7 +859,13 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     run_id = make_run_id()
     run_dir = Path(out_dir) / run_id
     jobs_dir = run_dir / "jobs"
-    chunks = _batches([t.task_id for t in _load_tasks(tasks_path)], batch)
+    tasks = _load_tasks(tasks_path)
+    if not tasks and not dry_run:
+        raise CalibError(f"no tasks at {tasks_path}: the gate would judge nothing (run calib-build first)")
+    # batches name the task dirs Harbor will run (task.toml present), so they cannot disagree with -p
+    ids = sorted(d.name for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()) \
+        if Path(tasks_dir).is_dir() else [t.task_id for t in tasks]
+    chunks = _batches(ids, batch)
     plan: List[Tuple[str, str, List[str]]] = []          # (leg, job_name, argv)
     for b, ids in enumerate(chunks, 1):
         for leg in ("nop", "oracle"):
@@ -885,7 +891,6 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
         runner(a, cwd=str(REPO), check=False)
         jd = jobs_dir / job
         recs[leg] += parse_job(jd) if (jd / "result.json").is_file() else []
-    tasks = _load_tasks(tasks_path)
     results = validity_from_records(recs["nop"], recs["oracle"], tasks)
     doc = {"run_id": run_id, "generated": dt.datetime.now(dt.timezone.utc).isoformat(), "mode": "harbor", "backend": env,
            "results": [r.to_record() for r in results], "valid": [r.task_id for r in results if r.valid],

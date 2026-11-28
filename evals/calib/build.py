@@ -1103,6 +1103,10 @@ def build_all(cands: Iterable[Dict], *, work: Path, dry_run: bool = False, log=p
         p = Path(exclusions_file)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in exclusions))
+    if not dry_run:
+        # tasks.jsonl sits beside tasks/ (TASKS_JSONL for the default dir): calib-validate's gate and
+        # calib-split read it. It was never written, so the gate saw no tasks and judged nothing.
+        write_tasks_jsonl(tasks, tasks_dir.parent / TASKS_JSONL.name)
     return result
 
 
