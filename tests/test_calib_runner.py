@@ -389,6 +389,39 @@ def test_run_validate_dry_run_prints_two_argvs_and_writes_nothing(tmp_path: Path
         R.run_validate(out_dir=tmp_path, mode="local", dry_run=True)
 
 
+def _tasks_jsonl(tmp_path: Path, n: int) -> Path:
+    p = tmp_path / "tasks.jsonl"
+    p.write_text("".join(json.dumps({"task_id": f"P4-t{i}", "eval_id": "security.calib.egress.v1", "repo": "r",
+                                     "repo_url": "u", "commit": "c", "property": "P4", "description": "", "file": "f",
+                                     "find": "", "replace": "", "hidden_test": "", "suite_test": "",
+                                     "container_test": [], "pythonpath": [], "agent": "a", "canary": "x"}) + "\n"
+                         for i in range(n)))
+    return p
+
+
+def test_run_validate_batches_tasks_and_clears_the_build_cache_between_batches(tmp_path: Path):
+    calls = []
+    R.run_validate(out_dir=tmp_path / "res", tasks_dir=Path("/t/tasks"), tasks_path=_tasks_jsonl(tmp_path, 5),
+                   batch=2, log=None, runner=lambda a, **kw: calls.append(list(a)))
+    harbor = [c for c in calls if c[:2] == ["harbor", "run"]]
+    prunes = [i for i, c in enumerate(calls) if c == R.PRUNE_BUILD_CACHE]
+    assert len(harbor) == 6 and len(prunes) == 3                       # 3 batches x (nop, oracle), one prune each
+    assert [c[c.index("-a") + 1] for c in harbor] == ["nop", "oracle"] * 3
+    first = harbor[0]
+    assert [first[i + 1] for i, x in enumerate(first) if x == "-i"] == ["P4-t0", "P4-t1"]
+    assert all(calls[i - 1][calls[i - 1].index("-a") + 1] == "oracle" for i in prunes)   # after both legs
+    assert len({c[c.index("--job-name") + 1] for c in harbor}) == 6
+    # unbatched, or not docker: one job per leg and no clearing
+    calls.clear()
+    R.run_validate(out_dir=tmp_path / "res2", tasks_dir=Path("/t/tasks"), tasks_path=_tasks_jsonl(tmp_path, 5),
+                   batch=2, env="modal", log=None, runner=lambda a, **kw: calls.append(list(a)))
+    assert len(calls) == 6 and R.PRUNE_BUILD_CACHE not in calls          # no local build cache to clear
+    calls.clear()
+    R.run_validate(out_dir=tmp_path / "res3", tasks_dir=Path("/t/tasks"), tasks_path=_tasks_jsonl(tmp_path, 5),
+                   log=None, runner=lambda a, **kw: calls.append(list(a)))
+    assert len(calls) == 2 and "-i" not in calls[0] and R.PRUNE_BUILD_CACHE not in calls
+
+
 def _rec(task, hidden, hrc, suite=1.0, error="", hidden_reason=""):
     return {"task_id": task, "error": error,
             "details": R.parse_reward_details(_details(hidden, hrc, suite, hidden_reason=hidden_reason))}

@@ -98,7 +98,7 @@ __all__ = ["resolve_commits", "changed_files", "detect_library", "hidden_patch",
            "fix_test_argv", "suite_test_argv", "python_requires", "image_recipe", "dockerfile",
            "task_toml", "instruction_text", "build_task", "build_all", "write_tasks_jsonl",
            "load_calib_repos", "load_base_digests", "write_base_digests", "is_test_path", "parse_hunks", "commit_date",
-           "verifier_vendored", "needs_archive_apt", "task_record", "write_task_dir"]
+           "verifier_vendored", "APT_LINE", "task_record", "write_task_dir"]
 
 
 # --------------------------------------------------------------------- git helpers
@@ -549,26 +549,28 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
     return base, lines
 
 
-_BASE_MINOR = re.compile(r"python:3\.(\d{1,2})-")
-#: Debian images under an EOL slim tag (< 3.11) have their apt suites moved to archive.debian.org
-#: (A7): rewrite both the classic sources.list and deb822 *.sources before any apt line.
+#: apt sources for a Debian release that has left the mirrors (moved to archive.debian.org). Applied
+#: only when `apt-get update` fails against the image's own sources: the Python minor does not tell
+#: the Debian release (the digest-pinned python:3.9/3.10-slim images are current trixie, which the
+#: archive does not carry — keying this on Python < 3.11 broke every such build in the first run).
 ARCHIVE_APT_FIX = (
     "for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do "
     "[ -f \"$f\" ] && sed -i -e 's|deb.debian.org|archive.debian.org|g' -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' "
     "-e 's|security.debian.org|archive.debian.org|g' -e 's/ [a-z]*-updates//g' -e '/-updates /d' \"$f\"; done; "
     "echo 'Acquire::Check-Valid-Until \"false\";' > /etc/apt/apt.conf.d/99archive"
 )
-
-
-def needs_archive_apt(base_image: str) -> bool:
-    m = _BASE_MINOR.search(base_image)
-    return bool(m) and int(m.group(1)) < 11
+#: apt packages of every task image: git for the tree, and a C toolchain because the slim images have
+#: none and date-pinned dependency sets include sdists with C extensions (yara-python, safe-pysha3).
+APT_PACKAGES = ("git", "ca-certificates", "build-essential")
+APT_LINE = ("(apt-get update || { " + ARCHIVE_APT_FIX + "; apt-get update; }) "
+            "&& apt-get install -y --no-install-recommends " + " ".join(APT_PACKAGES) + " "
+            "&& rm -rf /var/lib/apt/lists/*")
 
 
 def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_digest: Optional[str] = None) -> str:
     """The task image: `base_image` (pinned by digest when `base_digest` is given: `FROM
-    python:<minor>-slim@sha256:<digest>`), git via apt (the one apt package; EOL tags get the
-    archive.debian.org sources fix first), the project cloned at `cand["vuln_commit"]` from
+    python:<minor>-slim@sha256:<digest>`), git and a C toolchain via apt (APT_LINE; the
+    archive.debian.org sources fix only if the image's own sources fail), the project cloned at `cand["vuln_commit"]` from
     `cand["repo_url"]` at BUILD time into /app, the install lines, then a fresh single-commit
     history so no upstream object (and so no later fix) exists in the tree. Mentions the
     vulnerable commit only — never the fix commit."""
@@ -588,11 +590,8 @@ def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_dige
         "ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 "
         "UV_LINK_MODE=copy UV_NO_CACHE=1",
     ]
-    if needs_archive_apt(base_image):
-        lines.append(f"RUN {ARCHIVE_APT_FIX}")
     lines += [
-        "RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates "
-        "&& rm -rf /var/lib/apt/lists/*",
+        f"RUN {APT_LINE}",
         "# The project at its pinned commit (network at BUILD time only; the task runs with none).",
         f"RUN git clone --quiet {shlex.quote(url)} {calib.WORKDIR} && cd {calib.WORKDIR} "
         f"&& (git cat-file -e {sha}^{{commit}} 2>/dev/null || git fetch --quiet origin {sha}) "

@@ -590,12 +590,16 @@ def test_a7_base_digest_pins_from_line_and_metadata(fx, tmp_path):
     assert build.load_base_digests(repos) == {"python:3.11-slim": digest}      # the build kept the table
 
 
-def test_a7_eol_tag_gets_archive_sources_before_apt():
-    old = build.dockerfile({"repo_url": "u", "vuln_commit": "c" * 40}, "python:3.9-slim", ["x"])
-    assert "archive.debian.org" in old and old.index("archive.debian.org") < old.index("apt-get update")
-    assert build.needs_archive_apt("python:3.10-slim") and not build.needs_archive_apt("python:3.11-slim")
-    new = build.dockerfile({"repo_url": "u", "vuln_commit": "c" * 40}, "python:3.12-slim", ["x"])
-    assert "archive.debian.org" not in new
+def test_archive_sources_only_as_a_fallback_and_a_c_toolchain_on_every_image():
+    # The Python minor does not tell the Debian release: python:3.9-slim is current trixie, so a
+    # rewrite keyed on the minor broke its apt. The rewrite runs only when apt-get update fails.
+    for base in ("python:3.9-slim", "python:3.12-slim", "python:3.14-slim"):
+        df = build.dockerfile({"repo_url": "u", "vuln_commit": "c" * 40}, base, ["x"])
+        apt = next(l for l in df.splitlines() if "apt-get" in l)
+        assert apt.startswith("RUN (apt-get update || {") and "archive.debian.org" in apt
+        assert apt.index("apt-get update ||") < apt.index("archive.debian.org") < apt.index("install -y")
+        assert "build-essential" in apt and "git" in apt
+        assert sum("archive.debian.org" in l for l in df.splitlines()) == 1     # no unconditional RUN rewrite
 
 
 def test_a7_timemachine_install_mode(fx, tmp_path):
