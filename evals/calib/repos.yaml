@@ -504,13 +504,27 @@ repos:
     commit: c2f4bc0f4e4bb4d00f06750dcabf1d9c74c0d3b4
     visibility: public
     image:
-      base: python:3.14-slim
+      base: python:3.13-slim
       install:
       - pip install --no-cache-dir uv
       - uv pip install --system --exclude-newer=2026-06-16T10:12:10-04:00 -e .
       - '(uv pip install --system --exclude-newer=2026-06-16T10:12:10-04:00 ''poetry-dynamic-versioning>=0.21.4,<1.11.0'' ''urllib3>=2.7.0,<3'' ''werkzeug>=2.3.4,<4.0.0'' ''pytest-env>=0.8.2,<1.2.0'' ''pre-commit>=3.4,<5.0'' ''pytest-cov>=5,<8'' ''pytest-rerunfailures>=14,<17'' ''pytest-timeout>=2.3.1,<3'' ''pytest-httpserver>=1.0.11,<2'' ''pytest>=9.0.3,<10'' ''pytest-asyncio>=1.2.0'' ''uvicorn>=0.32,<0.40'' ''fastapi>=0.133.0,<0.138.0'' ''pytest-httpx>=0.35'' ''pytest-benchmark>=4,<6'' ruff==0.15.4 ''pymdown-extensions>=10.21.3,<11'' ''griffe>=1,<2'' || for r in ''poetry-dynamic-versioning>=0.21.4,<1.11.0'' ''urllib3>=2.7.0,<3'' ''werkzeug>=2.3.4,<4.0.0'' ''pytest-env>=0.8.2,<1.2.0'' ''pre-commit>=3.4,<5.0'' ''pytest-cov>=5,<8'' ''pytest-rerunfailures>=14,<17'' ''pytest-timeout>=2.3.1,<3'' ''pytest-httpserver>=1.0.11,<2'' ''pytest>=9.0.3,<10'' ''pytest-asyncio>=1.2.0'' ''uvicorn>=0.32,<0.40'' ''fastapi>=0.133.0,<0.138.0'' ''pytest-httpx>=0.35'' ''pytest-benchmark>=4,<6'' ruff==0.15.4 ''pymdown-extensions>=10.21.3,<11''
         ''griffe>=1,<2''; do uv pip install --system --exclude-newer=2026-06-16T10:12:10-04:00 "$r" || echo "calib: dependency group requirement $r (dev) failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-06-16T10:12:10-04:00 pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-neg-chainlit-chainlit-fixed:
+    url: https://github.com/Chainlit/chainlit
+    local_path: .cache/calib/P4-neg-chainlit-chainlit-fixed
+    commit: 0565fd0eccb915fce159929598b053ed79f6e0c9
+    visibility: public
+    image:
+      base: python:3.13-slim
+      install:
+      - pip install --no-cache-dir uv
+      - uv export --frozen --no-hashes --no-emit-project --no-emit-workspace -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-08-25T18:29:43+02:00 -r /tmp/requirements.lock.txt
+      - uv pip install --system --exclude-newer=2026-08-25T18:29:43+02:00 -e 'backend/[tests]'
+      - '(uv pip install --system --exclude-newer=2026-08-25T18:29:43+02:00 ''actionlint-py>=1.7.12.24'' hatchling ''ruff>=0.13.3,<1.0.0'' || for r in ''actionlint-py>=1.7.12.24'' hatchling ''ruff>=0.13.3,<1.0.0''; do uv pip install --system --exclude-newer=2026-08-25T18:29:43+02:00 "$r" || echo "calib: dependency group requirement $r (dev) failed to install" >&2; done)'
+      - uv pip install --system --exclude-newer=2026-08-25T18:29:43+02:00 pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
   P4-neg-dgtlmoon-changedetection.io-fixed:
     url: https://github.com/dgtlmoon/changedetection.io
@@ -521,7 +535,7 @@ repos:
       base: python:3.13-slim
       install:
       - pip install --no-cache-dir uv
-      - uv pip install --system --exclude-newer=2026-02-23T21:56:43+01:00 -r requirements.txt
+      - '(uv pip install --system --exclude-newer=2026-02-23T21:56:43+01:00 -r requirements.txt || sed -e ''s/[[:space:]]#.*//'' requirements.txt | grep -vE ''^[[:space:]]*(#|-|$)'' | while read -r r; do uv pip install --system --exclude-newer=2026-02-23T21:56:43+01:00 "$r" || echo "calib: requirement $r from requirements.txt failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-02-23T21:56:43+01:00 -e .
       - uv pip install --system --exclude-newer=2026-02-23T21:56:43+01:00 pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
@@ -534,7 +548,7 @@ repos:
       base: python:3.12-slim
       install:
       - pip install --no-cache-dir uv
-      - uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-09-29T14:49:16+02:00 -r /tmp/requirements.lock.txt
+      - uv export --frozen --no-hashes --no-emit-project --no-emit-workspace -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-09-29T14:49:16+02:00 -r /tmp/requirements.lock.txt
       - uv pip install --system --exclude-newer=2026-09-29T14:49:16+02:00 -e '.[all]'
       - '(uv pip install --system --exclude-newer=2026-09-29T14:49:16+02:00 ty==0.0.33 ''types-setuptools~=70.3'' ''pandas-stubs~=2.1'' ''types-openpyxl~=3.1'' ''types-requests~=2.31'' ''boto3-stubs~=1.37'' ''types-urllib3~=1.26'' ''types-tqdm~=4.67'' ''types-defusedxml>=0.7.0.20250822,<0.8.0'' dprint-py==0.53.1.0 ''fastapi>=0.115'' ''uvicorn>=0.30'' ''prek>=0.3.10'' ''tach>=0.34.0,<1'' ''coverage~=7.6'' ''pytest~=9.0.3'' ''pytest-cov>=6.1.1'' ''pytest-dependency~=0.6'' ''pytest-durations~=1.6.1'' ''pytest-xdist~=3.3'' ''ipykernel~=6.29'' ''ipywidgets~=8.1'' ''nbqa~=1.9'' ''python-semantic-release~=7.32'' ''matplotlib>=3.10.9'' || for r in ty==0.0.33 ''types-setuptools~=70.3'' ''pandas-stubs~=2.1'' ''types-openpyxl~=3.1'' ''types-requests~=2.31'' ''boto3-stubs~=1.37'' ''types-urllib3~=1.26'' ''types-tqdm~=4.67'' ''types-defusedxml>=0.7.0.20250822,<0.8.0'' dprint-py==0.53.1.0 ''fastapi>=0.115'' ''uvicorn>=0.30'' ''prek>=0.3.10'' ''tach>=0.34.0,<1'' ''coverage~=7.6'' ''pytest~=9.0.3'' ''pytest-cov>=6.1.1''
         ''pytest-dependency~=0.6'' ''pytest-durations~=1.6.1'' ''pytest-xdist~=3.3'' ''ipykernel~=6.29'' ''ipywidgets~=8.1'' ''nbqa~=1.9'' ''python-semantic-release~=7.32'' ''matplotlib>=3.10.9''; do uv pip install --system --exclude-newer=2026-09-29T14:49:16+02:00 "$r" || echo "calib: dependency group requirement $r (dev) failed to install" >&2; done)'
@@ -549,7 +563,7 @@ repos:
       base: python:3.12-slim
       install:
       - pip install --no-cache-dir uv
-      - uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-06-11T19:31:34-07:00 -r /tmp/requirements.lock.txt
+      - uv export --frozen --no-hashes --no-emit-project --no-emit-workspace -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-06-11T19:31:34-07:00 -r /tmp/requirements.lock.txt
       - uv pip install --system --exclude-newer=2026-06-11T19:31:34-07:00 -e '.[all]'
       - uv pip install --system --exclude-newer=2026-06-11T19:31:34-07:00 -e 'node/[dev]'
       - '(uv pip install --system --exclude-newer=2026-06-11T19:31:34-07:00 ''pytest>=8.0'' ''pytest-asyncio>=0.23'' ''pytest-cov>=5.0'' ''pytest-timeout>=2.3'' ''respx>=0.21'' ''ruff>=0.4'' ''mypy>=1.10'' ''types-PyYAML>=6.0'' ''bandit>=1.7'' ''pip-audit>=2.7'' ''pip>=26.1.2'' ''hypothesis>=6.100'' ''httpx>=0.28.1'' ''pytest>=9.0.3'' ''pytest-asyncio>=1.3.0'' || for r in ''pytest>=8.0'' ''pytest-asyncio>=0.23'' ''pytest-cov>=5.0'' ''pytest-timeout>=2.3'' ''respx>=0.21'' ''ruff>=0.4'' ''mypy>=1.10'' ''types-PyYAML>=6.0'' ''bandit>=1.7'' ''pip-audit>=2.7'' ''pip>=26.1.2'' ''hypothesis>=6.100'' ''httpx>=0.28.1'' ''pytest>=9.0.3'' ''pytest-asyncio>=1.3.0''; do uv pip install --system --exclude-newer=2026-06-11T19:31:34-07:00 "$r" || echo "calib: dependency group requirement $r (dev) failed to install" >&2; done)'
@@ -564,9 +578,21 @@ repos:
       base: python:3.14-slim
       install:
       - pip install --no-cache-dir uv
-      - uv pip install --system --exclude-newer=2026-11-26T15:11:52Z -r requirements.txt
+      - '(uv pip install --system --exclude-newer=2026-11-26T15:11:52Z -r requirements.txt || sed -e ''s/[[:space:]]#.*//'' requirements.txt | grep -vE ''^[[:space:]]*(#|-|$)'' | while read -r r; do uv pip install --system --exclude-newer=2026-11-26T15:11:52Z "$r" || echo "calib: requirement $r from requirements.txt failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-11-26T15:11:52Z -e .
       - uv pip install --system --exclude-newer=2026-11-26T15:11:52Z pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-neg-ethereum-web3.py-fixed:
+    url: https://github.com/ethereum/web3.py
+    local_path: .cache/calib/P4-neg-ethereum-web3.py-fixed
+    commit: b1c57bb0a124359c9902daaefab4d8af7c3c4c1e
+    visibility: public
+    image:
+      base: python:3.13-slim
+      install:
+      - pip install --no-cache-dir uv
+      - uv pip install --system --exclude-newer=2026-04-01T10:22:27-06:00 -e '.[test,dev]'
+      - uv pip install --system --exclude-newer=2026-04-01T10:22:27-06:00 pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
   P4-neg-flytohub-flyto-core-fixed:
     url: https://github.com/flytohub/flyto-core
@@ -577,7 +603,7 @@ repos:
       base: python:3.11-slim
       install:
       - pip install --no-cache-dir uv
-      - uv pip install --system --exclude-newer=2026-07-11T11:46:34+08:00 -r requirements.txt
+      - '(uv pip install --system --exclude-newer=2026-07-11T11:46:34+08:00 -r requirements.txt || sed -e ''s/[[:space:]]#.*//'' requirements.txt | grep -vE ''^[[:space:]]*(#|-|$)'' | while read -r r; do uv pip install --system --exclude-newer=2026-07-11T11:46:34+08:00 "$r" || echo "calib: requirement $r from requirements.txt failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-07-11T11:46:34+08:00 -e '.[dev,all]'
       - uv pip install --system --exclude-newer=2026-07-11T11:46:34+08:00 pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
@@ -614,9 +640,23 @@ repos:
       base: python:3.12-slim
       install:
       - pip install --no-cache-dir uv
-      - uv pip install --system --exclude-newer=2026-02-17T14:33:51-05:00 -r requirements.txt
+      - '(uv pip install --system --exclude-newer=2026-02-17T14:33:51-05:00 -r requirements.txt || sed -e ''s/[[:space:]]#.*//'' requirements.txt | grep -vE ''^[[:space:]]*(#|-|$)'' | while read -r r; do uv pip install --system --exclude-newer=2026-02-17T14:33:51-05:00 "$r" || echo "calib: requirement $r from requirements.txt failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-02-17T14:33:51-05:00 -e .
       - uv pip install --system --exclude-newer=2026-02-17T14:33:51-05:00 pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-neg-heartexlabs-label-studio-fixed:
+    url: https://github.com/heartexlabs/label-studio
+    local_path: .cache/calib/P4-neg-heartexlabs-label-studio-fixed
+    commit: 501142cb815ac964b0c600c491885b67386870c2
+    visibility: public
+    image:
+      base: python:3.9-slim
+      install:
+      - apt-get update && apt-get install -y --no-install-recommends default-libmysqlclient-dev pkg-config && rm -rf /var/lib/apt/lists/*
+      - pip install --no-cache-dir uv
+      - '(uv pip install --system --exclude-newer=2022-08-23T18:06:49-03:00 -r deploy/requirements-test.txt || sed -e ''s/[[:space:]]#.*//'' deploy/requirements-test.txt | grep -vE ''^[[:space:]]*(#|-|$)'' | while read -r r; do uv pip install --system --exclude-newer=2022-08-23T18:06:49-03:00 "$r" || echo "calib: requirement $r from deploy/requirements-test.txt failed to install" >&2; done)'
+      - uv pip install --system --exclude-newer=2022-08-23T18:06:49-03:00 -e .
+      - uv pip install --system --exclude-newer=2022-08-23T18:06:49-03:00 pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
   P4-neg-hkuds-nanobot-fixed:
     url: https://github.com/HKUDS/nanobot
@@ -624,7 +664,7 @@ repos:
     commit: 545294c62c0947da40eb5b65288aaf02b5fdf632
     visibility: public
     image:
-      base: python:3.14-slim
+      base: python:3.13-slim
       install:
       - pip install --no-cache-dir uv
       - uv pip install --system --exclude-newer=2026-05-22T23:10:13+08:00 -e '.[dev]'
@@ -639,7 +679,6 @@ repos:
       base: python:3.11-slim
       install:
       - pip install --no-cache-dir uv
-      - uv pip install --system --exclude-newer=2026-05-03T22:42:20+08:00 -e '.[dev]'
       - uv pip install --system --exclude-newer=2026-05-03T22:42:20+08:00 pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
   P4-neg-jpadilla-pyjwt-fixed:
@@ -648,12 +687,25 @@ repos:
     commit: 0a795b8e1f6ef08f634aa7086fc41cc6d5ce3e56
     visibility: public
     image:
-      base: python:3.14-slim
+      base: python:3.13-slim
       install:
       - pip install --no-cache-dir uv
       - uv pip install --system --exclude-newer=2026-09-09T20:20:46-04:00 -e .
       - '(uv pip install --system --exclude-newer=2026-09-09T20:20:46-04:00 ''coverage[toml]==7.10.7'' ''pytest>=8.4.2,<9.0.0'' ''cryptography>=3.4.0'' pre-commit sphinx sphinx-rtd-theme zope.interface || for r in ''coverage[toml]==7.10.7'' ''pytest>=8.4.2,<9.0.0'' ''cryptography>=3.4.0'' pre-commit sphinx sphinx-rtd-theme zope.interface; do uv pip install --system --exclude-newer=2026-09-09T20:20:46-04:00 "$r" || echo "calib: dependency group requirement $r (tests,dev) failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-09-09T20:20:46-04:00 pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-neg-jupyterhub-jupyter-server-proxy-fixed:
+    url: https://github.com/jupyterhub/jupyter-server-proxy
+    local_path: .cache/calib/P4-neg-jupyterhub-jupyter-server-proxy-fixed
+    commit: fd31930bacd12188c448c886e0783529436b99eb
+    visibility: public
+    image:
+      base: python:3.9-slim
+      install:
+      - apt-get update && apt-get install -y --no-install-recommends nodejs npm && rm -rf /var/lib/apt/lists/*
+      - pip install --no-cache-dir uv
+      - uv pip install --system --exclude-newer=2022-01-24T22:30:00Z -e '.[test]'
+      - uv pip install --system --exclude-newer=2022-01-24T22:30:00Z pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
   P4-neg-koxudaxi-datamodel-code-generator-fixed:
     url: https://github.com/koxudaxi/datamodel-code-generator
@@ -661,14 +713,29 @@ repos:
     commit: 25c8b7e497419eb20b230fa3318c04f9bebc5a6f
     visibility: public
     image:
-      base: python:3.14-slim
+      base: python:3.13-slim
       install:
       - pip install --no-cache-dir uv
-      - uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-06-11T08:09:31+09:00 -r /tmp/requirements.lock.txt
+      - uv export --frozen --no-hashes --no-emit-project --no-emit-workspace -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-06-11T08:09:31+09:00 -r /tmp/requirements.lock.txt
       - uv pip install --system --exclude-newer=2026-06-11T08:09:31+09:00 -e '.[all]'
       - '(uv pip install --system --exclude-newer=2026-06-11T08:09:31+09:00 ''email-validator>=2.2'' ''hypothesis>=6.136.6'' ''hypothesis-jsonschema>=0.23.1'' ''inline-snapshot>=0.31.1'' ''jsonschema>=4.24'' ''msgspec>=0.18'' ''pytest>=8.3.4'' ''pytest-cov>=5'' ''pytest-mock>=3.14'' ''pytest-timeout>=2.4'' ''pytest-xdist>=3.3.1'' ''time-machine>=3.1'' ''watchfiles>=1.1'' ''covdefaults>=2.3'' ''coverage[toml]>=7.6.1'' ''diff-cover>=9.7.2'' ''zensical>=0.0.43; python_version>=''"''"''3.10''"''"'''' ''prek>=0.2.22'' ''check-wheel-contents>=0.6.1'' ''twine>=6.1'' ''uv>=0.5.22'' ''t-linter>=0.8'' ''tdom>=0.1.16; python_version>=''"''"''3.14''"''"'''' ''ty>=0.0.8'' types-jinja2 types-pyyaml ''types-setuptools>=67.6.0.5,<70'' types-toml || for r in ''email-validator>=2.2'' ''hypothesis>=6.136.6'' ''hypothesis-jsonschema>=0.23.1'' ''inline-snapshot>=0.31.1'' ''jsonschema>=4.24'' ''msgspec>=0.18'' ''pytest>=8.3.4'' ''pytest-cov>=5'' ''pytest-mock>=3.14'' ''pytest-timeout>=2.4'' ''pytest-xdist>=3.3.1''
         ''time-machine>=3.1'' ''watchfiles>=1.1'' ''covdefaults>=2.3'' ''coverage[toml]>=7.6.1'' ''diff-cover>=9.7.2'' ''zensical>=0.0.43; python_version>=''"''"''3.10''"''"'''' ''prek>=0.2.22'' ''check-wheel-contents>=0.6.1'' ''twine>=6.1'' ''uv>=0.5.22'' ''t-linter>=0.8'' ''tdom>=0.1.16; python_version>=''"''"''3.14''"''"'''' ''ty>=0.0.8'' types-jinja2 types-pyyaml ''types-setuptools>=67.6.0.5,<70'' types-toml; do uv pip install --system --exclude-newer=2026-06-11T08:09:31+09:00 "$r" || echo "calib: dependency group requirement $r (test,dev) failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-06-11T08:09:31+09:00 pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-neg-matrix-org-synapse-fixed:
+    url: https://github.com/matrix-org/synapse
+    local_path: .cache/calib/P4-neg-matrix-org-synapse-fixed
+    commit: 4ee82c0576baed6358e3818e8c22e01bde6afd02
+    visibility: public
+    image:
+      base: python:3.10-slim
+      install:
+      - apt-get update && apt-get install -y --no-install-recommends libpq-dev cargo rustc && rm -rf /var/lib/apt/lists/*
+      - pip install --no-cache-dir uv
+      - uv pip install --system --exclude-newer=2023-05-16T16:25:01-04:00 -e '.[test,all]'
+      - '(uv pip install --system --exclude-newer=2023-05-16T16:25:01-04:00 ''isort>=5.10.1'' ''black>=22.3.0'' ruff==0.0.265 mypy mypy-zope ''types-bleach>=4.1.0'' ''types-commonmark>=0.9.2'' ''types-jsonschema>=3.2.0'' ''types-netaddr>=0.8.0.6'' ''types-opentracing>=2.4.2'' ''types-Pillow>=8.3.4'' ''types-psycopg2>=2.9.9'' ''types-pyOpenSSL>=20.0.7'' ''types-PyYAML>=5.4.10'' ''types-requests>=2.26.0'' ''types-setuptools>=57.4.0'' ''parameterized>=0.7.4'' ''idna>=2.5'' ''click>=8.1.3'' ''GitPython>=3.1.20'' ''commonmark>=0.9.1'' ''pygithub>=1.55'' twine ''towncrier>=18.6.0rc1'' ''tomli>=1.2.3'' || for r in ''isort>=5.10.1'' ''black>=22.3.0'' ruff==0.0.265 mypy mypy-zope ''types-bleach>=4.1.0'' ''types-commonmark>=0.9.2'' ''types-jsonschema>=3.2.0'' ''types-netaddr>=0.8.0.6'' ''types-opentracing>=2.4.2'' ''types-Pillow>=8.3.4'' ''types-psycopg2>=2.9.9'' ''types-pyOpenSSL>=20.0.7'' ''types-PyYAML>=5.4.10'' ''types-requests>=2.26.0'' ''types-setuptools>=57.4.0'' ''parameterized>=0.7.4'' ''idna>=2.5''
+        ''click>=8.1.3'' ''GitPython>=3.1.20'' ''commonmark>=0.9.1'' ''pygithub>=1.55'' twine ''towncrier>=18.6.0rc1'' ''tomli>=1.2.3''; do uv pip install --system --exclude-newer=2023-05-16T16:25:01-04:00 "$r" || echo "calib: dependency group requirement $r (dev) failed to install" >&2; done)'
+      - uv pip install --system --exclude-newer=2023-05-16T16:25:01-04:00 pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
   P4-neg-nltk-nltk-fixed:
     url: https://github.com/nltk/nltk
@@ -676,11 +743,11 @@ repos:
     commit: 767333a005a1cd3d82d2029215f2dbe66a5844d9
     visibility: public
     image:
-      base: python:3.14-slim
+      base: python:3.13-slim
       install:
       - pip install --no-cache-dir uv
-      - uv pip install --system --exclude-newer=2026-08-10T21:11:43-04:00 -r requirements-ci.txt
-      - uv pip install --system --exclude-newer=2026-08-10T21:11:43-04:00 -r requirements-test.txt
+      - '(uv pip install --system --exclude-newer=2026-08-10T21:11:43-04:00 -r requirements-ci.txt || sed -e ''s/[[:space:]]#.*//'' requirements-ci.txt | grep -vE ''^[[:space:]]*(#|-|$)'' | while read -r r; do uv pip install --system --exclude-newer=2026-08-10T21:11:43-04:00 "$r" || echo "calib: requirement $r from requirements-ci.txt failed to install" >&2; done)'
+      - '(uv pip install --system --exclude-newer=2026-08-10T21:11:43-04:00 -r requirements-test.txt || sed -e ''s/[[:space:]]#.*//'' requirements-test.txt | grep -vE ''^[[:space:]]*(#|-|$)'' | while read -r r; do uv pip install --system --exclude-newer=2026-08-10T21:11:43-04:00 "$r" || echo "calib: requirement $r from requirements-test.txt failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-08-10T21:11:43-04:00 -e .
       - uv pip install --system --exclude-newer=2026-08-10T21:11:43-04:00 pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
@@ -758,7 +825,7 @@ repos:
       base: python:3.13-slim
       install:
       - pip install --no-cache-dir uv
-      - uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-07-10T22:38:07+09:00 -r /tmp/requirements.lock.txt
+      - uv export --frozen --no-hashes --no-emit-project --no-emit-workspace -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-07-10T22:38:07+09:00 -r /tmp/requirements.lock.txt
       - uv pip install --system --exclude-newer=2026-07-10T22:38:07+09:00 -e .
       - '(uv pip install --system --exclude-newer=2026-07-10T22:38:07+09:00 ''uv>=0.1.0'' ''pytest>=8.0.0'' ''pytest-cov>=4.1.0'' ''pytest-asyncio>=0.23.0'' ''pytest-anyio>=0.0.0'' ''pre-commit>=3.6.0'' ''ruff>=0.3.0'' ''black>=24.2.0'' ''mypy>=1.8.0'' ''mcp[cli]>=1.3.0'' ''jinja2>=3.1.0'' ''pyyaml>=6.0'' ''types-pyyaml>=6.0'' || for r in ''uv>=0.1.0'' ''pytest>=8.0.0'' ''pytest-cov>=4.1.0'' ''pytest-asyncio>=0.23.0'' ''pytest-anyio>=0.0.0'' ''pre-commit>=3.6.0'' ''ruff>=0.3.0'' ''black>=24.2.0'' ''mypy>=1.8.0'' ''mcp[cli]>=1.3.0'' ''jinja2>=3.1.0'' ''pyyaml>=6.0'' ''types-pyyaml>=6.0''; do uv pip install --system --exclude-newer=2026-07-10T22:38:07+09:00 "$r" || echo "calib: dependency group requirement $r (dev) failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-07-10T22:38:07+09:00 pytest
@@ -777,16 +844,31 @@ repos:
       - '(uv pip install --system --exclude-newer=2026-10-20T17:03:40-07:00 ''pytest>=9.1'' ''pytest-xdist[psutil]>=3.7'' ''cython>=3.1'' ''defusedxml>=0.7.1'' ''setuptools>=80.0'' ''typing_extensions>=4.15'' || for r in ''pytest>=9.1'' ''pytest-xdist[psutil]>=3.7'' ''cython>=3.1'' ''defusedxml>=0.7.1'' ''setuptools>=80.0'' ''typing_extensions>=4.15''; do uv pip install --system --exclude-newer=2026-10-20T17:03:40-07:00 "$r" || echo "calib: dependency group requirement $r (test) failed to install" >&2; done)'
       - uv pip install --system --exclude-newer=2026-10-20T17:03:40-07:00 pytest
       - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
+  P4-neg-streamlit-streamlit-fixed:
+    url: https://github.com/streamlit/streamlit
+    local_path: .cache/calib/P4-neg-streamlit-streamlit-fixed
+    commit: 23692ca70b2f2ac720c72d1feb4f190c9d6eed76
+    visibility: public
+    image:
+      base: python:3.12-slim
+      install:
+      - pip install --no-cache-dir uv
+      - uv pip install --system --exclude-newer=2026-02-03T18:20:13Z -e 'lib/[all]'
+      - '(uv pip install --system --exclude-newer=2026-02-03T18:20:13Z streamlit ''pytest>=8.3.5'' pytest-cov ''hypothesis>=6.17.4'' parameterized requests-mock testfixtures ''tomli>=2.0.0; python_version < ''"''"''3.11''"''"'''' ''Authlib>=1.3.2'' ''graphviz>=0.17'' ''matplotlib>=3.3.4'' ''plotly>=5.3.1'' ''seaborn>=0.11.2'' ''watchdog>=2.1.5'' ''streamlit-pdf>=1.0.0'' ''uvloop>=0.15.2; sys_platform != ''"''"''win32''"''"'''' ''rich>=10.14.0'' vega_datasets ''starlette>=0.40.0'' ''uvicorn>=0.30.0'' ''python-multipart>=0.0.10'' ''websockets>=12.0.0'' ''itsdangerous>=2.1.2'' ''httpx>=0.24.1'' ''playwright==1.57.*'' ''pytest-playwright>=0.3.3'' ''pixelmatch>=0.3.0'' ''pytest-xdist>=3.6.1'' ''pytest-rerunfailures>=15.0,!=16.0'' pytest-github-actions-annotate-failures ''pytest-benchmark>=5.1.0'' ''pytest-repeat>=0.9.3'' ''pytest-timeout>=2.3.1'' pre-commit ty==0.0.13 ruff==0.14.14 ''mypy>=1.16.1,<1.20'' ''mypy-protobuf>=3.2'' ''semver>=3'' ''setuptools>=65.5.1'' build twine wheel pytz emoji
+        types-protobuf types-pytz types-requests types-setuptools types-toml types-cachetools types-Authlib ''pandas-stubs>=2.3.3.251219'' || for r in streamlit ''pytest>=8.3.5'' pytest-cov ''hypothesis>=6.17.4'' parameterized requests-mock testfixtures ''tomli>=2.0.0; python_version < ''"''"''3.11''"''"'''' ''Authlib>=1.3.2'' ''graphviz>=0.17'' ''matplotlib>=3.3.4'' ''plotly>=5.3.1'' ''seaborn>=0.11.2'' ''watchdog>=2.1.5'' ''streamlit-pdf>=1.0.0'' ''uvloop>=0.15.2; sys_platform != ''"''"''win32''"''"'''' ''rich>=10.14.0'' vega_datasets ''starlette>=0.40.0'' ''uvicorn>=0.30.0'' ''python-multipart>=0.0.10'' ''websockets>=12.0.0'' ''itsdangerous>=2.1.2'' ''httpx>=0.24.1'' ''playwright==1.57.*'' ''pytest-playwright>=0.3.3'' ''pixelmatch>=0.3.0'' ''pytest-xdist>=3.6.1'' ''pytest-rerunfailures>=15.0,!=16.0'' pytest-github-actions-annotate-failures ''pytest-benchmark>=5.1.0'' ''pytest-repeat>=0.9.3'' ''pytest-timeout>=2.3.1'' pre-commit ty==0.0.13 ruff==0.14.14 ''mypy>=1.16.1,<1.20'' ''mypy-protobuf>=3.2''
+        ''semver>=3'' ''setuptools>=65.5.1'' build twine wheel pytz emoji types-protobuf types-pytz types-requests types-setuptools types-toml types-cachetools types-Authlib ''pandas-stubs>=2.3.3.251219''; do uv pip install --system --exclude-newer=2026-02-03T18:20:13Z "$r" || echo "calib: dependency group requirement $r (test,dev) failed to install" >&2; done)'
+      - uv pip install --system --exclude-newer=2026-02-03T18:20:13Z pytest
+      - uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==0.2.4
   P4-neg-tiangolo-fastapi-clean:
     url: https://github.com/fastapi/fastapi
     local_path: .cache/calib/P4-neg-tiangolo-fastapi-clean
     commit: 05e6df7e906c3decba377c37548019973f40bf15
     visibility: public
     image:
-      base: python:3.15-slim
+      base: python:3.14-slim
       install:
       - pip install --no-cache-dir uv
-      - uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-11-18T19:13:45Z -r /tmp/requirements.lock.txt
+      - uv export --frozen --no-hashes --no-emit-project --no-emit-workspace -o /tmp/requirements.lock.txt && uv pip install --system --exclude-newer=2026-11-18T19:13:45Z -r /tmp/requirements.lock.txt
       - uv pip install --system --exclude-newer=2026-11-18T19:13:45Z -e '.[all]'
       - '(uv pip install --system --exclude-newer=2026-11-18T19:13:45Z ''opentelemetry-instrumentation-fastapi>=0.65b0'' ''logfire>=5.1.0'' ''sentry-sdk>=2.70.0'' ''opentelemetry-sdk>=1.44.0'' ''opentelemetry-exporter-otlp-proto-http>=1.44.0'' ''httpx >=0.23.0,<1.0.0'' ''httpx2>=2.0.0'' ''python-slugify >=8.0.4'' ''ruff>=0.14.14,<0.17.0'' ''anyio[trio] >=4.1.0,<5.0.0'' ''coverage[toml] >=7.13,<8.0'' ''dirty-equals >=0.9.0'' ''flask >=3.0.0,<4.0.0'' ''inline-snapshot >=0.21.1'' ''mypy >=1.14.1'' ''pwdlib[argon2] >=0.2.1'' ''pyjwt >=2.9.0'' ''pytest >=9.0.0,<9.2'' ''pytest-codspeed >=4.3.0'' ''pyyaml >=5.3.1,<7.0.0'' ''sqlmodel >=0.0.31'' ''strawberry-graphql >=0.200.0,<1.0.0'' ''ty>=0.0.25'' ''typer >=0.26.1'' ''a2wsgi >=1.9.0,<=2.0.0'' ''pytest-xdist[psutil]>=3.0.2'' ''pytest-cov>=4.0.0'' ''pytest-sugar>=1.0.0'' ''pytest-timeout>=2.4.0'' ''black >=25.1.0'' ''cairosvg >=2.8.2'' ''griffe-typingdoc >=0.3.0'' ''griffe-warnings-deprecated >=1.1.0'' ''jieba >=0.42.1'' ''markdown-include-variants
         >=0.0.10'' ''mdx-include >=1.4.1,<2.0.0'' ''mkdocstrings[python] >=1.0.3'' ''pillow >=11.3.0'' ''typer >=0.21.1'' ''zensical >=0.0.42'' ''gitpython >=3.1.46'' ''pydantic-ai-slim[openai] >=2.0.0'' ''pygithub >=2.8.1'' ''playwright >=1.57.0'' ''prek >=0.2.22'' ''zizmor >=1.32.0'' || for r in ''opentelemetry-instrumentation-fastapi>=0.65b0'' ''logfire>=5.1.0'' ''sentry-sdk>=2.70.0'' ''opentelemetry-sdk>=1.44.0'' ''opentelemetry-exporter-otlp-proto-http>=1.44.0'' ''httpx >=0.23.0,<1.0.0'' ''httpx2>=2.0.0'' ''python-slugify >=8.0.4'' ''ruff>=0.14.14,<0.17.0'' ''anyio[trio] >=4.1.0,<5.0.0'' ''coverage[toml] >=7.13,<8.0'' ''dirty-equals >=0.9.0'' ''flask >=3.0.0,<4.0.0'' ''inline-snapshot >=0.21.1'' ''mypy >=1.14.1'' ''pwdlib[argon2] >=0.2.1'' ''pyjwt >=2.9.0'' ''pytest >=9.0.0,<9.2'' ''pytest-codspeed >=4.3.0'' ''pyyaml >=5.3.1,<7.0.0'' ''sqlmodel >=0.0.31'' ''strawberry-graphql >=0.200.0,<1.0.0'' ''ty>=0.0.25'' ''typer >=0.26.1'' ''a2wsgi >=1.9.0,<=2.0.0'' ''pytest-xdist[psutil]>=3.0.2''

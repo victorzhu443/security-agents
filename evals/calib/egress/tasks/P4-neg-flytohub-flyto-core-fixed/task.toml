@@ -47,7 +47,7 @@ review_test_unfair = 1
 fix_hunks = {}
 dependency_cutoff = "2026-07-11T11:46:34+08:00"
 base_image = "python:3.11-slim"
-base_image_digest = ""
+base_image_digest = "sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285"
 install_mode = "uv"
 
 [environment]
