@@ -171,6 +171,59 @@ def resolve_commits(repo: Path, fix_ref: str) -> Tuple[str, str]:
     return p.stdout.strip(), fix
 
 
+class FixUnmerged(ValueError):
+    """No listed fix commit is on the default branch (an unmerged PR, or backports only)."""
+
+
+def fix_refs_of(cand: Dict) -> List[str]:
+    """Every fix ref of a candidate, in listed order: its resolved `fix_commit`, then each commit or
+    pull URL in `fix_refs`. The order carries no meaning (OSV lists refs unordered)."""
+    refs = [str(cand["fix_commit"])] if cand.get("fix_commit") else []
+    refs += [r for r in cand.get("fix_refs") or [] if _COMMIT_URL.search(r) or _PULL_URL.search(r)]
+    return refs
+
+
+def resolve_fix_span(repo: Path, refs: Sequence[str]) -> Tuple[str, str, List[str]]:
+    """(vuln_commit, fix_commit, span) for an advisory that may list several fix commits.
+
+    Only commits on the default branch (`origin/HEAD`) count; a backport to a release branch is
+    the same fix, not a different one. With several, the fix spans them: `vuln` is the earliest's
+    first parent and `fix` the latest; `span` lists them oldest first. Taking the FIRST listed
+    ref instead built two tasks from backports and others from one step of a multi-step fix.
+    Raises FixUnmerged when no listed commit is on the default branch, ValueError when none
+    resolves at all."""
+    repo = Path(repo)
+    shas: List[str] = []
+    unmerged = 0
+    for ref in refs:
+        try:
+            sha = resolve_commits(repo, ref)[1]
+        except ValueError as e:
+            unmerged += "no merge commit" in str(e)
+            continue
+        if sha not in shas:
+            shas.append(sha)
+    head = _git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD", check=False).stdout.strip()
+    main = [h for h in shas if not head
+            or _git(repo, "merge-base", "--is-ancestor", h, head, check=False).returncode == 0]
+    if not main:
+        if shas or unmerged:
+            raise FixUnmerged(f"no fix commit on the default branch ({len(shas)} resolved, {unmerged} unmerged PRs)")
+        raise ValueError("no fix ref resolves in the clone")
+    main.sort(key=lambda h: int(_git(repo, "rev-list", "--count", h).stdout.strip()))
+    vuln = resolve_commits(repo, main[0])[0]
+    return vuln, main[-1], main
+
+
+def span_files(repo: Path, span: Sequence[str]) -> set:
+    """Files the span's own commits change (each against its first parent): commits in between
+    that are not part of the fix contribute nothing."""
+    out: set = set()
+    for h in span:
+        out |= {n for n in _git(Path(repo), "diff", "--name-only", f"{h}^1", h).stdout.splitlines() if n}
+    return out
+
+
 _TEST_BASENAME = re.compile(r"^(test_.*\.py|.*_test\.py|conftest\.py)$")
 
 
@@ -1092,9 +1145,10 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     if not ghsa:
         raise ValueError("candidate has no ghsa_id")
     task_id = f"{calib.PROPERTY}-{ghsa.lower()}"
-    ref = _fix_ref(cand)
-    if not ref:
+    refs = fix_refs_of(cand)
+    if not refs:
         return None, "no_fix_ref"
+    ref = refs[0]
     work = Path(work)
     m = _COMMIT_URL.search(ref)
     sha_hint = ref if _SHA.match(ref) else (m.group(1) if m else "")
@@ -1103,7 +1157,9 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     except subprocess.CalledProcessError:
         return None, "fix_ref_unresolvable"
     try:
-        vuln, fix = resolve_commits(repo, ref)
+        vuln, fix, span = resolve_fix_span(repo, refs)
+    except FixUnmerged:
+        return None, "fix_unmerged"
     except ValueError:
         return None, "fix_ref_unresolvable"
     _git(repo, "checkout", "--quiet", "--detach", vuln)
@@ -1114,6 +1170,9 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     if n_py > size_limit_py_files:
         return None, "repo_too_large"
     all_fix_files, test_files = changed_files(repo, vuln, fix)
+    if len(span) > 1:                                    # only what the fix commits themselves touch
+        own = span_files(repo, span)
+        all_fix_files, test_files = [f for f in all_fix_files if f in own], [f for f in test_files if f in own]
     if not test_files:
         return None, "no_test_in_fix"
     if not all_fix_files:
@@ -1165,6 +1224,7 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     hunks = {f: spans for f, spans in parse_hunks(reference).items() if f in fix_files}
     record = task_record(task, fix_hunks=hunks, dependency_cutoff=cutoff, review=review,
                          base_image=base_image, base_image_digest=base_digest, install_mode=install_mode)
+    record["fix_span"] = list(span)                      # the default-branch fix commits, oldest first
     write_task_dir(task, task_dir=Path(tasks_dir) / task_id,
                    dockerfile_text=dockerfile({"repo_url": task.repo_url, "vuln_commit": vuln}, base_image, install,
                                               base_digest=base_digest or None),
