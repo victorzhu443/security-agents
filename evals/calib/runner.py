@@ -65,6 +65,7 @@ from ..run import RESULTS, git_sha, make_run_id, toolkit_version
 from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, EVAL_ID, HARBOR_VERSION, REGISTRY_FILE, REPO,
                REWARD_DIMENSIONS, SPLITS_DIR, TASKS_DIR, TASKS_JSONL)
 from . import split as splitmod
+from .sast_host import _sast_main
 from .stats import clustered_stderr, compare, per_task_pass, power_note
 
 BASELINES_FILE = CALIB_DIR / "baselines.yaml"
@@ -1311,6 +1312,7 @@ def _compare_main(argv: List[str]) -> int:
 
 COMMANDS = {"calib-ingest": _ingest_main, "calib-build": _build_main, "calib-validate": _validate_main,
             "calib-preflight": _preflight_main,
+            "calib-sast": _sast_main,
             "calib-split": _split_main, "calib-run": _run_main, "calib-compare": _compare_main}
 
 
