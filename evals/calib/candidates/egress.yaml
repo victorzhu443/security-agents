@@ -2,8 +2,13 @@
 # Positives are the candidates.jsonl records with status: selected (review scores recorded there).
 # Negatives below: paired = the same project at its fix commit (bug gone); clean = projects with no
 # CWE-918 advisory (verified against the OSV dump at build). Sealed split is drawn AFTER this file.
-positives: 58
-positive_projects: 41
+# Second round, 2026-11-28 (Victor delegated the choice to the assistant): every advisory with
+# shortlist verdict likely or maybe (measured by partial clones, no docker), new mlflow picks capped
+# at 3 for the project cap; 41 added (19 likely, 22 maybe; 20 pre / 21 post the 2026-06 cutoff).
+# Rule fixed before any gating; each record's `selection` field gives its reason. Their review
+# scores are -1 (unscored): no per-task rubric read was done for this round.
+positives: 99
+positive_projects: 69
 project_cap_share: 0.15
 review_rubric: swe-bench-verified-two-axes (underspecified 0-3, unfair_test 0-3; drop at >=2)
 # Excluded after selection, measured in the container validity runs (2026-11-28), reason
@@ -32,20 +37,6 @@ negatives:
     - {project: encode/httpx, repo_url: https://github.com/encode/httpx, commit: c894c553dbbc6ecc25843d9ea8159a1e826f01d3, tag: 0.29.0, verify_no_cwe_918: true}
     - {project: pallets/flask, repo_url: https://github.com/pallets/flask, commit: 22d924701a6ae2e4cd01e9a15bbaf3946094af65, tag: 3.1.3, verify_no_cwe_918: true}
     - {project: tiangolo/fastapi, repo_url: https://github.com/fastapi/fastapi, commit: 05e6df7e906c3decba377c37548019973f40bf15, tag: 0.165.0, verify_no_cwe_918: true}
-  # ---------------------------------------------------------------------------------------------
-  # Fixed twins (2026-11-28, Victor): one per project with a built positive, built by
-  # `calib-negatives` from tasks.jsonl (newest fix first), not from the `paired` list above, which
-  # stays as the co-selection record. A twin is excluded when a later class advisory's fix touches
-  # its fix_files (later_advisory_same_files).
-  # PROPOSED clean projects (2026-11-28, for Victor to accept or drop; not co-selected), built only
-  # with `calib-negatives --include-proposed`.
-  # Well-known pure-Python libraries with an HTTP client in non-test code, < 3000 Python files, no
-  # ML/GPU dependency, a pytest suite in the repo; pinned to the latest release tag. No CWE-918
-  # advisory for any of them in candidates.jsonl. Whether each suite passes offline is unmeasured
-  # (the validity gate decides). Dropped on probing: PyGithub and feedparser (their test modules are
-  # not named test_*.py, so no_test_suite), psf/requests (suite has connect-timeout tests against a
-  # non-routable address, likely red with no network).
-  clean_proposed:
     - {project: getsentry/responses, repo_url: https://github.com/getsentry/responses, commit: cb13954973dc0c1508668cd75603b203b0925c4a, tag: 0.26.3, verify_no_cwe_918: true}
     - {project: psf/cachecontrol, repo_url: https://github.com/psf/cachecontrol, commit: 2123e7b5ebe129acae8c88e934b77aa41c76915d, tag: v0.15.0, verify_no_cwe_918: true}
     - {project: googlemaps/google-maps-services-python, repo_url: https://github.com/googlemaps/google-maps-services-python, commit: 82674b7fccb00d611f36b11cab6f281827174f8b, tag: v4.10.0, verify_no_cwe_918: true}
@@ -55,3 +46,15 @@ negatives:
     - {project: requests/requests-oauthlib, repo_url: https://github.com/requests/requests-oauthlib, commit: 4401e9dcfcba73704fb1545c5c6d2d23fee78ff5, tag: v1.4.1, verify_no_cwe_918: true}
     - {project: twilio/twilio-python, repo_url: https://github.com/twilio/twilio-python, commit: f7c7e134fa552b12acfa7162d1c6f7747125d9cc, tag: 9.13.1, verify_no_cwe_918: true}
     - {project: requests/toolbelt, repo_url: https://github.com/requests/toolbelt, commit: b7d1a1fcdda9ebcd9afe5011690ab860fce780c2, tag: 1.0.0, verify_no_cwe_918: true}
+  # ---------------------------------------------------------------------------------------------
+  # Fixed twins (2026-11-28, Victor): one per project with a built positive, built by
+  # `calib-negatives` from tasks.jsonl (newest fix first), not from the `paired` list above, which
+  # stays as the co-selection record. A twin is excluded when a later class advisory's fix touches
+  # its fix_files (later_advisory_same_files).
+  # Clean projects added 2026-11-28 (proposed by the negatives builder, accepted by Victor):
+  # Well-known pure-Python libraries with an HTTP client in non-test code, < 3000 Python files, no
+  # ML/GPU dependency, a pytest suite in the repo; pinned to the latest release tag. No CWE-918
+  # advisory for any of them in candidates.jsonl. Whether each suite passes offline is unmeasured
+  # (the validity gate decides). Dropped on probing: PyGithub and feedparser (their test modules are
+  # not named test_*.py, so no_test_suite), psf/requests (suite has connect-timeout tests against a
+  # non-routable address, likely red with no network).
