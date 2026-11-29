@@ -882,6 +882,7 @@ def test_image_recipe_installs_only_packages_runtime_and_test_files_and_the_syst
     apt = lines[0]
     assert apt.startswith("apt-get update") and all(p in apt for p in ("libpq-dev", "libldap2-dev", "cargo", "rustc"))
     assert build.system_packages(["psycopg2-binary==2.9"]) == []
+    assert build.system_packages(['"psycopg2-binary>=2.9",  # swap for psycopg2>=2.9 to build from source']) == []
 
 
 def test_build_all_honours_a_recorded_exclusion_and_removes_stale_task_dirs(fx, tmp_path):

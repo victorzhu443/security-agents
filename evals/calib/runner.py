@@ -44,9 +44,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -851,11 +853,16 @@ def _batches(ids: Sequence[str], size: int) -> List[List[str]]:
 def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: bool = False, env: str = "docker",
                  harbor_bin: str = "harbor", concurrency: int = 4, tasks_dir: Path = TASKS_DIR,
                  tasks_path: Path = TASKS_JSONL, batch: int = 0, log: Optional[Callable] = print,
-                 runner: Callable = subprocess.run) -> Dict:
+                 runner: Callable = subprocess.run, prebuilt: bool = False, build_jobs: int = 4) -> Dict:
     """The validity gate as two Harbor jobs over tasks/: `-a nop` and `-a oracle`, then the rc
     rules of `validity_from_records`. `mode` is recorded; only Harbor ("container") exists.
     With `batch` N > 0 the tasks run N at a time (`-i <task>` per task, both legs per batch) and,
-    on the docker backend, the build cache is cleared before each batch (PRUNE_BUILD_CACHE)."""
+    on the docker backend, the build cache is cleared before each batch (PRUNE_BUILD_CACHE).
+
+    `prebuilt` (docker): each batch's images are built once, `build_jobs` at a time, and both legs
+    run on copies of the task dirs (under the run dir) whose task.toml names the image; then the
+    images are removed. Without it Harbor builds every image four times per task (environment and
+    verifier, per leg). A failed build is recorded as `image_build_failed` and its task not run."""
     if mode != "container":
         raise CalibError(f"calib-validate runs through Harbor only (mode container), got {mode!r}")
     if env not in ENVS:
@@ -869,6 +876,7 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     # batches name the task dirs Harbor will run (task.toml present), so they cannot disagree with -p
     ids = sorted(d.name for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()) \
         if Path(tasks_dir).is_dir() else [t.task_id for t in tasks]
+    all_ids = list(ids)
     chunks = _batches(ids, batch)
     plan: List[Tuple[str, str, List[str]]] = []          # (leg, job_name, argv)
     for b, ids in enumerate(chunks, 1):
@@ -881,7 +889,9 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
             plan.append((leg, job, a))
             if log:
                 log(f"argv[{leg}]" + (f" batch {b}/{len(chunks)}" if len(chunks) > 1 else "") + ": " + shlex.join(a))
-    prune = env == "docker" and len(chunks) > 1
+    if prebuilt and env != "docker":
+        raise CalibError("--prebuilt builds images locally: docker backend only")
+    prune = env == "docker" and (len(chunks) > 1 or prebuilt)
     argvs = {leg: a for leg, _, a in plan} if len(chunks) == 1 else {f"{leg}:{job}": a for leg, job, a in plan}
     if dry_run:
         if log:
@@ -889,14 +899,58 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
         return {"run_id": run_id, "argv": argvs, "dry_run": True}
     run_dir.mkdir(parents=True, exist_ok=True)
     recs: Dict[str, List[Dict]] = {"nop": [], "oracle": []}
-    for leg, job, a in plan:
-        if prune and leg == "nop":                        # before each batch, the first included: a
+    build_failed: Dict[str, str] = {}
+    images: Dict[str, Dict] = {}
+    for b, chunk in enumerate(chunks, 1):
+        legs = [(leg, job, a) for leg, job, a in plan if job.endswith(f"-b{b:02d}") or len(chunks) == 1]
+        if prune:                                         # before each batch, the first included: a
             runner(PRUNE_BUILD_CACHE, check=False, capture_output=True)   # full disk fails the first build too
-        runner(a, cwd=str(REPO), check=False)
-        jd = jobs_dir / job
-        recs[leg] += parse_job(jd) if (jd / "result.json").is_file() else []
+        tags: Dict[str, str] = {}
+        if prebuilt:
+            chunk = chunk or all_ids                      # unbatched: one batch of every task
+            copy_root = run_dir / "tasks"
+            for tid in chunk:
+                src, dst = Path(tasks_dir) / tid, copy_root / tid
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+                tags[tid] = image_tag(src)
+                (dst / "task.toml").write_text(with_docker_image((src / "task.toml").read_text(), tags[tid]))
+
+            def build(tid: str) -> Tuple[str, bool, str, int]:
+                return (tid, *_docker_build(Path(tasks_dir) / tid, tags[tid], runner))
+
+            with ThreadPoolExecutor(max_workers=max(1, build_jobs)) as pool:
+                for tid, ok, err, secs in pool.map(build, chunk):
+                    images[tid] = {"tag": tags[tid], "ok": ok, "seconds": secs}
+                    if not ok:
+                        build_failed[tid] = err
+                    if log:
+                        log(f"image {tid}: {'built' if ok else 'BUILD FAILED'} ({secs}s)")
+            built = [t for t in chunk if t not in build_failed]
+        for leg, job, a in legs:
+            if prebuilt:
+                if not built:
+                    continue
+                keep, i = [], 0
+                while i < len(a):                         # the copies hold failed builds too: name
+                    if a[i] == "-i":                      # exactly the tasks whose image built
+                        i += 2
+                        continue
+                    keep.append(a[i])
+                    i += 1
+                keep[keep.index("-p") + 1] = str(copy_root)
+                a = keep + [x for t in built for x in ("-i", t)]
+            runner(a, cwd=str(REPO), check=False)
+            jd = jobs_dir / job
+            recs[leg] += parse_job(jd) if (jd / "result.json").is_file() else []
+        if prebuilt and tags:
+            runner(["docker", "rmi", "-f", *tags.values()], check=False, capture_output=True)
     results = validity_from_records(recs["nop"], recs["oracle"], tasks)
+    for r in results:                                     # an image that did not build is not a task verdict
+        if r.task_id in build_failed:
+            r.valid, r.reason = False, "image_build_failed"
+            r.details["build_error"] = build_failed[r.task_id][-2000:]
     doc = {"run_id": run_id, "generated": dt.datetime.now(dt.timezone.utc).isoformat(), "mode": "harbor", "backend": env,
+           "prebuilt": prebuilt, "images": images,
            "results": [r.to_record() for r in results], "valid": [r.task_id for r in results if r.valid],
            "quarantined": [{"task_id": r.task_id, "eval_id": r.eval_id, "reason": r.reason} for r in results if not r.valid]}
     (run_dir / "validity.json").write_text(json.dumps(doc, indent=1, default=str))
@@ -977,6 +1031,37 @@ def _build_error(log: str, limit: int = 4000) -> str:
     return (head + "\n...\n" if head else "") + "\n".join(lines[-20:])[-limit // 2:]
 
 
+def _docker_build(task_dir: Path, tag: str, runner: Callable) -> Tuple[bool, str, int]:
+    """`docker build` of a task's environment/ under its build_timeout_sec -> (ok, error, seconds)."""
+    limit = tomllib.loads((task_dir / "task.toml").read_text()).get("environment", {}).get("build_timeout_sec", 1800)
+    t0 = dt.datetime.now()
+    try:
+        r = runner(["docker", "build", "--progress=plain", "-t", tag, str(task_dir / "environment")],
+                   capture_output=True, text=True, timeout=float(limit), check=False)
+        ok, tail = r.returncode == 0, _build_error((r.stdout or "") + (r.stderr or ""))
+    except subprocess.TimeoutExpired:
+        ok, tail = False, f"build passed build_timeout_sec {limit}"
+    return ok, tail, round((dt.datetime.now() - t0).total_seconds())
+
+
+def image_tag(task_dir: Path) -> str:
+    """Local tag of a task's prebuilt image, keyed by its Dockerfile: a recipe change is a new tag,
+    so a stale image is never gated."""
+    digest = hashlib.sha256((task_dir / "environment" / "Dockerfile").read_bytes()).hexdigest()[:12]
+    return f"calib-task:{task_dir.name.lower()}-{digest}"
+
+
+def with_docker_image(task_toml: str, tag: str) -> str:
+    """task.toml text with `[environment] docker_image = <tag>`: Harbor then uses the image instead
+    of building, for the agent environment and (inherited) the separate verifier."""
+    if not re.search(r"(?m)^\[environment\]\s*$", task_toml):
+        raise CalibError("task.toml has no [environment] table")
+    out = re.sub(r"(?m)^docker_image\s*=.*\n", "", task_toml)
+    out = re.sub(r"(?m)^(\[environment\]\s*\n)", lambda m: m.group(1) + f"docker_image = {json.dumps(tag)}\n", out, count=1)
+    assert tomllib.loads(out)["environment"]["docker_image"] == tag
+    return out
+
+
 def build_images(*, tasks_dir: Path = TASKS_DIR, out: Path, log: Optional[Callable] = print,
                  runner: Callable = subprocess.run, jobs: int = 1,
                  only: Optional[Sequence[str]] = None) -> List[Dict]:
@@ -992,16 +1077,8 @@ def build_images(*, tasks_dir: Path = TASKS_DIR, out: Path, log: Optional[Callab
     lock = threading.Lock()
 
     def one(d: Path) -> None:
-        limit = tomllib.loads((d / "task.toml").read_text()).get("environment", {}).get("build_timeout_sec", 1800)
         tag = f"calib-preflight:{d.name.lower()}"
-        t0 = dt.datetime.now()
-        try:
-            r = runner(["docker", "build", "--progress=plain", "-t", tag, str(d / "environment")],
-                       capture_output=True, text=True, timeout=float(limit), check=False)
-            ok, tail = r.returncode == 0, _build_error((r.stdout or "") + (r.stderr or ""))
-        except subprocess.TimeoutExpired:
-            ok, tail = False, f"build passed build_timeout_sec {limit}"
-        secs = round((dt.datetime.now() - t0).total_seconds())
+        ok, tail, secs = _docker_build(d, tag, runner)
         runner(["docker", "rmi", "-f", tag], capture_output=True, check=False)
         with lock:
             rows.append({"task_id": d.name, "ok": ok, "seconds": secs, "tail": "" if ok else tail})
@@ -1259,9 +1336,12 @@ def _validate_main(argv: List[str]) -> int:
     ap.add_argument("-n", "--concurrency", type=int, default=4)
     ap.add_argument("--batch", type=int, default=4, metavar="N",
                     help="tasks per batch; the docker build cache is cleared before each batch (0: one job, no clearing)")
+    ap.add_argument("--prebuilt", action="store_true",
+                    help="build each batch's images once and gate both legs on them (docker only)")
+    ap.add_argument("--build-jobs", type=int, default=4, dest="build_jobs", help="image builds at once with --prebuilt")
     args = ap.parse_args(argv)
     run_validate(out_dir=Path(args.out), mode=args.mode, dry_run=args.dry_run, env=args.env, harbor_bin=args.harbor_bin,
-                 concurrency=args.concurrency, batch=args.batch)
+                 concurrency=args.concurrency, batch=args.batch, prebuilt=args.prebuilt, build_jobs=args.build_jobs)
     return 0
 
 

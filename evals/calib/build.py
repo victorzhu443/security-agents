@@ -451,6 +451,7 @@ def system_packages(texts: Sequence[str], *, rust: bool = False) -> List[str]:
     """Debian packages the install needs beyond APT_PACKAGES, from the install files' text (and a
     Cargo.toml in the project: `rust`)."""
     out: List[str] = []
+    texts = [re.sub(r"#.*", "", t) for t in texts]   # stigmem's comment "swap for psycopg2>=2.9" is no dependency
     for pattern, pkgs in _SYSTEM_DEPS:
         if any(pattern.search(t) for t in texts):
             out += [p for p in pkgs if p not in out]

@@ -432,6 +432,51 @@ def test_run_validate_batches_tasks_and_clears_the_build_cache_before_each_batch
     assert len(calls) == 2 and "-i" not in harbor[0]
 
 
+def test_run_validate_prebuilt_builds_each_image_once_and_gates_both_legs_on_copies(tmp_path: Path):
+    """Without it, Harbor built every image four times per task (environment + verifier, per leg)."""
+    import subprocess as sp
+    tasks_dir = _task_dirs(tmp_path, 3)
+    toml = '[metadata]\nx = 1\n\n[environment]\nnetwork_mode = "no-network"\nbuild_timeout_sec = 1800\n'
+    for i in range(3):
+        (tasks_dir / f"P4-t{i}" / "task.toml").write_text(toml)
+        (tasks_dir / f"P4-t{i}" / "environment").mkdir()
+        (tasks_dir / f"P4-t{i}" / "environment" / "Dockerfile").write_text(f"FROM python:3.12-slim\nRUN echo {i}\n")
+    calls = []
+
+    def fake(argv, **kw):
+        calls.append(list(argv))
+        if argv[:2] == ["docker", "build"] and argv[-1].endswith("P4-t1/environment"):
+            return sp.CompletedProcess(argv, 1, "", "#9 ERROR: failed to solve: uv pip install")
+        return sp.CompletedProcess(argv, 0, "", "")
+
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 3), log=None,
+                         runner=fake, prebuilt=True, batch=0, build_jobs=2)
+    run_dir = Path(res["run_dir"])
+    builds = [c for c in calls if c[:2] == ["docker", "build"]]
+    assert len(builds) == 3                                             # once per task, not per leg
+    harbor = [c for c in calls if c[:2] == ["harbor", "run"]]
+    assert [c[c.index("-a") + 1] for c in harbor] == ["nop", "oracle"]
+    for c in harbor:
+        assert c[c.index("-p") + 1] == str(run_dir / "tasks")          # the copies, not the committed dirs
+        assert [c[i + 1] for i, x in enumerate(c) if x == "-i"] == ["P4-t0", "P4-t2"]   # not the failed build
+    import tomllib
+    tag0 = R.image_tag(tasks_dir / "P4-t0")
+    assert tomllib.loads((run_dir / "tasks" / "P4-t0" / "task.toml").read_text())["environment"]["docker_image"] == tag0
+    assert "docker_image" not in (tasks_dir / "P4-t0" / "task.toml").read_text()          # committed task untouched
+    rmi = next(c for c in calls if c[:3] == ["docker", "rmi", "-f"])
+    assert tag0 in rmi and calls.index(rmi) > calls.index(harbor[-1])  # images removed after both legs
+    doc = json.loads((run_dir / "validity.json").read_text())
+    failed = next(r for r in doc["results"] if r["task_id"] == "P4-t1")
+    assert failed["reason"] == "image_build_failed" and "uv pip install" in failed["details"]["build_error"]
+    assert doc["prebuilt"] and doc["images"]["P4-t1"]["ok"] is False
+    # a recipe change is a new tag: a stale image is never gated
+    (tasks_dir / "P4-t0" / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nRUN echo changed\n")
+    assert R.image_tag(tasks_dir / "P4-t0") != tag0
+    with pytest.raises(R.CalibError, match="docker"):
+        R.run_validate(out_dir=tmp_path / "r2", tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 3), log=None,
+                       runner=fake, prebuilt=True, env="modal")
+
+
 def test_run_validate_refuses_to_start_without_tasks_jsonl(tmp_path: Path):
     """Validity run 2 batched nothing and would have judged nothing: tasks.jsonl did not exist."""
     with pytest.raises(R.CalibError, match="no tasks"):
