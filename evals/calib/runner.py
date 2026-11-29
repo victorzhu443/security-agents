@@ -848,9 +848,9 @@ PRUNE_BUILD_CACHE = ["docker", "builder", "prune", "-f"]
 
 
 def _batches(ids: Sequence[str], size: int) -> List[List[str]]:
-    """`ids` in chunks of `size`; one chunk holding everything (the whole dataset, no `-i`) when size <= 0."""
+    """`ids` in chunks of `size`; one chunk holding every id when size <= 0."""
     if size <= 0 or not ids:
-        return [[]]
+        return [list(ids)]
     return [list(ids[i:i + size]) for i in range(0, len(ids), size)]
 
 
@@ -878,9 +878,12 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     if not tasks and not dry_run:
         raise CalibError(f"no tasks at {tasks_path}: the gate would judge nothing (run calib-build first)")
     # batches name the task dirs Harbor will run (task.toml present), so they cannot disagree with -p
-    ids = sorted(d.name for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()) \
-        if Path(tasks_dir).is_dir() else [t.task_id for t in tasks]
-    all_ids = list(ids)
+    # tasks.jsonl is the task list: a dir with no record (a stopped build's leftover) is never built,
+    # run or judged, and every job names its tasks with -i
+    on_disk = {d.name for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()} if Path(tasks_dir).is_dir() else set()
+    ids = sorted(t.task_id for t in tasks if t.task_id in on_disk) if on_disk else sorted(t.task_id for t in tasks)
+    if log and on_disk - set(ids):
+        log(f"ignored {len(on_disk - set(ids))} task dir(s) with no tasks.jsonl record: {sorted(on_disk - set(ids))[:10]}")
     chunks = _batches(ids, batch)
     plan: List[Tuple[str, str, List[str]]] = []          # (leg, job_name, argv)
     for b, ids in enumerate(chunks, 1):
@@ -911,7 +914,6 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
             runner(PRUNE_BUILD_CACHE, check=False, capture_output=True)   # full disk fails the first build too
         tags: Dict[str, str] = {}
         if prebuilt:
-            chunk = chunk or all_ids                      # unbatched: one batch of every task
             copy_root = run_dir / "tasks"
             for tid in chunk:
                 src, dst = Path(tasks_dir) / tid, copy_root / tid

@@ -447,7 +447,18 @@ def test_run_validate_batches_tasks_and_clears_the_build_cache_before_each_batch
     assert len({c[c.index("--job-name") + 1] for c in harbor}) == 6
     assert len(go("res2", batch=2, env="modal")) == 6 and R.PRUNE_BUILD_CACHE not in calls   # no local cache
     harbor = go("res3")                                                  # unbatched: one job per leg
-    assert len(calls) == 2 and "-i" not in harbor[0]
+    assert len(calls) == 2 and [harbor[0][i + 1] for i, x in enumerate(harbor[0]) if x == "-i"] == [f"P4-t{i}" for i in range(5)]
+
+
+def test_run_validate_runs_exactly_the_recorded_tasks_never_leftover_dirs(tmp_path: Path):
+    """The pilot built every dir on disk, including a stopped build's leftovers with no record."""
+    calls, logs = [], []
+    tasks_dir = _task_dirs(tmp_path, 5)                                  # P4-t0..t4 on disk
+    R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 2),  # t0, t1 recorded
+                   log=logs.append, runner=lambda a, **k: calls.append(list(a)))
+    for c in (c for c in calls if c[:2] == ["harbor", "run"]):
+        assert [c[i + 1] for i, x in enumerate(c) if x == "-i"] == ["P4-t0", "P4-t1"]
+    assert any("ignored 3 task dir(s)" in m for m in logs)
 
 
 def test_run_validate_prebuilt_builds_each_image_once_and_gates_both_legs_on_copies(tmp_path: Path):
