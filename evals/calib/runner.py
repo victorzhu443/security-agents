@@ -906,12 +906,12 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     # tasks.jsonl is the task list: a dir with no record (a stopped build's leftover) is never built,
     # run or judged, and every job names its tasks with -i
     on_disk = {d.name for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()} if Path(tasks_dir).is_dir() else set()
-    ids = sorted(t.task_id for t in tasks if t.task_id in on_disk) if on_disk else sorted(t.task_id for t in tasks)
+    ids = sorted(t.task_id for t in tasks if t.task_id in on_disk)     # no dirs on disk: nothing, never all
     if log and on_disk - {t.task_id for t in tasks} - set(ids):
         extra = sorted(on_disk - {t.task_id for t in tasks})
         if only is None:
             log(f"ignored {len(extra)} task dir(s) with no tasks.jsonl record: {extra[:10]}")
-    no_dir = sorted(t.task_id for t in tasks if on_disk and t.task_id not in on_disk)
+    no_dir = sorted(t.task_id for t in tasks if t.task_id not in on_disk)
     if not ids and not dry_run:                           # empty is never "everything" (C16)
         raise CalibError(f"no tasks.jsonl record has a task dir in {tasks_dir}: the gate would judge nothing")
     chunks = _batches(ids, batch)

@@ -930,6 +930,10 @@ def test_verifier_excerpt_keeps_the_first_failure_of_a_long_pytest_run():
     text = (FIXTURES / "httpx-offline-pytest.log").read_text()
     out = verify.output_excerpt(text)
     assert "Temporary failure in name resolution" in out and "3 failed" in out
+    # the FIRST failure (log line ~70) is kept; plain tail ends with a later traceback (the cross-check
+    # showed the cause line alone is already in tail, so it proves nothing)
+    first = next(ln for ln in text.splitlines() if ln.startswith("E "))
+    assert first in out and first not in verify.tail(text)
     assert len(out) <= verify.MAX_EVIDENCE_CHARS
     assert verify.output_excerpt("ok\n1 passed") == verify.tail("ok\n1 passed")
 
@@ -944,6 +948,9 @@ def test_run_validate_fails_closed(tmp_path: Path):
     with pytest.raises(R.CalibError, match="judge nothing"):
         R.run_validate(out_dir=tmp_path / "a", tasks_dir=tasks_dir, tasks_path=jl, log=None,
                        runner=lambda a, **k: pytest.fail(f"ran {a}"))
+    with pytest.raises(R.CalibError, match="judge nothing"):            # no tasks dir at all: not "every record"
+        R.run_validate(out_dir=tmp_path / "a2", tasks_dir=tmp_path / "absent", tasks_path=_tasks_jsonl(tmp_path, 2),
+                       log=None, runner=lambda a, **k: pytest.fail(f"ran {a}"))
     logs = []
     with pytest.raises(R.CalibError, match="docker"):
         R.run_validate(out_dir=tmp_path / "b", tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 2), log=logs.append,
