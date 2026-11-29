@@ -61,7 +61,7 @@ def fixture_tasks():
      ["python", "-m", "pytest", "tests/security", "-q", "-x", "-p", "no:cacheprovider"]),
     (".venv-sec/bin/python -m pytest tests/security -q -x -p no:cacheprovider",
      ["python", "-m", "pytest", "tests/security", "-q", "-x", "-p", "no:cacheprovider"]),
-    ("/Users/vzhu/Developer/projects/study-hub/.venv-sec/bin/python -m pytest tests/security -q -x -p no:cacheprovider",
+    ("/home/dev/projects/study-hub/.venv-sec/bin/python -m pytest tests/security -q -x -p no:cacheprovider",
      ["python", "-m", "pytest", "tests/security", "-q", "-x", "-p", "no:cacheprovider"]),
     ("python3 -m pytest tests -q", ["python", "-m", "pytest", "tests", "-q"]),
     ("python3.12 -m pytest tests -q", ["python", "-m", "pytest", "tests", "-q"]),
