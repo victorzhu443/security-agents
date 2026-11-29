@@ -21,7 +21,7 @@ your own branch with `git -c user.name=victorzhu443 -c user.email=victorzhu443@g
 message ending `Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>`. Never touch
 the project repos (`~/Developer/projects/*`) except through `repos.py` (read-only git).
 
-Test command: `/Users/vzhu/Developer/projects/research-replication-agent/.venv/bin/python -m pytest tests/test_agent_*.py -q -p no:cacheprovider`
+Test command: `<venv>/bin/python -m pytest tests/test_agent_*.py -q -p no:cacheprovider`
 (and the whole suite `tests/` must stay green). pyyaml, pytest and anthropic 1.5.0 are in
 that venv; nothing else may be assumed.
 
@@ -162,5 +162,5 @@ always; the pilot step `if: inputs.run_pilot && secrets.ANTHROPIC_API_KEY != ''`
 ## Local facts the workers need
 
 - Docker is installed but the daemon (colima) is stopped on this Mac: do **not** start it. `make_env("auto")` must pick `local` here; tests mock `docker_available`.
-- The four catalogues: RRA 18 mutations, smart-dispatch 17 (on branch `security/mutations`, commit pinned in repos.yaml), firstplay-backend 11, study-hub 11. Interpreter forms seen: `.venv/bin/python`, `.venv-sec/bin/python`, `/Users/vzhu/Developer/projects/study-hub/.venv-sec/bin/python`.
+- The four catalogues: RRA 18 mutations, smart-dispatch 17 (on branch `security/mutations`, commit pinned in repos.yaml), firstplay-backend 11, study-hub 11. Interpreter forms seen: `.venv/bin/python`, `.venv-sec/bin/python`, an absolute path to study-hub's `.venv-sec/bin/python`.
 - Per-repo `tests/security` suites run 10–120 s; RRA's containment tests spawn processes — a local-mode `RLIMIT_NPROC` must be generous enough (use the sandbox's 2048), or the gate quarantines everything.

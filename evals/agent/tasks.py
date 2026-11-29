@@ -25,7 +25,7 @@ catalogues at their pinned commits, and what each becomes:
     .venv/bin/python           (research-replication-agent,         python             /work
                                 firstplay-backend)
     .venv-sec/bin/python       (smart-dispatch)                     python             /work
-    /Users/vzhu/Developer/projects/study-hub/.venv-sec/bin/python   python             /work
+    /<home>/projects/study-hub/.venv-sec/bin/python                 python             /work
                                (study-hub)
 
     rest of the command, every catalogue:  -m pytest tests/security -q -x -p no:cacheprovider
