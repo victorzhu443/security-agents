@@ -144,6 +144,7 @@ class Candidate:
     source: str = "osv"             # the ingest Source.id
     review_underspecified: int = -1     # 0–3 at co-selection; -1 = unscored (amendment A2)
     review_test_unfair: int = -1        # 0–3 at co-selection; -1 = unscored
+    selection: str = ""              # why a later round selected it (the rule and its measurement)
 
     def to_record(self) -> Dict[str, object]:
         return dataclasses.asdict(self)

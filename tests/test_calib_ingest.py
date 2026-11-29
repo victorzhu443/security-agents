@@ -21,7 +21,9 @@ CONTRACT_KEYS = {"ghsa_id", "cve_id", "cwe", "package", "ecosystem", "project", 
                  "fix_refs", "fix_commit", "vuln_commit", "severity", "summary_category", "sub_scenario",
                  "library", "status", "exclusion_reason", "source",
                  # amendments A2 / A3 (2026-11-27)
-                 "fix_commit_source", "review_underspecified", "review_test_unfair"}
+                 "fix_commit_source", "review_underspecified", "review_test_unfair",
+                 # amendment A7 (2026-11-28)
+                 "selection"}
 SHA1 = "0123456789abcdef0123456789abcdef01234567"
 
 

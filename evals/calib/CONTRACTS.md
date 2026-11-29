@@ -658,6 +658,12 @@ of runner + baselines (W-D documents it in `runner.py`'s docstring; nobody runs 
 A4 (`sast.py` → W-D; `SastAgent` → W-C; `sast_tools` option → W-B). W-A's `ingest.py` gains
 `OSVZipSource` and the GitHub-API PR resolution (A3). All survey holds are lifted.
 
+### A7. Selection rounds (2026-11-28)
+
+`Candidate` gained `selection` (default `""`): for a candidate selected after the first
+co-selection, the rule that selected it and the measurement it rested on, written by us (never
+advisory text). The first round's 58 keep `""`; their reasons are the review scores.
+
 ### A7. From SURVEY.md §6 (merged in PR #24; authoritative where it differs from the messages above)
 
 - **Score shape and the unscored state (§6.10).** RewardKit fixes `reward.json` to `{dimension: number}`,
