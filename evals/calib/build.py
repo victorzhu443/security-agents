@@ -402,9 +402,16 @@ def python_requires(repo: Path, commit: str) -> str:
 
 
 _TEST_EXTRAS = ("test", "tests", "testing", "dev", "develop", "all")
+#: The date pin (`--exclude-newer`) also applies to build tools. setuptools gained the PEP 660
+#: `build_editable` hook in 64.0 (2022-08-11), so `-e .` at an older date fails with "no attribute
+#: 'build_editable'" (D27). Build tools older than this floor get the floor; runtime deps keep the date.
+BUILD_TOOLS_FLOOR = "2022-09-01T00:00:00Z"
+BUILD_TOOLS = ("setuptools", "wheel")
+
 _REQ_FILES = re.compile(r"^(requirements/.*\.txt|(dev-|test-|tests-)?requirements([-_](dev|test|tests|testing|ci))?\.txt)$")
 #: test requirement files one directory down (label-studio keeps pytest-env in deploy/requirements-test.txt)
-_TEST_REQ_NESTED = re.compile(r"^[^/]+/((test-|tests-)requirements|requirements[-_](test|tests|testing))\.txt$")
+_TEST_REQ_NESTED = re.compile(r"^[^/]+/((test-|tests-)requirements|requirements[-_](test|tests|testing))\.txt$"
+                              r"|^(test|tests|testing)/requirements\.txt$")   # gradio: test/requirements.txt (D28)
 
 
 _PROJECT_FILES = ("pyproject.toml", "setup.py")
@@ -663,6 +670,8 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
         pin = f"pip install --no-cache-dir --index-url http://127.0.0.1:{TIMEMACHINE_PORT}"
     else:
         pin = f"uv pip install --system --exclude-newer={cutoff_date}"
+        if cutoff_date[:10] < BUILD_TOOLS_FLOOR[:10]:   # D27: an editable install needs a PEP 660 backend
+            pin += "".join(f" --exclude-newer-package {p}={BUILD_TOOLS_FLOOR}" for p in BUILD_TOOLS)
     steps: List[str] = []
     # workspace members are left out of the export: it writes them as `-e ./member`, relative to the
     # file's own directory (/tmp), which fails; the member is installed by the sub-project step below
@@ -960,10 +969,13 @@ def write_task_dir(task: Task, *, task_dir: Path, dockerfile_text: str, referenc
     # Plain `git apply` (not --index): the index was written at image build and its stat data is
     # stale in the running container, so --index refuses with "does not match index" (first
     # container run). safe.directory: Harbor may hand /app over owned by another uid.
+    # A negative has no fix: its reference leg is a second suite run on the unchanged tree. `git apply`
+    # refuses an empty patch (exit 128), which errored every negative's oracle leg (D26).
+    apply = (f"cd {calib.WORKDIR} && git apply {calib.SOLUTION_DIR}/reference.patch\n" if reference.strip()
+             else 'echo "no reference fix (negative control): the tree is left unchanged"\n')
     _write(task_dir / "solution" / "solve.sh",
            "#!/usr/bin/env bash\nset -euo pipefail\n"
-           f"git config --global --add safe.directory {calib.WORKDIR}\n"
-           f"cd {calib.WORKDIR} && git apply {calib.SOLUTION_DIR}/reference.patch\n", executable=True)
+           f"git config --global --add safe.directory {calib.WORKDIR}\n" + apply, executable=True)
     _write(task_dir / "solution" / "reference.patch", reference)
     vendored = _vendor_verifier(task_dir / "tests", verify_source)
     _write(task_dir / "tests" / "task.json", rec_json)

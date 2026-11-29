@@ -643,6 +643,9 @@ def test_negative_fixed_twin(built, fx, tmp_path):
     d = tmp_path / "tasks" / neg.task_id
     assert not (d / "tests" / "hidden.patch").exists()
     assert (d / "solution" / "reference.patch").read_text() == ""
+    # D26: git apply refuses an empty patch (exit 128); a negative's reference leg changes nothing
+    solve = (d / "solution" / "solve.sh").read_text()
+    assert "git apply" not in solve and "negative control" in solve
     for rel in ("instruction.md", "task.toml", "task.json", "environment/Dockerfile", "solution/solve.sh", "tests/test.sh", "tests/task.json"):
         assert (d / rel).is_file(), rel
     data = tomllib.loads((d / "task.toml").read_text())
@@ -672,6 +675,11 @@ def test_negative_clean_project(fx, tmp_path):
     assert neg.disclosure_date == fx["date"][:10]              # pinned commit's date when the stub has none
     assert neg.library == "urllib"
     assert not (tmp_path / "tasks" / neg.task_id / "tests" / "hidden.patch").exists()
+    # D29: tests measured to need the network are deselected, and the record shows it
+    net = "tests/client/test_proxies.py::test_sync_proxy_close"
+    neg2 = negatives.build_negative(stub, kind="clean", work=tmp_path / "w4", tasks_dir=tmp_path / "t4", canary=CANARY,
+                                    verify_source=tmp_path / "absent", repos_file=tmp_path / "r4.yaml", suite_deselect=[net])
+    assert neg2.suite_test.endswith(f"--deselect {net}") and neg2.container_test[-2:] == ["--deselect", net]
     with pytest.raises(ValueError):
         negatives.build_negative(stub, kind="odd", work=tmp_path / "w2", tasks_dir=tmp_path / "t2", canary=CANARY)
     with pytest.raises(ValueError):
@@ -1109,3 +1117,24 @@ def test_run_negatives_cli_path_merges_into_tasks_jsonl(built, fx, tmp_path):
                           canary=CANARY, log=None, repos_file=tmp_path / "repos.yaml")
     assert res["built"] == [] and res["removed"] == ["P4-neg-example-demo-fixed"]
     assert R.COMMANDS["calib-negatives"] is R._negatives_main
+
+
+def test_image_recipe_floors_build_tools_for_old_dates_and_finds_test_dir_requirements(tmp_path):
+    """gcv9 (2022-01-24): the date pin gave setuptools without PEP 660, so `-e .` failed with
+    "no attribute 'build_editable'" (D27). gradio keeps test deps in test/requirements.txt (D28)."""
+    fx2 = _repo_with_fix(tmp_path / "r", {}, pyproject='[build-system]\nrequires = ["setuptools"]\n'
+                         'build-backend = "setuptools.build_meta"\n[project]\nname = "p"\nversion = "1"\n')
+    repo = fx2["path"]
+    _write(repo, "test/requirements.txt", "vega_datasets\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test reqs")
+    head = _git(repo, "rev-parse", "HEAD")
+    _, old = build.image_recipe(repo, head, "2022-01-24T22:30:00Z")
+    text = "\n".join(old)
+    assert "-r test/requirements.txt" in text
+    editable = next(ln for ln in old if " -e " in ln)
+    for pkg in build.BUILD_TOOLS:
+        assert f"--exclude-newer-package {pkg}={build.BUILD_TOOLS_FLOOR}" in editable
+    assert "--exclude-newer=2022-01-24T22:30:00Z" in editable          # runtime deps keep the task's date
+    _, new = build.image_recipe(repo, head, "2025-03-14T10:22:33+01:00")
+    assert "--exclude-newer-package" not in "\n".join(new)          # recent dates need no floor

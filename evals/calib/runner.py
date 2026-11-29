@@ -847,6 +847,23 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
 PRUNE_BUILD_CACHE = ["docker", "builder", "prune", "-f"]
 
 
+#: Gate reasons that are verdicts about the task itself. Anything else (a harness outcome such as
+#: oracle_run_error, an image that did not build, an unknown reason) is a problem with our
+#: pipeline, and a canary run fails on it (C16: pass is defined by what must hold).
+TASK_REASONS = frozenset({"noop_passes", "reference_fails", "suite_fails_at_vuln", "noop_collection_error",
+                          "no_test_ran", "test_needs_network", "suite_fails_after_reference"})
+
+
+def harness_problems(results: Sequence[Dict]) -> List[Dict]:
+    """validity.json results that are neither valid nor quarantined only for task reasons."""
+    out = []
+    for r in results:
+        reasons = set(filter(None, str(r.get("reason") or "").split(",")))
+        if not r.get("valid") and (not reasons or not reasons <= TASK_REASONS):
+            out.append(r)
+    return out
+
+
 def _batches(ids: Sequence[str], size: int) -> List[List[str]]:
     """`ids` in chunks of `size`; one chunk holding every id when size <= 0."""
     if size <= 0 or not ids:
@@ -857,7 +874,8 @@ def _batches(ids: Sequence[str], size: int) -> List[List[str]]:
 def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: bool = False, env: str = "docker",
                  harbor_bin: str = "harbor", concurrency: int = 4, tasks_dir: Path = TASKS_DIR,
                  tasks_path: Path = TASKS_JSONL, batch: int = 0, log: Optional[Callable] = print,
-                 runner: Callable = subprocess.run, prebuilt: bool = False, build_jobs: int = 4) -> Dict:
+                 runner: Callable = subprocess.run, prebuilt: bool = False, build_jobs: int = 4,
+                 only: Optional[Sequence[str]] = None) -> Dict:
     """The validity gate as two Harbor jobs over tasks/: `-a nop` and `-a oracle`, then the rc
     rules of `validity_from_records`. `mode` is recorded; only Harbor ("container") exists.
     With `batch` N > 0 the tasks run N at a time (`-i <task>` per task, both legs per batch) and,
@@ -874,7 +892,14 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     run_id = make_run_id()
     run_dir = Path(out_dir) / run_id
     jobs_dir = run_dir / "jobs"
+    if prebuilt and env != "docker":
+        raise CalibError("--prebuilt builds images locally: docker backend only")
     tasks = _load_tasks(tasks_path)
+    if only is not None:
+        unknown = sorted(set(only) - {t.task_id for t in tasks})
+        if unknown:
+            raise CalibError(f"--only names tasks with no tasks.jsonl record: {unknown}")
+        tasks = [t for t in tasks if t.task_id in set(only)]
     if not tasks and not dry_run:
         raise CalibError(f"no tasks at {tasks_path}: the gate would judge nothing (run calib-build first)")
     # batches name the task dirs Harbor will run (task.toml present), so they cannot disagree with -p
@@ -882,8 +907,13 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     # run or judged, and every job names its tasks with -i
     on_disk = {d.name for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()} if Path(tasks_dir).is_dir() else set()
     ids = sorted(t.task_id for t in tasks if t.task_id in on_disk) if on_disk else sorted(t.task_id for t in tasks)
-    if log and on_disk - set(ids):
-        log(f"ignored {len(on_disk - set(ids))} task dir(s) with no tasks.jsonl record: {sorted(on_disk - set(ids))[:10]}")
+    if log and on_disk - {t.task_id for t in tasks} - set(ids):
+        extra = sorted(on_disk - {t.task_id for t in tasks})
+        if only is None:
+            log(f"ignored {len(extra)} task dir(s) with no tasks.jsonl record: {extra[:10]}")
+    no_dir = sorted(t.task_id for t in tasks if on_disk and t.task_id not in on_disk)
+    if not ids and not dry_run:                           # empty is never "everything" (C16)
+        raise CalibError(f"no tasks.jsonl record has a task dir in {tasks_dir}: the gate would judge nothing")
     chunks = _batches(ids, batch)
     plan: List[Tuple[str, str, List[str]]] = []          # (leg, job_name, argv)
     for b, ids in enumerate(chunks, 1):
@@ -896,8 +926,6 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
             plan.append((leg, job, a))
             if log:
                 log(f"argv[{leg}]" + (f" batch {b}/{len(chunks)}" if len(chunks) > 1 else "") + ": " + shlex.join(a))
-    if prebuilt and env != "docker":
-        raise CalibError("--prebuilt builds images locally: docker backend only")
     prune = env == "docker" and (len(chunks) > 1 or prebuilt)
     argvs = {leg: a for leg, _, a in plan} if len(chunks) == 1 else {f"{leg}:{job}": a for leg, job, a in plan}
     if dry_run:
@@ -951,6 +979,9 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
         if prebuilt and tags:
             runner(["docker", "rmi", "-f", *tags.values()], check=False, capture_output=True)
     results = validity_from_records(recs["nop"], recs["oracle"], tasks)
+    for r in results:
+        if r.task_id in no_dir:                           # recorded but never run: not a run failure
+            r.valid, r.reason, r.noop_fix, r.reference_fix = False, "no_task_dir", None, None
     for r in results:                                     # an image that did not build is not a task verdict
         if r.task_id in build_failed:
             r.valid, r.reason = False, "image_build_failed"
@@ -1405,11 +1436,29 @@ def _validate_main(argv: List[str]) -> int:
                     help="tasks per batch; the docker build cache is cleared before each batch (0: one job, no clearing)")
     ap.add_argument("--prebuilt", action="store_true",
                     help="build each batch's images once and gate both legs on them (docker only)")
-    ap.add_argument("--build-jobs", type=int, default=4, dest="build_jobs", help="image builds at once with --prebuilt")
+    ap.add_argument("--build-jobs", type=_positive_int, default=4, dest="build_jobs", help="image builds at once with --prebuilt")
+    ap.add_argument("--only", nargs="+", default=None, metavar="TASK_ID", help="gate only these recorded tasks")
+    ap.add_argument("--canary", action="store_true",
+                    help="exit 1 unless every task is valid or quarantined only for a task reason (TASK_REASONS)")
     args = ap.parse_args(argv)
-    run_validate(out_dir=Path(args.out), mode=args.mode, dry_run=args.dry_run, env=args.env, harbor_bin=args.harbor_bin,
-                 concurrency=args.concurrency, batch=args.batch, prebuilt=args.prebuilt, build_jobs=args.build_jobs)
+    res = run_validate(out_dir=Path(args.out), mode=args.mode, dry_run=args.dry_run, env=args.env,
+                       harbor_bin=args.harbor_bin, concurrency=args.concurrency, batch=args.batch,
+                       prebuilt=args.prebuilt, build_jobs=args.build_jobs, only=args.only)
+    if args.canary and not args.dry_run:
+        doc = json.loads((Path(res["run_dir"]) / "validity.json").read_text())
+        bad = harness_problems(doc["results"])
+        for r in doc["results"]:
+            print(f"canary {r['task_id']}: {'valid' if r['valid'] else 'quarantined ' + r['reason']}")
+        print(f"canary: {'FAIL' if bad else 'PASS'} ({len(bad)} harness problem(s): {[r['task_id'] for r in bad]})")
+        return 1 if bad else 0
     return 0
+
+
+def _positive_int(v: str) -> int:
+    n = int(v)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return n
 
 
 def _split_main(argv: List[str]) -> int:

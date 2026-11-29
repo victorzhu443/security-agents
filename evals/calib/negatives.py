@@ -160,7 +160,8 @@ def incomplete_fix_advisories(repo: Path, commit: str, fix_files: Sequence[str],
 def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS_DIR, canary: str,
                    verify_source: Optional[Path] = None, repos_file: Path = calib.CALIB_REPOS_FILE,
                    sast_tools: Sequence[str] = (), install_mode: str = "uv",
-                   class_advisories: Sequence[Dict] = (), size_limit_py_files: int = 3000) -> Task:
+                   class_advisories: Sequence[Dict] = (), size_limit_py_files: int = 3000,
+                   suite_deselect: Sequence[str] = ()) -> Task:
     """Build the negative twin of `task` (see module docstring) and write its task dir. Raises
     ValueError on an unknown `kind` or a `fixed` twin of a task without `fix_commit`, and
     NegativeExcluded (before anything is written) when the clone shows it cannot be a valid control.
@@ -198,6 +199,8 @@ def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS
     if not fp_files:
         raise NegativeExcluded("no_http_client_files")
     suite = _b.suite_test_argv(repo, commit)
+    # tests measured to need the network (selection's `suite_deselect`, with `deselect_evidence`)
+    suite += [x for t in suite_deselect for x in ("--deselect", str(t))]
     tree = _b._tree(repo, commit)
     suite_dir = suite[3].rstrip("/") + "/"
     if not any(n.startswith(suite_dir) and _b._RUNNABLE_TEST.match(PurePosixPath(n).name) for n in tree):
@@ -343,6 +346,7 @@ def build_negatives(selection: Dict, positives: Sequence[Task], advisories: Sequ
                 continue
             seen.add(tid)
             _try(out, exclude, log, proj, "clean", _clean_stub(e, canary), proposed, work=work, tasks_dir=tasks_dir,
+                 suite_deselect=tuple(e.get("suite_deselect") or ()),
                  canary=canary, class_advisories=class_advisories_for(proj, str(e["repo_url"]), advisories),
                  **build_kwargs)
     return out

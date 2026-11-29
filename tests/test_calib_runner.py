@@ -897,3 +897,81 @@ def test_preflight_negatives_only_and_negative_checks(tmp_path: Path):
                    "P4-neg-c-fixed: negative carries a hidden test (negatives are suite-only)"]
     full = R.preflight(tasks_dir=tasks_dir, tasks_path=jsonl)
     assert "P4-ghsa-missing: in tasks.jsonl but no task dir" in full and set(neg) <= set(full)
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "calib"
+
+
+def test_stored_build_error_keeps_the_first_error_not_dockers_summary(tmp_path: Path):
+    """Guard (A19): fed gcv9's real build log, the stored error names the cause. It always did;
+    the cause looked missing only because it was inspected through a [-700:] print."""
+    import subprocess as sp
+    tasks_dir = _task_dirs(tmp_path, 1)
+    (tasks_dir / "P4-t0" / "task.toml").write_text('[environment]\nbuild_timeout_sec = 60\n')
+    (tasks_dir / "P4-t0" / "environment").mkdir()
+    (tasks_dir / "P4-t0" / "environment" / "Dockerfile").write_text("FROM python:3.9-slim\n")
+    log = (FIXTURES / "gcv9-build.log").read_text()
+
+    def fake(argv, **kw):
+        if argv[:2] == ["docker", "build"]:
+            return sp.CompletedProcess(argv, 1, "", log)
+        return sp.CompletedProcess(argv, 0, "", "")
+
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 1), log=None,
+                         runner=fake, prebuilt=True)
+    doc = json.loads((Path(res["run_dir"]) / "validity.json").read_text())
+    err = doc["results"][0]["details"]["build_error"]
+    assert "build_editable" in err and len(err) <= 4000
+
+
+def test_verifier_excerpt_keeps_the_first_failure_of_a_long_pytest_run():
+    """C17: the httpx suite's evidence was a traceback's last frames, with no test name."""
+    from evals.calib import verify
+    text = (FIXTURES / "httpx-offline-pytest.log").read_text()
+    out = verify.output_excerpt(text)
+    assert "Temporary failure in name resolution" in out and "3 failed" in out
+    assert len(out) <= verify.MAX_EVIDENCE_CHARS
+    assert verify.output_excerpt("ok\n1 passed") == verify.tail("ok\n1 passed")
+
+
+def test_run_validate_fails_closed(tmp_path: Path):
+    """C16: empty is never everything; a record without a dir is not a run failure; --only and the
+    docker-only check refuse before anything runs."""
+    tasks_dir = _task_dirs(tmp_path, 2)                                  # P4-t0, P4-t1 on disk
+    jl = tmp_path / "other.jsonl"
+    jl.write_text(_tasks_jsonl(tmp_path, 4).read_text().replace("P4-t0", "P4-x0").replace("P4-t1", "P4-x1")
+                  .replace("P4-t2", "P4-x2").replace("P4-t3", "P4-x3"))
+    with pytest.raises(R.CalibError, match="judge nothing"):
+        R.run_validate(out_dir=tmp_path / "a", tasks_dir=tasks_dir, tasks_path=jl, log=None,
+                       runner=lambda a, **k: pytest.fail(f"ran {a}"))
+    logs = []
+    with pytest.raises(R.CalibError, match="docker"):
+        R.run_validate(out_dir=tmp_path / "b", tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 2), log=logs.append,
+                       runner=lambda a, **k: pytest.fail(f"ran {a}"), prebuilt=True, env="modal")
+    assert logs == []
+    with pytest.raises(R.CalibError, match="no tasks.jsonl record"):
+        R.run_validate(out_dir=tmp_path / "c", tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 2), log=None,
+                       runner=lambda a, **k: pytest.fail(f"ran {a}"), only=["P4-nope"])
+    calls = []
+    res = R.run_validate(out_dir=tmp_path / "d", tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 3), log=None,
+                         runner=lambda a, **k: calls.append(list(a)), only=["P4-t1", "P4-t2"])
+    harbor = [c for c in calls if c[:2] == ["harbor", "run"]]
+    assert all([c[i + 1] for i, x in enumerate(c) if x == "-i"] == ["P4-t1"] for c in harbor)
+    doc = json.loads((Path(res["run_dir"]) / "validity.json").read_text())
+    assert {r["task_id"]: r["reason"] for r in doc["results"]}["P4-t2"] == "no_task_dir"
+
+
+def test_harness_problems_pass_only_valid_or_task_reasons():
+    """C16: the pilot passed 0 of 4 valid because pass meant 'none of three listed failures'."""
+    rs = [{"task_id": "a", "valid": True, "reason": ""},
+          {"task_id": "b", "valid": False, "reason": "noop_passes"},
+          {"task_id": "c", "valid": False, "reason": "suite_fails_at_vuln,oracle_run_error"},
+          {"task_id": "d", "valid": False, "reason": "image_build_failed"},
+          {"task_id": "e", "valid": False, "reason": "something_new"},
+          {"task_id": "f", "valid": False, "reason": ""}]
+    assert [r["task_id"] for r in R.harness_problems(rs)] == ["c", "d", "e", "f"]
+    from evals import calib
+    assert R.TASK_REASONS <= set(calib.EXCLUSION_REASONS)
+    assert {"oracle_run_error", "image_build_failed", "no_task_dir"} <= set(calib.EXCLUSION_REASONS)
+    with pytest.raises(SystemExit):
+        R._validate_main(["--build-jobs", "0", "--dry-run"])

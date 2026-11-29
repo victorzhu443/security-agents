@@ -90,6 +90,11 @@ EXCLUSION_REASONS = (
     "duplicate",              # same (project, fix_commit) as a kept candidate
     "later_advisory_same_files",  # negative (fixed twin): a LATER class advisory of the project has a fix
                               # touching one of the twin's fix_files, so the fix was incomplete
+    # validity-gate harness outcomes (not task verdicts; a canary fails on any of them)
+    "no_nop_result", "no_oracle_result", "nop_run_error", "noop_fix_unscored", "oracle_run_error",
+    "image_build_failed",     # the task image did not build (--prebuilt)
+    "no_task_dir",            # a tasks.jsonl record with no task dir: never run
+    "suite_fails_after_reference",   # project suite red after reference.patch (gate)
     "not_selected",           # left out at co-selection
     "other",                  # must come with a note
 )

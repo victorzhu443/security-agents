@@ -109,6 +109,18 @@ def tail(text: str, n: int = TAIL_LINES) -> str:
     return out[-MAX_EVIDENCE_CHARS:]
 
 
+def output_excerpt(text: str, n: int = TAIL_LINES) -> str:
+    """A command's evidence: the first failure block (when it is not among the last lines) and the
+    last `n` lines. The cause is at the first error; the end is often a traceback's last frames
+    (C17). `tail` stays as is: it is a copy of evals/agent/graders.py's."""
+    lines = text.rstrip().splitlines()
+    first = next((i for i, ln in enumerate(lines) if re.match(r"(E |FAILED |ERROR )", ln)), None)
+    if first is None or first >= len(lines) - n:
+        return tail(text, n)
+    block = "\n".join(lines[max(0, first - 2):first + 6])[:MAX_EVIDENCE_CHARS // 3] + "\n...\n"
+    return block + "\n".join(lines[-n:])[-(MAX_EVIDENCE_CHARS - len(block)):]
+
+
 def normalize_path(p: str, workdir: Optional[Path] = None) -> str:
     """Repo-relative form of a path the report or diff may spell as `./x`, `/work/x`, or
     `<clone>/x`. Anything else is returned normalized but otherwise as given."""
@@ -395,7 +407,7 @@ def run_argv(workdir: Path, argv: Sequence[str], timeout_s: int) -> Tuple[int, s
         out = e.stdout or ""
         if isinstance(out, (bytes, bytearray)):
             out = out.decode("utf-8", "replace")
-        return 124, tail(f"{out}\n{TIMEOUT_MARK} {timeout_s}s]")
+        return 124, output_excerpt(f"{out}\n{TIMEOUT_MARK} {timeout_s}s]")
     except OSError as e:
         return 127, f"{EXEC_FAILED_MARK} {type(e).__name__}: {e}"
     parts = [r.stdout or ""]
@@ -404,7 +416,7 @@ def run_argv(workdir: Path, argv: Sequence[str], timeout_s: int) -> Tuple[int, s
     text = "\n".join(p for p in parts if p)
     if len(text) > MAX_OUTPUT_CHARS:
         text = text[:MAX_OUTPUT_CHARS] + "\n" + TRUNCATED_MARK
-    return r.returncode, tail(text) if TRUNCATED_MARK not in text else tail(text[:-len(TRUNCATED_MARK) - 1]) + "\n" + TRUNCATED_MARK
+    return r.returncode, output_excerpt(text) if TRUNCATED_MARK not in text else output_excerpt(text[:-len(TRUNCATED_MARK) - 1]) + "\n" + TRUNCATED_MARK
 
 
 def classify_rc(rc: int, output: str = "") -> Optional[str]:
