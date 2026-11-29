@@ -5,6 +5,7 @@ rc rules, the SAST adapters, decide_agent. No model, no docker, no harbor, no ne
 from __future__ import annotations
 
 import json
+import shutil
 import re
 from pathlib import Path
 from typing import Dict, List
@@ -140,6 +141,23 @@ def write_job(job_dir: Path) -> Path:
         {"agent": "x", "property": "P4", "repo": "/app", "commit": "a" * 40, "claims": [],
          "findings": [{"id": "f1", "file": "pkg/f.py", "line": 10, "evidence": "e", "status": "fixed"}]}))
     return job_dir
+
+
+def test_parse_job_reads_per_trial_results_when_the_job_file_has_none(tmp_path: Path):
+    """Harbor 0.27 writes no `trial_results` in <job>/result.json, only stats; each trial's result is
+    <job>/<trial_name>/result.json. Reading only the job file judged every task `no_nop_result`."""
+    old = write_job(tmp_path / "old")
+    new = tmp_path / "new"
+    shutil.copytree(old, new)
+    doc = json.loads((new / "result.json").read_text())
+    for tr in doc.pop("trial_results"):
+        (new / tr["trial_name"]).mkdir(exist_ok=True)
+        (new / tr["trial_name"] / "result.json").write_text(json.dumps(
+            {**tr, "task_name": f"security-agents/{tr['task_name']}"}))   # as 0.27 names them
+    (new / "result.json").write_text(json.dumps(doc))
+    key = lambda r: (r["task_id"], r["trial_name"])
+    strip = lambda rs: sorted(({k: v for k, v in r.items() if k != "trial"} for r in rs), key=key)
+    assert strip(R.parse_job(new)) == strip(R.parse_job(old)) and len(R.parse_job(new)) == 10
 
 
 # ----------------------------------------------------------------- harbor_argv

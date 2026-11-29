@@ -313,7 +313,11 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
     doc = json.loads(result_file.read_text())
     counter: Counter = Counter()
     out: List[Dict] = []
-    for tr in doc.get("trial_results") or []:
+    trials = doc.get("trial_results")
+    if trials is None:                                    # Harbor 0.27: the job file holds only stats;
+        trials = [json.loads(f.read_text())               # each trial writes <job>/<trial>/result.json
+                  for f in sorted(job_dir.glob("*/result.json"))]
+    for tr in trials:
         # Harbor names the task after its directory (our task_id); `Task(dir).name` is
         # "security-agents/<task_id>" — strip the org if a result ever carries it.
         task_id = str(tr.get("task_name") or "").rsplit("/", 1)[-1]
