@@ -799,3 +799,27 @@ def test_detector_gate_unchanged_signature():
     assert gate.DETECTOR_METRICS == ("recall", "precision")
     import inspect
     assert list(inspect.signature(gate.decide).parameters) == ["baseline", "summary"]
+
+
+def test_preflight_negatives_only_and_negative_checks(tmp_path: Path):
+    from evals.calib.build import APT_LINE
+    tasks_dir = _task_dirs(tmp_path, 1)                    # a positive's dir: ignored by --negatives
+    rows = [json.loads(l) for l in _tasks_jsonl(tmp_path, 1).read_text().splitlines()]
+    rows.append({**rows[0], "task_id": "P4-ghsa-missing"})                # positive record without a dir
+    for name, fp, hidden in (("P4-neg-a-clean", ["a/net.py"], False), ("P4-neg-b-clean", [], False),
+                             ("P4-neg-c-fixed", ["c/x.py"], True)):
+        d = tasks_dir / name
+        (d / "environment").mkdir(parents=True)
+        (d / "task.toml").write_text("")
+        (d / "environment" / "Dockerfile").write_text(f"RUN {APT_LINE}\n")
+        if hidden:
+            (d / "tests").mkdir()
+            (d / "tests" / "hidden.patch").write_text("x")
+        rows.append({**rows[0], "task_id": name, "is_negative": True, "fp_files": fp})
+    jsonl = tmp_path / "t.jsonl"
+    jsonl.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    neg = R.preflight(tasks_dir=tasks_dir, tasks_path=jsonl, negatives_only=True)
+    assert neg == ["P4-neg-b-clean: negative without fp_files (a false positive could never be scored)",
+                   "P4-neg-c-fixed: negative carries a hidden test (negatives are suite-only)"]
+    full = R.preflight(tasks_dir=tasks_dir, tasks_path=jsonl)
+    assert "P4-ghsa-missing: in tasks.jsonl but no task dir" in full and set(neg) <= set(full)

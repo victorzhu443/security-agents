@@ -88,6 +88,8 @@ EXCLUSION_REASONS = (
     "env_too_heavy",          # measured: the date-pinned image exceeds the local sandbox (disk or the
                               # 30-minute build limit); set on the candidate, evidence in candidates/egress.yaml
     "duplicate",              # same (project, fix_commit) as a kept candidate
+    "later_advisory_same_files",  # negative (fixed twin): a LATER class advisory of the project has a fix
+                              # touching one of the twin's fix_files, so the fix was incomplete
     "not_selected",           # left out at co-selection
     "other",                  # must come with a note
 )

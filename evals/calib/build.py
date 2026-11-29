@@ -847,7 +847,9 @@ def _vendor_verifier(tests_dir: Path, assets: Optional[Path]) -> bool:
     assets = Path(assets) if assets is not None else VERIFIER_ASSETS_DIR
     tests_dir.mkdir(parents=True, exist_ok=True)
     if assets.is_dir() and (assets / "test.sh").is_file():
-        shutil.copytree(assets, tests_dir, dirs_exist_ok=True, symlinks=False)
+        # bytecode caches are local build residue (they embed the host's absolute paths)
+        shutil.copytree(assets, tests_dir, dirs_exist_ok=True, symlinks=False,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         verify_py = assets.parent / "verify.py"          # evals/calib/verify.py sits next to verifier_assets/
         if verify_py.is_file():
             shutil.copy2(verify_py, tests_dir / "verify.py")
@@ -1143,16 +1145,23 @@ def build_all(cands: Iterable[Dict], *, work: Path, dry_run: bool = False, log=p
         p = Path(exclusions_file)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in exclusions))
+    # Negative controls are built by `calib-negatives` (evals.calib.negatives), not by this funnel:
+    # their records and task dirs survive a rebuild of the positives (it used to delete both).
+    jsonl = tasks_dir.parent / TASKS_JSONL.name
+    negs: List[Task] = []
+    if not dry_run and jsonl.is_file():
+        negs = [Task(**{k: v for k, v in rec.items() if k in _TASK_FIELDS})
+                for rec in (json.loads(l) for l in jsonl.read_text().splitlines() if l.strip()) if rec.get("is_negative")]
     if not dry_run and tasks_dir.is_dir():
         # a task dir left from an earlier build would still run under `harbor run -p tasks/`
-        keep = {t.task_id for t in tasks}
+        keep = {t.task_id for t in tasks} | {t.task_id for t in negs}
         for d in tasks_dir.iterdir():
             if d.is_dir() and d.name not in keep and (d / "task.toml").is_file():
                 shutil.rmtree(d)
     if not dry_run:
         # tasks.jsonl sits beside tasks/ (TASKS_JSONL for the default dir): calib-validate's gate and
         # calib-split read it. It was never written, so the gate saw no tasks and judged nothing.
-        write_tasks_jsonl(tasks, tasks_dir.parent / TASKS_JSONL.name)
+        write_tasks_jsonl(list(tasks) + negs, jsonl)
     return result
 
 
