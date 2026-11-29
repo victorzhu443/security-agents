@@ -12,6 +12,8 @@ review_rubric: swe-bench-verified-two-axes (underspecified 0-3, unfair_test 0-3;
 #     CUDA wheels (nvidia-cublas-cu11 ...); the install ran out of a 40 GB VM disk.
 #   GHSA-5fhx-9jwj-867m WeblateOrg/weblate — the image build exceeded build_timeout_sec 1800.
 #     Its paired negative below is the same project and will hit the same limit.
+#   GHSA-pf3h-qjgv-vcpr vllm-project/vllm — the install needs torch and a CPU build of the
+#     project (requirements/cpu-build.txt); measured in the 2026-11-28 build pass.
 negatives:
   paired:
     - {ghsa_id: GHSA-5fhx-9jwj-867m, project: WeblateOrg/weblate, repo_url: https://github.com/WeblateOrg/weblate, commit: 8be80625a864c8db5854503872a65e8a0b7399a6}

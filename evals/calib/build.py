@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import configparser
 import dataclasses
+import datetime as dt
 import json
 import re
 import shlex
@@ -93,6 +94,10 @@ PY_MIN, PY_MAX = (3, 8), (3, 16)
 #: a commit never gets an interpreter younger than itself. 3.15 is the scheduled date (PEP 790).
 PY_RELEASES = {(3, 8): "2019-10-14", (3, 9): "2020-10-05", (3, 10): "2021-10-04", (3, 11): "2022-10-24",
                (3, 12): "2023-10-02", (3, 13): "2024-10-07", (3, 14): "2025-10-07", (3, 15): "2026-10-01"}
+#: Days a CPython minor must have been out before a commit gets it: wheels for C extensions lag a new
+#: minor by about a year, and a wheel-less sdist that predates it may not compile on it (web3.py,
+#: April 2026, got 3.14 and its safe-pysha3 dependency has no wheels).
+WHEEL_LAG_DAYS = 365
 
 __all__ = ["resolve_commits", "changed_files", "detect_library", "hidden_patch", "reference_patch",
            "fix_test_argv", "suite_test_argv", "python_requires", "image_recipe", "dockerfile",
@@ -356,7 +361,8 @@ def _era_cap(repo: Path, commit: str) -> Optional[Tuple[int, int]]:
     date = _git(repo, "log", "-1", "--format=%cs", commit, check=False).stdout.strip()
     if not date:
         return None
-    released = [v for v, d in PY_RELEASES.items() if d <= date]
+    cutoff = (dt.date.fromisoformat(date) - dt.timedelta(days=WHEEL_LAG_DAYS)).isoformat()
+    released = [v for v, d in PY_RELEASES.items() if d <= cutoff]
     return max(released) if released else PY_MIN
 
 
@@ -366,7 +372,7 @@ def python_requires(repo: Path, commit: str) -> str:
     Signals, combined: the upper bound of `requires-python` (pyproject `[project]`, poetry,
     `setup.cfg [options]`, `setup.py python_requires=`) when it has one; else the newest version
     named by the CI matrix (`.github/workflows/*.y*ml` `python-version`) or trove classifiers;
-    always capped at the newest minor RELEASED before the commit date (`PY_RELEASES`), never
+    always capped at the newest minor released WHEEL_LAG_DAYS before the commit date, never
     below the specifier's lower bound, and clamped to `PY_MIN..PY_MAX`. Fallback "3.12" when
     nothing is readable."""
     repo = Path(repo)
@@ -402,6 +408,55 @@ _TEST_REQ_NESTED = re.compile(r"^[^/]+/((test-|tests-)requirements|requirements[
 
 
 _PROJECT_FILES = ("pyproject.toml", "setup.py")
+#: requirement files never installed: docs, linters, typing, accelerator and build matrices,
+#: benchmarks, constraints (`-c` files, not `-r`). mlflow's dev set does not resolve as a whole and
+#: vllm keeps one file per accelerator; the tests need the runtime and test files only.
+_SKIP_REQ = re.compile(r"(?i)(doc|lint|cuda|rocm|tpu|xpu|gpu|hpu|neuron|nightly|bench|perf|typ(e|ing)|mypy|"
+                       r"constraint|build|release|publish|e2e|extra)")
+
+
+def _installable_req(path: str) -> bool:
+    return bool(_REQ_FILES.match(path) or _TEST_REQ_NESTED.match(path)) and not _SKIP_REQ.search(PurePosixPath(path).name)
+
+
+def _is_package(repo: Path, commit: str, base: str = "") -> bool:
+    """A directory pip can install: setup.py, setup.cfg, or a pyproject.toml that declares
+    [build-system]. streamlit's and chainlit's roots are dev-only pyprojects (no build-system) and
+    geolens's backend/ holds only a lock: `-e` on them fails the whole image."""
+    if _show(repo, commit, f"{base}setup.py") is not None or _show(repo, commit, f"{base}setup.cfg") is not None:
+        return True
+    py = _show(repo, commit, f"{base}pyproject.toml")
+    if not py:
+        return False
+    try:
+        return "build-system" in tomllib.loads(py)
+    except tomllib.TOMLDecodeError:
+        return False
+
+
+#: dependencies that compile against system libraries or toolchains -> the Debian packages they need
+#: (lemur: psycopg2 and python-ldap; synapse: a Rust extension; jupyter-server-proxy: a lab extension
+#: built with Node). Matched in the text of the files the recipe installs from.
+_SYSTEM_DEPS = (
+    (re.compile(r"(?i)(?<![\w-])psycopg2(?![\w-])"), ("libpq-dev",)),
+    (re.compile(r"(?i)(?<![\w-])python-ldap(?![\w-])"), ("libldap2-dev", "libsasl2-dev")),
+    (re.compile(r"(?i)(?<![\w-])mysqlclient(?![\w-])"), ("default-libmysqlclient-dev", "pkg-config")),
+    (re.compile(r"(?i)(?<![\w-])xmlsec(?![\w-])"), ("libxmlsec1-dev", "pkg-config")),
+    (re.compile(r"(?i)setuptools[-_]rust|maturin"), ("cargo", "rustc")),
+    (re.compile(r"(?i)jupyter[-_]packaging|hatch-jupyter-builder|hatch-nodejs-version"), ("nodejs", "npm")),
+)
+
+
+def system_packages(texts: Sequence[str], *, rust: bool = False) -> List[str]:
+    """Debian packages the install needs beyond APT_PACKAGES, from the install files' text (and a
+    Cargo.toml in the project: `rust`)."""
+    out: List[str] = []
+    for pattern, pkgs in _SYSTEM_DEPS:
+        if any(pattern.search(t) for t in texts):
+            out += [p for p in pkgs if p not in out]
+    if rust:
+        out += [p for p in ("cargo", "rustc") if p not in out]
+    return out
 
 
 def project_subdir(tree: Sequence[str], test_files: Sequence[str]) -> str:
@@ -566,6 +621,15 @@ def _sast_lines(sast_tools: Sequence[str]) -> List[str]:
     return lines
 
 
+def _req_step(pin: str, path: str) -> str:
+    """Install a requirement file; if it does not resolve as a whole, each requirement alone, so one
+    pin that is not on PyPI (label-studio's moto pre-release) cannot fail the image. Option lines
+    (`-r`, `-e`, `--index-url`) are skipped in the fallback; each dropped requirement is logged."""
+    q = shlex.quote(path)
+    return (f"({pin} -r {q} || sed -e 's/[[:space:]]#.*//' {q} | grep -vE '^[[:space:]]*(#|-|$)' "
+            f"| while read -r r; do {pin} \"$r\" || echo \"calib: requirement $r from {path} failed to install\" >&2; done)")
+
+
 INSTALL_MODES = ("uv", "timemachine")
 TIMEMACHINE_PORT = 8040
 
@@ -599,12 +663,14 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
     else:
         pin = f"uv pip install --system --exclude-newer={cutoff_date}"
     steps: List[str] = []
+    # workspace members are left out of the export: it writes them as `-e ./member`, relative to the
+    # file's own directory (/tmp), which fails; the member is installed by the sub-project step below
+    export = "uv export --frozen --no-hashes --no-emit-project --no-emit-workspace"
     if "uv.lock" in top:
-        steps.append("uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.lock.txt "
-                     f"&& {pin} -r /tmp/requirements.lock.txt")
-    for req in sorted(n for n in tree if _REQ_FILES.match(n) or _TEST_REQ_NESTED.match(n)):
-        steps.append(f"{pin} -r {shlex.quote(req)}")
-    if top & {"pyproject.toml", "setup.py", "setup.cfg"}:
+        steps.append(f"{export} -o /tmp/requirements.lock.txt && {pin} -r /tmp/requirements.lock.txt")
+    for req in sorted(n for n in tree if _installable_req(n)):
+        steps.append(_req_step(pin, req))
+    if _is_package(repo, commit):
         extras = _extras_at(repo, commit)
         target = f".[{','.join(extras)}]" if extras else "."
         steps.append(f"{pin} -e {shlex.quote(target)}")
@@ -614,12 +680,13 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
         # install with its test extras, and its test groups, after the root's
         sub = [n[len(subdir):] for n in tree if n.startswith(subdir)]
         if "uv.lock" in sub:
-            steps.append(f"cd {shlex.quote(subdir)} && uv export --frozen --no-hashes --no-emit-project "
+            steps.append(f"cd {shlex.quote(subdir)} && {export} "
                          f"-o /tmp/requirements.sub.lock.txt && {pin} -r /tmp/requirements.sub.lock.txt")
-        for req in sorted(n for n in sub if _REQ_FILES.match(n) or _TEST_REQ_NESTED.match(n)):
-            steps.append(f"{pin} -r {shlex.quote(subdir + req)}")
-        extras = _extras_at(repo, commit, subdir)
-        steps.append(f"{pin} -e {shlex.quote(subdir + (f'[{chr(44).join(extras)}]' if extras else ''))}")
+        for req in sorted(n for n in sub if _installable_req(n)):
+            steps.append(_req_step(pin, subdir + req))
+        if _is_package(repo, commit, subdir):
+            extras = _extras_at(repo, commit, subdir)
+            steps.append(f"{pin} -e {shlex.quote(subdir + (f'[{chr(44).join(extras)}]' if extras else ''))}")
         sub_groups, sub_reqs = _groups_at(repo, commit, subdir)
         groups += [g for g in sub_groups if g not in groups]
         group_reqs += [r for r in sub_reqs if r not in group_reqs]
@@ -632,6 +699,14 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
         steps.append(f"({pin} {quoted} || for r in {quoted}; do {pin} \"$r\" "
                      f"|| echo \"calib: dependency group requirement $r ({','.join(groups)}) failed to install\" >&2; done)")
     steps.append(f"{pin} pytest")
+    bases = ["", subdir] if subdir else [""]
+    texts = [t for b in bases for f in ("pyproject.toml", "setup.py", "setup.cfg")
+             if (t := _show(repo, commit, f"{b}{f}"))]
+    texts += [t for n in tree if _installable_req(n) and (t := _show(repo, commit, n))]
+    apt = system_packages(texts, rust=any(f"{b}Cargo.toml" in tree for b in bases))
+    if apt:
+        lines.insert(0, "apt-get update && apt-get install -y --no-install-recommends " + " ".join(apt)
+                     + " && rm -rf /var/lib/apt/lists/*")
     if install_mode == "timemachine":
         # one RUN: start the proxy, install through it, stop it (nothing listens in the final image)
         lines.append(f"({proxy}; " + " && ".join(steps) + "; rc=$?; kill %1 2>/dev/null; exit $rc)")
