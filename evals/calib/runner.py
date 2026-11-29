@@ -65,7 +65,7 @@ from ..metrics import fmt_ci, fpr, pass_at_k, pass_pow_k, wilson_ci
 from ..registry import canary as registry_canary
 from ..run import RESULTS, git_sha, make_run_id, toolkit_version
 from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, EVAL_ID, HARBOR_VERSION, REGISTRY_FILE, REPO,
-               REWARD_DIMENSIONS, SPLITS_DIR, TASKS_DIR, TASKS_JSONL)
+               REWARD_DIMENSIONS, SELECTION_FILE, SPLITS_DIR, TASKS_DIR, TASKS_JSONL)
 from . import split as splitmod
 from .sast_host import _sast_main
 from .stats import clustered_stderr, compare, per_task_pass, power_note
@@ -974,15 +974,23 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
 _PYTEST_PLUGIN_IMPORT = re.compile(r"^\s*(?:from|import)\s+(pytest_[A-Za-z0-9_]+)", re.M)
 
 
-def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, work: Optional[Path] = None) -> List[str]:
+def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, work: Optional[Path] = None,
+              negatives_only: bool = False) -> List[str]:
     """Checks that need no docker, run before a container gate (each one a bug a multi-hour run
     found): tasks.jsonl names exactly the task dirs; every Dockerfile carries the current apt line;
     every `pytest_*` plugin a conftest imports (in the clone under `work`, at the task commit) is
-    in the image's install lines. -> problems, empty when clean."""
+    in the image's install lines; every negative has `fp_files` (else fp can never fail) and no
+    hidden test. `negatives_only` checks only the negatives (records with is_negative, dirs named
+    `P4-neg-*`), for a checkout that holds the negatives' dirs without every positive's.
+    -> problems, empty when clean."""
     from .build import APT_LINE
+    from .negatives import NEG_PREFIX
     problems: List[str] = []
     tasks = _load_tasks(tasks_path)
     dirs = sorted(d.name for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()) if Path(tasks_dir).is_dir() else []
+    if negatives_only:
+        tasks = [t for t in tasks if t.is_negative]
+        dirs = [d for d in dirs if d.startswith(NEG_PREFIX)]
     ids = sorted(t.task_id for t in tasks)
     if not tasks:
         problems.append(f"no tasks at {tasks_path}")
@@ -991,6 +999,11 @@ def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, wo
     for x in sorted(set(ids) - set(dirs)):
         problems.append(f"{x}: in tasks.jsonl but no task dir")
     for t in tasks:
+        if t.is_negative:
+            if not t.fp_files:
+                problems.append(f"{t.task_id}: negative without fp_files (a false positive could never be scored)")
+            if (Path(tasks_dir) / t.task_id / "tests" / "hidden.patch").exists() or t.hidden_patch:
+                problems.append(f"{t.task_id}: negative carries a hidden test (negatives are suite-only)")
         df_path = Path(tasks_dir) / t.task_id / "environment" / "Dockerfile"
         if not df_path.is_file():
             continue
@@ -1102,8 +1115,9 @@ def _preflight_main(argv: List[str]) -> int:
     ap.add_argument("--jobs", type=int, default=4,
                     help="builds at once (default 4: fits a 4-CPU, 6 GB colima VM; raise with the VM)")
     ap.add_argument("--only", nargs="+", default=None, metavar="TASK_ID", help="build only these tasks")
+    ap.add_argument("--negatives", action="store_true", help="check only the negative controls (P4-neg-*)")
     args = ap.parse_args(argv)
-    problems = preflight(work=Path(args.work) if args.work else None)
+    problems = preflight(work=Path(args.work) if args.work else None, negatives_only=args.negatives)
     for p in problems:
         print(p)
     print(f"preflight: {len(problems)} problem(s)")
@@ -1115,6 +1129,53 @@ def _preflight_main(argv: List[str]) -> int:
         print(f"images: {len(rows) - len(failed)} built · {len(failed)} failed" + (f": {', '.join(failed)}" if failed else ""))
         return 1 if failed else 0
     return 0
+
+
+# ----------------------------------------------------------------- calib-negatives
+
+def run_negatives(*, work: Path, selection_path: Path = SELECTION_FILE, candidates_path: Path = CANDIDATES_FILE,
+                  tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, built_path: Optional[Path] = None,
+                  include_proposed: bool = False, canary: Optional[str] = None, log: Optional[Callable] = print,
+                  **build_kwargs) -> Dict[str, Any]:
+    """Every negative -> task dirs + their records in tasks.jsonl (the positives' records are kept;
+    stale `P4-neg-*` dirs removed): one fixed twin per project over the positives in `tasks_path`
+    (with `built_path`, calib-preflight --build rows, only those whose image built), then the clean
+    projects of the selection. -> build_negatives' result plus "removed"."""
+    from . import negatives as N
+    from .build import _default_canary
+    if not Path(tasks_path).is_file():
+        raise CalibError(f"{tasks_path} does not exist: build the positives first (calib-build)")
+    selection = (yaml.safe_load(Path(selection_path).read_text()) or {}).get("negatives") or {}
+    advisories = [json.loads(l) for l in Path(candidates_path).read_text().splitlines() if l.strip()]
+    positives = [t for t in _load_tasks(Path(tasks_path)) if not t.is_negative]
+    built = None
+    if built_path is not None:
+        built = [r["task_id"] for r in json.loads(Path(built_path).read_text()) if r.get("ok")]
+    res = N.build_negatives(selection, positives, advisories, work=Path(work), built_ids=built,
+                            include_proposed=include_proposed, tasks_dir=Path(tasks_dir),
+                            canary=canary or _default_canary(), log=log, **build_kwargs)
+    res["removed"] = N.merge_tasks_jsonl(res["tasks"], Path(tasks_path), tasks_dir=Path(tasks_dir))
+    if log:
+        reasons = Counter(x["reason"] for x in res["excluded"])
+        log(f"calib-negatives: built {len(res['built'])} (proposed {len(res['proposed'])}) · excluded "
+            f"{len(res['excluded'])} {dict(sorted(reasons.items()))} · removed stale {len(res['removed'])}")
+    return res
+
+
+def _negatives_main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(prog="python -m evals calib-negatives",
+                                 description="Build the negative controls (fixed twins and clean projects).")
+    ap.add_argument("--work", default=str(REPO / ".cache" / "calib"), help="clone/work directory")
+    ap.add_argument("--built", default=None, metavar="ROWS.json",
+                    help="calib-preflight --build rows: pair only positives whose image built")
+    ap.add_argument("--include-proposed", action="store_true", dest="include_proposed",
+                    help="also build the selection's clean_proposed entries")
+    ap.add_argument("--selection", default=str(SELECTION_FILE))
+    ap.add_argument("--candidates", default=str(CANDIDATES_FILE))
+    args = ap.parse_args(argv)
+    res = run_negatives(work=Path(args.work), selection_path=Path(args.selection), candidates_path=Path(args.candidates),
+                        built_path=Path(args.built) if args.built else None, include_proposed=args.include_proposed)
+    return 0 if res["built"] else 1
 
 
 # ----------------------------------------------------------------- calib-split
@@ -1391,7 +1452,7 @@ def _compare_main(argv: List[str]) -> int:
 
 
 COMMANDS = {"calib-ingest": _ingest_main, "calib-build": _build_main, "calib-validate": _validate_main,
-            "calib-preflight": _preflight_main,
+            "calib-preflight": _preflight_main, "calib-negatives": _negatives_main,
             "calib-sast": _sast_main,
             "calib-split": _split_main, "calib-run": _run_main, "calib-compare": _compare_main}
 
