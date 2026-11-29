@@ -49,8 +49,10 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import tomllib
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -964,31 +966,52 @@ def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, wo
     return problems
 
 
+def _build_error(log: str, limit: int = 4000) -> str:
+    """The part of a plain-progress build log that says why it failed: uv/pip error lines (with a
+    few lines of context) when there are any, then the last lines, capped at `limit` chars."""
+    lines = log.splitlines()
+    keep = [i for i, ln in enumerate(lines) if re.search(r"(?i)\b(error|failed|conflict|unsatisfiable|no solution)\b", ln)]
+    picked = sorted({j for i in keep for j in range(max(0, i - 3), min(len(lines), i + 4))})
+    head = "\n".join(lines[j] for j in picked)[-limit // 2:]
+    return (head + "\n...\n" if head else "") + "\n".join(lines[-20:])[-limit // 2:]
+
+
 def build_images(*, tasks_dir: Path = TASKS_DIR, out: Path, log: Optional[Callable] = print,
-                 runner: Callable = subprocess.run) -> List[Dict]:
-    """Build each task image once, one at a time, before the gate: `docker build` of the task's
-    environment/ under its own build_timeout_sec, then remove the image and clear the build cache.
-    A build failure is then a fact about the image, found in one pass and kept apart from the gate's
-    pass/fail. Writes `out` (JSON rows {task_id, ok, seconds, tail}); -> the rows."""
+                 runner: Callable = subprocess.run, jobs: int = 1,
+                 only: Optional[Sequence[str]] = None) -> List[Dict]:
+    """Build each task image once before the gate, `jobs` at a time: `docker build` of the task's
+    environment/ under its own build_timeout_sec, then remove the image; the build cache is cleared
+    once at the end (a prune removes only cache no running build holds). A build failure is then a
+    fact about the image, found in one pass and kept apart from the gate's pass/fail. `only` limits
+    the pass to those task ids (a rebuild of the failures). Writes `out` (JSON rows {task_id, ok,
+    seconds, tail}, sorted by task id); -> the rows."""
+    dirs = sorted(d for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()
+                  and (only is None or d.name in only))
     rows: List[Dict] = []
-    dirs = sorted(d for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file())
-    for i, d in enumerate(dirs, 1):
+    lock = threading.Lock()
+
+    def one(d: Path) -> None:
         limit = tomllib.loads((d / "task.toml").read_text()).get("environment", {}).get("build_timeout_sec", 1800)
         tag = f"calib-preflight:{d.name.lower()}"
         t0 = dt.datetime.now()
         try:
-            r = runner(["docker", "build", "-q", "-t", tag, str(d / "environment")], capture_output=True, text=True,
-                       timeout=float(limit), check=False)
-            ok, tail = r.returncode == 0, (r.stderr or "")[-1500:]
+            r = runner(["docker", "build", "--progress=plain", "-t", tag, str(d / "environment")],
+                       capture_output=True, text=True, timeout=float(limit), check=False)
+            ok, tail = r.returncode == 0, _build_error((r.stdout or "") + (r.stderr or ""))
         except subprocess.TimeoutExpired:
             ok, tail = False, f"build passed build_timeout_sec {limit}"
         secs = round((dt.datetime.now() - t0).total_seconds())
         runner(["docker", "rmi", "-f", tag], capture_output=True, check=False)
-        runner(PRUNE_BUILD_CACHE, capture_output=True, check=False)
-        rows.append({"task_id": d.name, "ok": ok, "seconds": secs, "tail": "" if ok else tail})
-        Path(out).write_text(json.dumps(rows, indent=1))
-        if log:
-            log(f"[{i}/{len(dirs)}] {d.name}: {'ok' if ok else 'FAILED'} ({secs}s)")
+        with lock:
+            rows.append({"task_id": d.name, "ok": ok, "seconds": secs, "tail": "" if ok else tail})
+            rows.sort(key=lambda x: x["task_id"])
+            Path(out).write_text(json.dumps(rows, indent=1))
+            if log:
+                log(f"[{len(rows)}/{len(dirs)}] {d.name}: {'ok' if ok else 'FAILED'} ({secs}s)")
+
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        list(pool.map(one, dirs))
+    runner(PRUNE_BUILD_CACHE, capture_output=True, check=False)
     return rows
 
 
@@ -997,7 +1020,10 @@ def _preflight_main(argv: List[str]) -> int:
                                  description="Docker-free checks to run before calib-validate.")
     ap.add_argument("--work", default=None, metavar="DIR", help="calib-build's clone dir (enables the conftest check)")
     ap.add_argument("--build", default=None, metavar="OUT.json",
-                    help="also build every task image once (docker), one at a time; rows to OUT.json")
+                    help="also build every task image once (docker); rows to OUT.json")
+    ap.add_argument("--jobs", type=int, default=4,
+                    help="builds at once (default 4: fits a 4-CPU, 6 GB colima VM; raise with the VM)")
+    ap.add_argument("--only", nargs="+", default=None, metavar="TASK_ID", help="build only these tasks")
     args = ap.parse_args(argv)
     problems = preflight(work=Path(args.work) if args.work else None)
     for p in problems:
@@ -1006,7 +1032,7 @@ def _preflight_main(argv: List[str]) -> int:
     if problems:
         return 1
     if args.build:
-        rows = build_images(out=Path(args.build))
+        rows = build_images(out=Path(args.build), jobs=args.jobs, only=args.only)
         failed = [r["task_id"] for r in rows if not r["ok"]]
         print(f"images: {len(rows) - len(failed)} built · {len(failed)} failed" + (f": {', '.join(failed)}" if failed else ""))
         return 1 if failed else 0
