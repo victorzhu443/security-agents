@@ -1,5 +1,5 @@
 diff --git a/tests/clients/test_flask/test_user_mixin.py b/tests/clients/test_flask/test_user_mixin.py
-index da07872d..c409a675 100644
+index da07872..c409a67 100644
 --- a/tests/clients/test_flask/test_user_mixin.py
 +++ b/tests/clients/test_flask/test_user_mixin.py
 @@ -5,6 +5,7 @@ import pytest
@@ -48,7 +48,7 @@ index da07872d..c409a675 100644
  
  def test_runtime_error_fetch_jwks_uri():
 diff --git a/tests/clients/test_starlette/test_user_mixin.py b/tests/clients/test_starlette/test_user_mixin.py
-index 51ad7df0..40587004 100644
+index 51ad7df..4058700 100644
 --- a/tests/clients/test_starlette/test_user_mixin.py
 +++ b/tests/clients/test_starlette/test_user_mixin.py
 @@ -5,6 +5,7 @@ from httpx2 import ASGITransport
@@ -107,7 +107,7 @@ index 51ad7df0..40587004 100644
  async def test_runtime_error_fetch_jwks_uri():
      token = get_bearer_token()
 diff --git a/tests/flask/test_oauth2/test_jwt_authorization_request.py b/tests/flask/test_oauth2/test_jwt_authorization_request.py
-index 142e24fa..f7be224c 100644
+index 142e24f..f7be224 100644
 --- a/tests/flask/test_oauth2/test_jwt_authorization_request.py
 +++ b/tests/flask/test_oauth2/test_jwt_authorization_request.py
 @@ -1,4 +1,5 @@

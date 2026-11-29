@@ -1,0 +1,1230 @@
+diff --git a/.env.example b/.env.example
+index 7e753cd9..6f803865 100644
+--- a/.env.example
++++ b/.env.example
+@@ -123,8 +123,23 @@ GEOLENS_ADMIN_PASSWORD=
+ # Type: string | Default: none
+ # PUBLIC_BASE_URL=
+ 
++# --- Deployment environment ---
++# Controls security-sensitive behavior: API docs exposure (/docs, /redoc) and
++# the Secure flag on the OAuth session cookie.
++#   development -> docs enabled, session cookie WITHOUT Secure (safe for HTTP)
++#   production  -> docs disabled, session cookie WITH Secure (HTTPS only)
++# Set this to "production" on every public-facing, TLS-terminated deployment.
++# If unset, the app falls back to using LOG_JSON as the production indicator
++# (backward compatibility with deployments configured before this setting).
++# Type: string | Default: (unset -> LOG_JSON fallback) | Options: development, production
++# ENVIRONMENT=production
++
+ # --- Logging ---
+-# Output logs in JSON format (recommended for production)
++# Output logs in JSON format (recommended for production log aggregation).
++# NOTE: this controls LOG FORMAT ONLY. It no longer governs security posture
++# (docs exposure / session cookie Secure flag) — use ENVIRONMENT for that. For
++# backward compatibility, if ENVIRONMENT is unset, LOG_JSON=true still implies
++# the production security posture.
+ # Type: boolean | Default: false
+ # LOG_JSON=false
+ 
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 9732a0b4..9e786c4f 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -69,7 +69,10 @@ jobs:
+               - 'db/**'
+             installer:
+               - 'scripts/install.sh'
++              - 'scripts/backup-entrypoint.sh'
+               - 'scripts/tests/test-install-tag-resolution.sh'
++              - 'scripts/tests/test-install-secret-generation.sh'
++              - 'scripts/tests/test-backup-s3-signature.sh'
+               - 'docker-compose.yml'
+               - 'docker-compose.prod.yml'
+ 
+@@ -152,6 +155,12 @@ jobs:
+       - name: Tag/branch shadowing regression test
+         run: sh scripts/tests/test-install-tag-resolution.sh
+ 
++      - name: Installer secret-generation regression test
++        run: sh scripts/tests/test-install-secret-generation.sh
++
++      - name: Backup S3 signature regression test
++        run: sh scripts/tests/test-backup-s3-signature.sh
++
+       - name: Validate compose files parse
+         env:
+           GEOLENS_VERSION: 0.0.0-ci
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 5f7afd62..20ca8590 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -7,6 +7,59 @@ and releases use semantic versioning.
+ 
+ ## [Unreleased]
+ 
++## [1.2.4] - 2026-06-11
++
++### Security
++
++- Record contact, keyword, and distribution sub-resources now re-authorize the
++  backing dataset, so a private record's contact details and related metadata
++  are no longer disclosed to authenticated users who cannot access that record.
++- Private raster and vector tiles are no longer served with shared-cache
++  headers. Tiles for non-public datasets are marked private so a shared cache
++  (a CDN or the bundled reverse proxy) cannot retain and replay them to later
++  unauthenticated requests, including unpublished public-dataset previews.
++- The map visibility-check endpoint now authorizes read access to the map
++  before reporting its non-public dataset names, so the titles of private
++  datasets can no longer be enumerated through maps the caller cannot read.
++- Outbound fetches of user-supplied URLs (service probes, STAC and OGC API
++  sources, manifest downloads) now pin the validated IP address at connection
++  time, closing a DNS-rebinding window where a hostname could resolve to a
++  public address during validation and a private address at fetch time.
++- The remote-service preview path now passes authorization tokens to GDAL
++  through a private (0600) header file and rejects tokens containing control
++  characters, preventing token disclosure through the process environment and
++  HTTP header injection.
++- The deployment's production security posture — API documentation exposure and
++  the Secure flag on the OAuth session cookie — is now controlled by an explicit
++  `ENVIRONMENT` setting instead of the `LOG_JSON` logging flag. Deployments that
++  have not set `ENVIRONMENT` retain their previous behavior.
++- The bundled reverse proxy now redacts the `api_key` query parameter from its
++  access logs, so API keys passed in the query string are no longer written to
++  logs in cleartext.
++- The web application now ships a Content-Security-Policy restricting script
++  sources, a defense-in-depth backstop against token exfiltration should a
++  cross-site scripting issue ever be introduced.
++- The STAC `POST /search` endpoint now caps the size of GeoJSON `intersects`
++  geometries, matching the existing `GET` limit, to prevent an unauthenticated
++  geometry-based denial of service.
++- A fresh install now generates strong, unique database and admin passwords
++  instead of keeping the published defaults, and no longer silently retains a
++  default admin password on a headless (`curl | sh`) install.
++
++### Fixed
++
++- Database migrations upgrade cleanly on enterprise deployments of the core
++  package; a migration-graph fork that caused `alembic upgrade head` to fail has
++  been resolved.
++- The background job queue now works on managed/external PostgreSQL configured
++  via `DATABASE_URL_OVERRIDE`; the connection's schema search path was dropped,
++  which broke job processing and data ingestion on those deployments.
++- Admin-configured rate limits (login, global, semantic search, and basemap
++  proxy) now take effect when changed, instead of being ignored until the
++  service restarted.
++- Automated off-site backups to S3-compatible storage now upload successfully;
++  the request signature was computed incorrectly and every upload was rejected.
++
+ ## [1.2.3] - 2026-06-10
+ 
+ ### Security
+diff --git a/Makefile b/Makefile
+index d79cb7c0..0c8e9c1e 100644
+--- a/Makefile
++++ b/Makefile
+@@ -42,7 +42,7 @@ reset-db:
+ 	docker compose up --build
+ 
+ migrate:
+-	docker compose exec api uv run alembic upgrade head
++	docker compose exec api uv run alembic upgrade heads
+ 
+ migration:
+ 	docker compose exec api uv run alembic revision --autogenerate -m "$(msg)"
+diff --git a/backend/app/api/main.py b/backend/app/api/main.py
+index d9832b48..6a879968 100644
+--- a/backend/app/api/main.py
++++ b/backend/app/api/main.py
+@@ -80,14 +80,15 @@ def _warn_if_cors_unset(settings_obj, log) -> None:
+     production. DynamicCORSMiddleware will still respond (no breakage),
+     but the operator likely INTENDED to lock down origins and forgot.
+ 
+-    Gated on log_json so dev/test runs don't get the warning. log_json is
+-    the same production indicator used at line 407 for `_is_production`.
++    Gated on is_production so dev/test runs don't get the warning. SEC-005:
++    previously gated on log_json (the de-facto production indicator); now uses
++    the explicit settings.is_production.
+     """
+-    if settings_obj.log_json and not settings_obj.cors_allowed_origins:
++    if settings_obj.is_production and not settings_obj.cors_allowed_origins:
+         log.warning(
+             "cors_allowed_origins_unset",
+             message=(
+-                "CORS_ALLOWED_ORIGINS is empty in production (LOG_JSON=true). "
++                "CORS_ALLOWED_ORIGINS is empty in production. "
+                 "All origins will pass the request-origin check; this is "
+                 "likely a misconfiguration. Set "
+                 "CORS_ALLOWED_ORIGINS=<comma-separated origins> to restrict."
+@@ -438,11 +439,14 @@ _OPENAPI_TAGS = [
+     },
+ ]
+ 
+-_is_production = settings.log_json
++# SEC-005: docs exposure (and the Secure session cookie below) are gated on the
++# explicit ENVIRONMENT setting, not the LOG_JSON log-format flag. is_production
++# falls back to LOG_JSON when ENVIRONMENT is unset (backward compatibility).
++_is_production = settings.is_production
+ 
+ app = FastAPI(
+     title="GeoLens API",
+-    version="1.2.3",
++    version="1.2.4",
+     summary="PostGIS-native geospatial data catalog with OGC API Features compliance",
+     description=_DESCRIPTION,
+     root_path="/api",
+@@ -508,15 +512,15 @@ async def _rate_limit_handler(request: Request, exc: RateLimitExceeded) -> JSONR
+ 
+ app.add_exception_handler(RateLimitExceeded, _rate_limit_handler)
+ 
+-# SEC-02 / M-64: gate https_only on the production indicator. Local-dev and
+-# test runs use log_json=False (no TLS terminator), so https_only=True would
+-# cause SessionMiddleware to silently strip the cookie. Production sets
+-# LOG_JSON=true (json-logging deploy config) so https_only=True flows through
+-# unchanged. _is_production at line 407 uses the same signal.
++# SEC-02 / M-64 / SEC-005: gate https_only on the production indicator. Local-dev
++# and test runs use the development posture (no TLS terminator), so
++# https_only=True would cause SessionMiddleware to silently strip the cookie.
++# Production (ENVIRONMENT=production, or legacy LOG_JSON=true) sets
++# https_only=True. Same settings.is_production used for docs gating above.
+ app.add_middleware(
+     SessionMiddleware,
+     secret_key=settings.jwt_secret_key.get_secret_value(),
+-    https_only=settings.log_json,
++    https_only=settings.is_production,
+ )
+ app.add_middleware(RequestLoggingMiddleware)
+ app.add_middleware(SlowAPIMiddleware)
+diff --git a/backend/app/core/config.py b/backend/app/core/config.py
+index 80ef1853..c4df0e99 100644
+--- a/backend/app/core/config.py
++++ b/backend/app/core/config.py
+@@ -1,5 +1,6 @@
+ import sys
+ from pathlib import Path
++from typing import Literal
+ 
+ from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+@@ -76,6 +77,16 @@ class Settings(BaseSettings):
+     log_json: bool = False
+     log_level: str = "INFO"
+ 
++    # SEC-005: explicit deployment environment. Controls security-sensitive
++    # behaviors — API docs exposure (/docs, /redoc) and the Secure flag on the
++    # OAuth session cookie (SessionMiddleware https_only). Previously these were
++    # keyed off LOG_JSON, an innocuously-documented log-format flag.
++    #   "production"  -> hardened posture (docs hidden, Secure cookie)
++    #   "development" -> open posture (docs shown, no Secure cookie)
++    #   unset (None)  -> fall back to LOG_JSON for backward compatibility
++    # Set ENVIRONMENT=production on any public, TLS-terminated deployment.
++    environment: Literal["development", "production"] | None = None
++
+     anthropic_api_key: SecretStr | None = None
+     llm_model: str = "claude-sonnet-4-20250514"
+ 
+@@ -242,6 +253,21 @@ class Settings(BaseSettings):
+             return []
+         return [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]
+ 
++    @property
++    def is_production(self) -> bool:
++        """Whether to enforce the production security posture (API docs hidden,
++        Secure session cookie).
++
++        SEC-005: driven by the explicit ENVIRONMENT setting. When ENVIRONMENT is
++        unset, fall back to LOG_JSON (the de-facto production switch before this
++        setting) so no existing deployment silently loses its hardened posture.
++        An explicit ENVIRONMENT (development or production) decouples fully —
++        LOG_JSON no longer affects security.
++        """
++        if self.environment is not None:
++            return self.environment == "production"
++        return self.log_json
++
+     @staticmethod
+     def _strip_ssl_from_url(url: str) -> str:
+         from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+@@ -328,7 +354,7 @@ class Settings(BaseSettings):
+     @property
+     def procrastinate_conninfo(self) -> str:
+         if self.database_url_override:
+-            from urllib.parse import urlparse
++            from urllib.parse import parse_qs, urlparse
+ 
+             raw = self.database_url_override
+             for prefix in ("postgresql+asyncpg://", "postgresql+psycopg://"):
+@@ -353,6 +379,21 @@ class Settings(BaseSettings):
+                 parts.append(f"sslmode={self.database_ssl_mode}")
+             if self.database_ssl_ca_cert:
+                 parts.append(f"sslrootcert={self.database_ssl_ca_cert}")
++            # BUG-002: the non-override branch sets
++            # options='-c search_path=<schema>,public' so procrastinate's
++            # unqualified objects resolve in the catalog schema. The override
++            # branch dropped it entirely, breaking the job queue on managed
++            # Postgres (UndefinedTable/UndefinedFunction on every defer and
++            # worker start). Re-add it, preserving any caller-supplied
++            # ?options= — our search_path is applied last so it always wins.
++            search_path_opt = f"-c search_path={self.procrastinate_schema},public"
++            caller_options = parse_qs(parsed.query).get("options", [""])[0]
++            combined_options = (
++                f"{caller_options} {search_path_opt}".strip()
++                if caller_options.strip()
++                else search_path_opt
++            )
++            parts.append(f"options='{combined_options}'")
+             return " ".join(parts)
+         return (
+             f"host={self.postgres_host} port={self.postgres_port} "
+diff --git a/backend/app/core/persistent_config.py b/backend/app/core/persistent_config.py
+index c26ca7d3..1185fd88 100644
+--- a/backend/app/core/persistent_config.py
++++ b/backend/app/core/persistent_config.py
+@@ -226,6 +226,15 @@ class PersistentConfig(Generic[T]):
+         # Side effect hook
+         self._on_change(value)
+ 
++        # BUG-008: warm the sync rate-limit cache with the NEW value. set()
++        # only ever warmed it with the OLD value (via the get(db) above), so
++        # slowapi kept enforcing the previous limit until the 30s TTL expired —
++        # and because no request-path code calls .get() for these keys, the new
++        # value was otherwise never applied in this process. _update_sync_cache
++        # no-ops for non-rate-limit keys. (Per-process cache: other workers
++        # still lag by up to _CACHE_TTL until their entry expires.)
++        self._update_sync_cache(value)
++
+     async def reset(
+         self,
+         db: AsyncSession,
+@@ -271,6 +280,10 @@ class PersistentConfig(Generic[T]):
+ 
+             self._on_change(self.env_default)
+ 
++            # BUG-008: warm the sync cache with the reverted env_default so
++            # slowapi picks it up immediately (same rationale as set()).
++            self._update_sync_cache(self.env_default)
++
+     def _on_change(self, value: T) -> None:
+         """Override in subclasses for side effects on set()."""
+ 
+@@ -731,7 +744,9 @@ def get_cached_semantic_search_rate_limit() -> int:
+ 
+     SEC-S11: caps OpenAI embedding cost-DoS by limiting unique novel queries per IP.
+     Default 30/min matches the audit recommendation for cost-sensitive endpoints.
+-    Configurable via SEMANTIC_SEARCH_RATE_LIMIT env var.
++    Configurable at runtime via the admin Settings UI / PUT /settings/ with key
++    `semantic_search_rate_limit` (there is no SEMANTIC_SEARCH_RATE_LIMIT env var;
++    Settings uses extra="ignore").
+     """
+     cached = _sync_rate_limit_cache.get("semantic_search_rate_limit")
+     if cached and (time.monotonic() - cached[1]) < _CACHE_TTL:
+@@ -745,7 +760,9 @@ def get_cached_basemap_proxy_rate_limit() -> int:
+     SEC-S10: caps commercial-tier basemap key replay from anonymous clients.
+     Default 120/min is loose enough for the SPA boot path (one call per page load
+     across users behind a shared NAT) while still bounding attacker throughput.
+-    Configurable via BASEMAP_PROXY_RATE_LIMIT env var.
++    Configurable at runtime via the admin Settings UI / PUT /settings/ with key
++    `basemap_proxy_rate_limit` (there is no BASEMAP_PROXY_RATE_LIMIT env var;
++    Settings uses extra="ignore").
+     """
+     cached = _sync_rate_limit_cache.get("basemap_proxy_rate_limit")
+     if cached and (time.monotonic() - cached[1]) < _CACHE_TTL:
+diff --git a/backend/app/modules/catalog/maps/router.py b/backend/app/modules/catalog/maps/router.py
+index 98af9005..e9a47854 100644
+--- a/backend/app/modules/catalog/maps/router.py
++++ b/backend/app/modules/catalog/maps/router.py
+@@ -376,6 +376,10 @@ async def visibility_check_endpoint(
+             status_code=status.HTTP_404_NOT_FOUND,
+             detail="Map not found",
+         )
++    # SEC-007: gate on read access to THIS map before disclosing its non-public
++    # dataset names. Without it, any editor could enumerate the private dataset
++    # titles of any map (incl. maps they cannot read) by UUID.
++    await _check_map_read_access(map_obj, user, db)
+     non_public_names = await validate_public_visibility(db, map_id)
+     return VisibilityCheckResponse(
+         non_public_datasets=non_public_names,
+diff --git a/backend/app/modules/catalog/records/router.py b/backend/app/modules/catalog/records/router.py
+index 283321b8..56d592e3 100644
+--- a/backend/app/modules/catalog/records/router.py
++++ b/backend/app/modules/catalog/records/router.py
+@@ -3,14 +3,19 @@
+ import uuid
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
++from sqlalchemy import select
+ from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.ext.asyncio import AsyncSession
++from sqlalchemy.orm import joinedload
+ 
+ from app.core.identity import Identity
+ from app.modules.auth.dependencies import get_optional_user, require_permission
+-from app.modules.catalog.authorization import get_user_roles
++from app.modules.catalog.authorization import (
++    check_dataset_access_or_anonymous,
++    get_user_roles,
++)
+ from app.core.dependencies import get_db
+-from app.modules.catalog.datasets.domain.models import Record
++from app.modules.catalog.datasets.domain.models import Dataset, Record
+ from app.modules.catalog.records.schemas import (
+     ContactCreate,
+     ContactListResponse,
+@@ -51,18 +56,60 @@ async def _check_record_read_access(
+     record_id: uuid.UUID,
+     user: Identity | None,
+ ) -> None:
+-    """Verify the record exists and is visible to the caller. Raises 404."""
++    """Verify the record is visible to the caller. Raises 404 on denial.
++
++    Record sub-resources (contacts/keywords/distributions) carry the same
++    visibility as the dataset they back, so authorization is delegated to the
++    shared per-dataset RBAC the dataset endpoints use — public/private/
++    restricted, owner, admin, and anonymous (public+published only), including
++    grants. This closes the gap where ANY authenticated user could read a
++    private record by gating only `user is None`.
++    """
+     record = await get_record(db, record_id)
+     if record is None:
+         raise HTTPException(
+             status_code=status.HTTP_404_NOT_FOUND, detail="Record not found"
+         )
+-    if user is None and (
+-        record.visibility != "public" or record.record_status != "published"
+-    ):
++
++    # Delegate to the dataset that backs this record, mirroring the dataset
++    # read endpoints (get_dataset + check_dataset_access_or_anonymous).
++    dataset = (
++        (
++            await db.execute(
++                select(Dataset)
++                .options(joinedload(Dataset.record))
++                .where(Dataset.record_id == record_id)
++            )
++        )
++        .scalars()
++        .first()
++    )
++    if dataset is not None:
++        try:
++            await check_dataset_access_or_anonymous(db, dataset, dataset.id, user)
++        except HTTPException:
++            # Normalize the denial to the record's own 404 (don't leak that a
++            # backing dataset exists).
++            raise HTTPException(
++                status_code=status.HTTP_404_NOT_FOUND, detail="Record not found"
++            )
++        return
++
++    # Orphan record with no backing dataset (e.g. mid-ingest): only public +
++    # published is world-readable; otherwise owner or admin only.
++    if record.visibility == "public" and record.record_status == "published":
++        return
++    if user is None:
+         raise HTTPException(
+             status_code=status.HTTP_404_NOT_FOUND, detail="Record not found"
+         )
++    if record.created_by == user.id:
++        return
++    if "admin" in await get_user_roles(db, user):
++        return
++    raise HTTPException(
++        status_code=status.HTTP_404_NOT_FOUND, detail="Record not found"
++    )
+ 
+ 
+ async def _check_record_ownership(
+diff --git a/backend/app/modules/catalog/sources/preview.py b/backend/app/modules/catalog/sources/preview.py
+index 8176e5b8..29dc21f4 100644
+--- a/backend/app/modules/catalog/sources/preview.py
++++ b/backend/app/modules/catalog/sources/preview.py
+@@ -107,29 +107,62 @@ async def run_service_preview(
+         layer_name=layer_name,
+     )
+ 
+-    env = None
+-    if token and (gdal_source.startswith("WFS:") or gdal_source.startswith("OAPIF:")):
+-        env = {**os.environ, "GDAL_HTTP_HEADERS": f"Authorization: Bearer {token}"}
+-
+-    proc = await asyncio.create_subprocess_exec(
+-        *cmd,
+-        stdout=asyncio.subprocess.PIPE,
+-        stderr=asyncio.subprocess.PIPE,
+-        env=env,
+-    )
+-
++    header_file_path: str | None = None
+     try:
+-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+-    except asyncio.TimeoutError:
+-        proc.kill()
+-        await proc.wait()
+-        logger.warning(
+-            "ogrinfo timed out for service preview",
+-            gdal_source=gdal_source,
+-            layer_name=layer_name,
+-            timeout=timeout,
++        env = {**os.environ}
++        if token and (
++            gdal_source.startswith("WFS:") or gdal_source.startswith("OAPIF:")
++        ):
++            # SEC-021: mirror the ogr2ogr commit path (IA-P1-06 / SEC-FU-04).
++            # Passing the bearer via GDAL_HTTP_HEADERS leaks it through the
++            # subprocess env (visible in /proc/<pid>/environ for the process
++            # lifetime) and lets a CR/LF in the token inject arbitrary outbound
++            # HTTP headers under libcurl. Re-validate the token (reject CR/LF /
++            # control chars — the same sources-layer validator the request schema
++            # applies) and hand it to GDAL via a 0600 GDAL_HTTP_HEADER_FILE so the
++            # env var carries the file PATH, not the secret. The tempfile is
++            # unlinked in the finally below. Validator lives in this module's
++            # `schemas` (not app.processing) to respect the catalog↔processing
++            # layering boundary.
++            from app.modules.catalog.sources.schemas import _validate_safe_token
++
++            safe_token = _validate_safe_token(token)
++            import tempfile
++
++            fd, header_file_path = tempfile.mkstemp(prefix="gdal_auth_", suffix=".hdr")
++            try:
++                os.write(fd, f"Authorization: Bearer {safe_token}\n".encode("ascii"))
++            finally:
++                os.close(fd)
++            os.chmod(header_file_path, 0o600)
++            env["GDAL_HTTP_HEADER_FILE"] = header_file_path
++
++        proc = await asyncio.create_subprocess_exec(
++            *cmd,
++            stdout=asyncio.subprocess.PIPE,
++            stderr=asyncio.subprocess.PIPE,
++            env=env,
+         )
+-        return empty_fallback
++
++        try:
++            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
++        except asyncio.TimeoutError:
++            proc.kill()
++            await proc.wait()
++            logger.warning(
++                "ogrinfo timed out for service preview",
++                gdal_source=gdal_source,
++                layer_name=layer_name,
++                timeout=timeout,
++            )
++            return empty_fallback
++    finally:
++        if header_file_path is not None:
++            try:
++                os.unlink(header_file_path)
++            except OSError:
++                # Already removed; contents were only the bearer + file was 0600.
++                pass
+ 
+     if proc.returncode != 0:
+         error_msg = stderr.decode().strip() if stderr else "unknown error"
+diff --git a/backend/app/modules/catalog/sources/schemas.py b/backend/app/modules/catalog/sources/schemas.py
+index 6fa0993d..04492505 100644
+--- a/backend/app/modules/catalog/sources/schemas.py
++++ b/backend/app/modules/catalog/sources/schemas.py
+@@ -16,6 +16,26 @@ def _validate_http_url(v: str) -> str:
+     return v
+ 
+ 
++def _validate_safe_token(v: str | None) -> str | None:
++    """Reject control characters / whitespace in auth tokens (SEC-021).
++
++    Tokens flow into a GDAL_HTTP_HEADER_FILE (WFS/OAPIF bearer) and into service
++    query URLs (ArcGIS). A CR/LF or other control character could smuggle
++    additional outbound HTTP headers through the libcurl pipeline. Legitimate
++    JWT / base64url / ArcGIS tokens never contain control characters or
++    whitespace, so reject them at the API boundary (422).
++    """
++    if v is None:
++        return v
++    if not v.isprintable():
++        raise ValueError(
++            "token contains control characters (possible header injection)"
++        )
++    if any(c.isspace() for c in v):
++        raise ValueError("token contains whitespace")
++    return v
++
++
+ class ProbeRequest(BaseModel):
+     url: str = Field(
+         min_length=1,
+@@ -28,6 +48,7 @@ class ProbeRequest(BaseModel):
+         max_length=1000,
+         description="Optional auth token for protected services (passed as query parameter or bearer token depending on service type).",
+     )
++    _validate_token = field_validator("token")(_validate_safe_token)
+ 
+ 
+ class LayerInfo(BaseModel):
+@@ -116,6 +137,7 @@ class ServicePreviewRequest(BaseModel):
+         max_length=1000,
+         description="Optional auth token for protected services.",
+     )
++    _validate_token = field_validator("token")(_validate_safe_token)
+     object_id_field: str | None = Field(
+         default=None,
+         max_length=200,
+diff --git a/backend/app/modules/catalog/sources/security.py b/backend/app/modules/catalog/sources/security.py
+index ad97f41e..8e6f0152 100644
+--- a/backend/app/modules/catalog/sources/security.py
++++ b/backend/app/modules/catalog/sources/security.py
+@@ -30,6 +30,29 @@ def _is_blocked_ip(
+     )
+ 
+ 
++async def _resolve_and_validate(host: str, port: int | None) -> str:
++    """Resolve *host*, validate every resolved IP, and return one validated IP.
++
++    SEC-008: returns the exact address the connection should use so the caller
++    can PIN it — eliminating the gap between validation-time DNS and connect-time
++    DNS. Raises SSRFError if resolution fails or ANY resolved address is blocked
++    (matching validate_url_for_ssrf's conservative semantics).
++    """
++    try:
++        results = await asyncio.to_thread(
++            socket.getaddrinfo, host, port, proto=socket.IPPROTO_TCP
++        )
++    except socket.gaierror:
++        raise SSRFError(f"Could not resolve hostname: {host}")
++    if not results:
++        raise SSRFError(f"Could not resolve hostname: {host}")
++    for _family, _type, _proto, _canon, sockaddr in results:
++        ip = ipaddress.ip_address(sockaddr[0])
++        if _is_blocked_ip(ip):
++            raise SSRFError("URLs targeting private/internal networks are not allowed")
++    return str(ipaddress.ip_address(results[0][4][0]))
++
++
+ async def validate_url_for_ssrf(url: str) -> None:
+     """Validate a URL is safe to fetch (no SSRF).
+ 
+@@ -91,22 +114,50 @@ async def _revalidate_redirect(response: httpx.Response) -> None:
+     await validate_url_for_ssrf(target)
+ 
+ 
++class _SSRFGuardTransport(httpx.AsyncHTTPTransport):
++    """Transport that re-resolves, re-validates, and PINS the IP at connect time.
++
++    SEC-008: validate_url_for_ssrf resolves DNS once at submission time, but the
++    client performs its OWN DNS lookup when it actually connects. A low-TTL
++    attacker domain can answer with a public IP at validation and a private IP
++    (169.254.169.254 / 127.x / 10.x) at connect — DNS rebinding. This transport
++    resolves + validates immediately before connecting and pins the connection
++    to the exact validated IP by rewriting the URL host to that IP while keeping
++    the original hostname for the Host header and TLS SNI/verification. httpx
++    builds a fresh request per redirect hop, so every hop is independently
++    re-resolved, re-validated, and re-pinned.
++    """
++
++    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
++        host = request.url.host
++        validated_ip = await _resolve_and_validate(host, request.url.port)
++        # Pin to the validated address. The Host header was already set from the
++        # original URL at request-build time (left intact); sni_hostname keeps
++        # the hostname for TLS SNI and certificate verification.
++        request.url = request.url.copy_with(host=validated_ip)
++        request.extensions["sni_hostname"] = host
++        return await super().handle_async_request(request)
++
++
+ def make_safe_client(
+     timeout: float | httpx.Timeout = PROBE_TIMEOUT,
+ ) -> httpx.AsyncClient:
+-    """Construct an httpx.AsyncClient with per-hop SSRF revalidation.
++    """Construct an httpx.AsyncClient with SSRF IP-pinning and per-hop revalidation.
+ 
+     Phase 1061 SEC-S04: use this factory instead of `httpx.AsyncClient(
+     follow_redirects=True, ...)` for any request handler that fetches
+     user-supplied URLs (service probes, STAC adapters, OGC API adapters).
+ 
+-    The response hook _revalidate_redirect intercepts every 3xx hop and
+-    re-validates the Location against validate_url_for_ssrf — the same gate
+-    that runs at submission time.
++    SEC-008: the client uses _SSRFGuardTransport, which re-resolves and validates
++    the host at connect time and pins the connection to the validated IP — so a
++    DNS-rebinding answer between submission-time validation and connect cannot
++    reach an internal IP. The response hook _revalidate_redirect additionally
++    re-validates each 3xx Location, and the transport re-pins each redirect hop.
+     """
+     return httpx.AsyncClient(
+         timeout=timeout,
+         follow_redirects=True,
+         max_redirects=5,
+         event_hooks={"response": [_revalidate_redirect]},
++        transport=_SSRFGuardTransport(),
+     )
+diff --git a/backend/app/processing/ingest/ogr.py b/backend/app/processing/ingest/ogr.py
+index aa574cf5..980d6cbf 100644
+--- a/backend/app/processing/ingest/ogr.py
++++ b/backend/app/processing/ingest/ogr.py
+@@ -694,6 +694,14 @@ async def run_ogr2ogr_service(
+     # HTTP; GDAL_HTTP_FOLLOWLOCATION=NO is the only way to disable
+     # redirect-following in libcurl under GDAL.
+     #
++    # SEC-008: unlike the httpx path (make_safe_client pins the validated IP via
++    # _SSRFGuardTransport), libcurl under GDAL resolves DNS itself with no
++    # per-request pin hook, so a connect-time DNS-rebinding TOCTOU between
++    # submission-time validation and this subprocess fetch remains. It is
++    # bounded by GDAL_HTTP_FOLLOWLOCATION=NO (no redirect rebinding) and must be
++    # mitigated operationally (egress firewall / blocking link-local metadata
++    # IPs at the network layer).
++    #
+     # IA-P1-06 (Phase 1068): Authorization headers MUST NOT pass through the
+     # subprocess env (visible via /proc/<pid>/environ for the lifetime of the
+     # process). Switch to GDAL_HTTP_HEADER_FILE pointed at a 0600 tempfile
+diff --git a/backend/app/processing/tiles/router.py b/backend/app/processing/tiles/router.py
+index 0410aa2e..f321cf36 100644
+--- a/backend/app/processing/tiles/router.py
++++ b/backend/app/processing/tiles/router.py
+@@ -353,6 +353,19 @@ def _apply_stretch_rescale(render_params: str, rescale_parts: list[str]) -> str:
+     return "&".join(kept + rescale_parts)
+ 
+ 
++def _is_publicly_cacheable(visibility: str | None, record_status: str | None) -> bool:
++    """Whether a tile may be stored in the shared (auth-less) cache.
++
++    Only datasets that are BOTH public AND published are safe to cache publicly.
++    A public-but-unpublished dataset is an owner/admin-only preview: anonymous
++    callers are rejected, but if its tiles were marked `public` they would
++    populate the auth-less nginx cache key and replay to later anonymous
++    requests (SEC-002; raised as a Codex P1 on PR #243). Non-public datasets are
++    never publicly cacheable.
++    """
++    return visibility == "public" and record_status == "published"
++
++
+ async def _resolve_raster_access(
+     db: AsyncSession,
+     dataset_id: uuid.UUID,
+@@ -514,7 +527,11 @@ async def raster_auth_check(
+     else:
+         open_path = f"{settings.upload_staging_dir}/{asset_uri}"
+ 
+-    cache_status = "public" if row["visibility"] == "public" else "private"
++    cache_status = (
++        "public"
++        if _is_publicly_cacheable(row["visibility"], row["record_status"])
++        else "private"
++    )
+     if row.get("is_dem"):
+         # DEM terrain: use terrainrgb algorithm with NO rescale — the algorithm
+         # reads raw elevation values and encodes them into RGB channels directly.
+@@ -643,6 +660,10 @@ async def raster_tile_proxy(
+         )
+ 
+     render_params = auth_resp.headers.get("X-GeoLens-Render-Params", "")
++    # SEC-002: carry the dataset's public/private cache scope through to the tile
++    # response so private rasters are never stored by a shared cache. Default to
++    # "private" if the header is somehow absent (fail safe).
++    cache_status = auth_resp.headers.get("X-GeoLens-Cache-Status", "private")
+ 
+     # Read band_count from the auth response header (emitted by raster_auth_check).
+     # Absent / non-numeric → fall back to 1. Cap at 3 for Titiler RGB rendering.
+@@ -778,10 +799,17 @@ async def raster_tile_proxy(
+         )
+         raise HTTPException(status_code=resp.status_code, detail="Tile fetch failed")
+ 
++    # SEC-002: private/restricted rasters must never be retained by the shared
++    # nginx cache (its key carries no auth). Emit `no-store` so nginx skips
++    # caching (frontend/nginx.conf honors it); only public datasets are cacheable.
++    if cache_status == "public":
++        cache_control = "public, max-age=3600"
++    else:
++        cache_control = "private, no-store"
+     return Response(
+         content=resp.content,
+         media_type=resp.headers.get("content-type", "image/png"),
+-        headers={"Cache-Control": "public, max-age=3600"},
++        headers={"Cache-Control": cache_control},
+     )
+ 
+ 
+@@ -1100,21 +1128,31 @@ async def _authorize_vector_tile_request(
+                 status_code=status.HTTP_403_FORBIDDEN,
+                 detail="Invalid or expired signature",
+             )
+-    else:
+-        # Public dataset: still block non-published for unauthenticated users
+-        if meta.record_status != "published":
+-            # Unauthenticated users cannot see unpublished public datasets
+-            if user is None:
+-                raise HTTPException(
+-                    status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
+-                )
+-            # Authenticated non-owners cannot see unpublished
+-            port = get_processing_port()
+-            user_roles = await port.get_user_roles(db, user)
+-            if "admin" not in user_roles and meta.created_by != user.id:
+-                raise HTTPException(
+-                    status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
+-                )
++        # SEC-009: a valid signature authorizes a single caller for this
++        # non-public dataset; the tile bytes must not be retained by a shared
++        # cache. Return "private" so _tile_headers emits Cache-Control: private
++        # (previously this fell through to "public", letting shared caches store
++        # private vector tiles under an auth-less key).
++        return "private"
++
++    # Public dataset: still block non-published for unauthenticated users
++    if meta.record_status != "published":
++        # Unauthenticated users cannot see unpublished public datasets
++        if user is None:
++            raise HTTPException(
++                status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
++            )
++        # Authenticated non-owners cannot see unpublished
++        port = get_processing_port()
++        user_roles = await port.get_user_roles(db, user)
++        if "admin" not in user_roles and meta.created_by != user.id:
++            raise HTTPException(
++                status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
++            )
++        # Owner/admin previewing an UNPUBLISHED public dataset: authorized, but
++        # the tiles must not enter the shared (auth-less) cache or they would
++        # replay to anonymous callers. (Codex P1 on PR #243.)
++        return "private"
+ 
+     return "public"
+ 
+diff --git a/backend/app/standards/stac/router.py b/backend/app/standards/stac/router.py
+index 2757bbce..a49a5038 100644
+--- a/backend/app/standards/stac/router.py
++++ b/backend/app/standards/stac/router.py
+@@ -16,7 +16,7 @@ from urllib.parse import urlencode
+ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+ from fastapi.responses import JSONResponse
+ from starlette.responses import Response
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, field_validator
+ from sqlalchemy import func, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from sqlalchemy.orm import selectinload
+@@ -1166,6 +1166,22 @@ class StacSearchBody(BaseModel):
+         description="Number of items to skip for pagination.",
+     )
+ 
++    @field_validator("intersects")
++    @classmethod
++    def _cap_intersects_size(cls, v: dict | None) -> dict | None:
++        # SEC-023 (sibling of SEC-FU-05): the GET `intersects` query param is
++        # capped at max_length=10000, but the POST body `intersects` dict
++        # bypassed any bound and reached the same anonymous ST_GeomFromGeoJSON
++        # predicate — a multi-megabyte GeoJSON could pin CPU/memory + a DB
++        # connection. Cap the serialized size to match the GET handler.
++        max_serialized = 10000
++        if v is not None and len(json.dumps(v)) > max_serialized:
++            raise ValueError(
++                f"intersects GeoJSON too large (max {max_serialized} "
++                "serialized characters)"
++            )
++        return v
++
+ 
+ @stac_router.post(
+     "/search",
+diff --git a/backend/openapi.json b/backend/openapi.json
+index a6d02f93..fdb4b328 100644
+--- a/backend/openapi.json
++++ b/backend/openapi.json
+@@ -15516,7 +15516,7 @@
+     "summary": "PostGIS-native geospatial data catalog with OGC API Features compliance",
+     "termsOfService": "https://github.com/geolens-io/geolens/blob/main/LICENSE",
+     "title": "GeoLens API",
+-    "version": "1.2.3"
++    "version": "1.2.4"
+   },
+   "openapi": "3.1.0",
+   "paths": {
+diff --git a/backend/pyproject.toml b/backend/pyproject.toml
+index a788fe1b..6ec5b21a 100644
+--- a/backend/pyproject.toml
++++ b/backend/pyproject.toml
+@@ -1,6 +1,6 @@
+ [project]
+ name = "geolens-backend"
+-version = "1.2.3"
++version = "1.2.4"
+ description = "PostGIS-native GIS data catalog"
+ # Docker image (Dockerfile) ships python:3.14.3-slim as the project's tested
+ # runtime. requires-python>=3.13 is the backward-compat floor for adopters
+diff --git a/backend/scripts/api-entrypoint.sh b/backend/scripts/api-entrypoint.sh
+index cc8a55bb..bc16e25d 100644
+--- a/backend/scripts/api-entrypoint.sh
++++ b/backend/scripts/api-entrypoint.sh
+@@ -63,12 +63,12 @@ echo "Running database migrations..."
+ migration_rc=0
+ if [ "$(id -u)" -eq 0 ]; then
+     setpriv --reuid="${APP_UID}" --regid="${APP_GID}" --clear-groups \
+-        uv run --no-dev alembic upgrade head 2>&1 || migration_rc=$?
++        uv run --no-dev alembic upgrade heads 2>&1 || migration_rc=$?
+ else
+-    uv run --no-dev alembic upgrade head 2>&1 || migration_rc=$?
++    uv run --no-dev alembic upgrade heads 2>&1 || migration_rc=$?
+ fi
+ if [ "${migration_rc}" -ne 0 ]; then
+-    echo "WARNING: alembic upgrade head exited with code ${migration_rc} — migrations may already be applied by the migrate service, or a real error occurred. Check migrate service logs if the API fails to start." >&2
++    echo "WARNING: alembic upgrade heads exited with code ${migration_rc} — migrations may already be applied by the migrate service, or a real error occurred. Check migrate service logs if the API fails to start." >&2
+ fi
+ 
+ if [ "$#" -eq 0 ]; then
+diff --git a/backend/uv.lock b/backend/uv.lock
+index 5756da54..07eaa67c 100644
+--- a/backend/uv.lock
++++ b/backend/uv.lock
+@@ -824,7 +824,7 @@ wheels = [
+ 
+ [[package]]
+ name = "geolens-backend"
+-version = "1.2.3"
++version = "1.2.4"
+ source = { virtual = "." }
+ dependencies = [
+     { name = "alembic" },
+diff --git a/cli/pyproject.toml b/cli/pyproject.toml
+index 57a2fbd0..ab09e19e 100644
+--- a/cli/pyproject.toml
++++ b/cli/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "geolens-cli"
+-version = "1.2.3"
++version = "1.2.4"
+ description = "Apache-2.0 command-line interface for the GeoLens API. Login, scan, publish, and export STAC against any GeoLens instance."
+ readme = "README.md"
+ license = { text = "Apache-2.0" }
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index 3aa3eee7..dd33d62f 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -147,7 +147,10 @@ services:
+     # alembic.ini are COPYed into /app — Dockerfile backend-base).
+     image: ${REGISTRY:-ghcr.io}/${IMAGE_OWNER:-geolens-io}/geolens-api:${GEOLENS_VERSION:-latest}
+     entrypoint: []
+-    command: sh -c "uv run --no-dev alembic upgrade head"
++    # `heads` (plural) applies every branch head: with the enterprise overlay the
++    # graph forks into two heads (core 0003 + enterprise e002) and bare `head`
++    # errors. OSS single-head is unaffected (heads == head).
++    command: sh -c "uv run --no-dev alembic upgrade heads"
+     restart: "no"
+     <<: *hardened-base
+     tmpfs:
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 2dc0883d..2092b294 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -85,7 +85,7 @@ x-hardened-base: &hardened-base
+ # ==============================================================================
+ # Services at a glance:
+ #   db        — PostgreSQL 17 + PostGIS 3.5 (catalog data, pgvector, pg_trgm)
+-#   migrate   — one-shot alembic upgrade head, exits when done
++#   migrate   — one-shot alembic upgrade heads, exits when done
+ #   api       — FastAPI REST + OGC API + Records (host :8001 -> container :8000)
+ #   worker    — Procrastinate job queue (GDAL ingest, embeddings, exports)
+ #   titiler   — Raster tile server (internal only, reachable at http://titiler:8000)
+@@ -148,7 +148,11 @@ services:
+     # Empty entrypoint suppresses Dockerfile-inherited api-entrypoint.sh on this
+     # one-shot service.
+     entrypoint: []
+-    command: sh -c "uv run --no-dev alembic upgrade head"
++    # `upgrade heads` (plural) applies every branch head — with the enterprise
++    # overlay installed the graph has two heads (core 0003 + enterprise e002);
++    # bare `head` errors "Multiple head revisions present". Single-head OSS is
++    # unaffected (heads == head).
++    command: sh -c "uv run --no-dev alembic upgrade heads"
+     # One-shot: alembic upgrade is idempotent (re-running is safe). Failure
+     # should stop the dependency chain, not retry blindly.
+     restart: "no"
+diff --git a/frontend/index.html b/frontend/index.html
+index 0ea35aab..59f0fd00 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -5,23 +5,10 @@
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <meta name="theme-color" content="#3b6fd4" />
+     <script src="/env-config.js"></script>
+-    <!-- FOUC prevention: apply dark class before CSS renders -->
+-    <!-- Must match ThemeProvider storageKey -->
+-    <script>
+-      (function() {
+-        try {
+-          var stored = localStorage.getItem('geolens-theme');
+-          var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+-          var isDark = stored === 'dark' || (stored !== 'light' && prefersDark);
+-          if (isDark) document.documentElement.classList.add('dark');
+-          // Sync lang attribute before React hydration (must match i18n config supportedLngs)
+-          var lang = localStorage.getItem('i18nextLng');
+-          if (lang && /^(en|de|fr|es)$/.test(lang)) {
+-            document.documentElement.lang = lang;
+-          }
+-        } catch(e) {}
+-      })();
+-    </script>
++    <!-- FOUC prevention + lang sync. Externalized to /theme-init.js (SEC-020) so
++         the page carries a strict script-src 'self' CSP with no inline script.
++         Render-blocking, so it still runs before first paint. -->
++    <script src="/theme-init.js"></script>
+     <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg" />
+     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
+     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+diff --git a/frontend/nginx.conf b/frontend/nginx.conf
+index 73a0d69c..89f8621b 100644
+--- a/frontend/nginx.conf
++++ b/frontend/nginx.conf
+@@ -7,11 +7,31 @@ proxy_cache_path /var/cache/nginx/raster_cache levels=1:2 keys_zone=raster_cache
+ # that initial fan-out while the steady-state rate still limits sustained abuse.
+ limit_req_zone $binary_remote_addr zone=raster_anon:10m rate=600r/m;
+ 
++# SEC-006: the ?api_key=<secret> query-param credential is a documented auth
++# fallback (resolution order: X-Api-Key header > query > JWT > anon). nginx logs
++# the full request line ($request) by default, so these long-lived, non-expiring
++# keys would be persisted in cleartext in the access log and any downstream log
++# aggregation. Redact the api_key value from the logged request line. The app
++# layer already logs only request.url.path (uvicorn.access is silenced), but
++# nginx fronts /api/, so the scrub must also happen at the edge.
++map $request $geolens_scrubbed_request {
++    default $request;
++    "~^(?<pre>.*[?&])api_key=[^&\s]*(?<post>.*)$" "${pre}api_key=REDACTED${post}";
++}
++log_format geolens_scrubbed '$remote_addr - $remote_user [$time_local] '
++                            '"$geolens_scrubbed_request" $status $body_bytes_sent '
++                            '"$http_referer" "$http_user_agent"';
++
+ server {
+     listen 8080;
+     root /usr/share/nginx/html;
+     index index.html;
+ 
++    # SEC-006: emit the api_key-scrubbed access log for every location in this
++    # server (see the map/log_format above). Set at server scope so /api/ and
++    # all other locations inherit it.
++    access_log /var/log/nginx/access.log geolens_scrubbed;
++
+     # MIME type handling — defense-in-depth (base image http{} also configures this).
+     # `default_type application/octet-stream` makes browsers download unknown files
+     # rather than render them as text/plain (mitigates content-sniffing surprises).
+@@ -155,10 +175,28 @@ server {
+         add_header X-Content-Type-Options "nosniff" always;
+         add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+         # X-Frame-Options intentionally omitted — see SEC-S08 comment above.
++        # SEC-020: same script/exfil backstop as `location /` but WITHOUT
++        # frame-ancestors, so the per-token shared-map embed stays framable
++        # cross-origin (embed access control is the token + API origin check, not
++        # frame-ancestors, which has no default-src fallback — omitting it leaves
++        # framing open).
++        add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self' blob:; child-src 'self' blob:; object-src 'none'; base-uri 'self'" always;
+         try_files $uri /index.html;
+     }
+ 
+     location / {
++        # SEC-020: Content-Security-Policy on the SPA HTML — defense-in-depth so a
++        # future XSS cannot load injected/inline scripts to exfiltrate the JWT
++        # from localStorage. script-src 'self' (+ wasm-unsafe-eval for WebAssembly)
++        # blocks script injection; style-src 'unsafe-inline' is required by
++        # React/MapLibre/Tailwind inline styles; img/connect/font/worker stay
++        # permissive so map tiles, glyphs, workers and external sources still load.
++        # Any add_header here disables inheritance, so the server-scope security
++        # headers are re-declared.
++        add_header X-Frame-Options "SAMEORIGIN" always;
++        add_header X-Content-Type-Options "nosniff" always;
++        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
++        add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self' blob:; child-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
+         try_files $uri $uri/ /index.html;
+     }
+ }
+diff --git a/frontend/package.json b/frontend/package.json
+index f9f718f2..362f3d7e 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "frontend",
+   "private": true,
+-  "version": "1.2.3",
++  "version": "1.2.4",
+   "type": "module",
+   "license": "Apache-2.0",
+   "scripts": {
+diff --git a/frontend/public/theme-init.js b/frontend/public/theme-init.js
+new file mode 100644
+index 00000000..114bc635
+--- /dev/null
++++ b/frontend/public/theme-init.js
+@@ -0,0 +1,18 @@
++// FOUC prevention + lang sync — externalized from index.html so the page can
++// ship a strict Content-Security-Policy (script-src 'self') with no inline
++// <script> (SEC-020). Loaded render-blocking from <head>, so it still runs
++// before first paint. Keep in sync with ThemeProvider storageKey and the i18n
++// supportedLngs list.
++(function () {
++  try {
++    var stored = localStorage.getItem('geolens-theme');
++    var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
++    var isDark = stored === 'dark' || (stored !== 'light' && prefersDark);
++    if (isDark) document.documentElement.classList.add('dark');
++    // Sync lang attribute before React hydration (must match i18n supportedLngs)
++    var lang = localStorage.getItem('i18nextLng');
++    if (lang && /^(en|de|fr|es)$/.test(lang)) {
++      document.documentElement.lang = lang;
++    }
++  } catch (e) {}
++})();
+diff --git a/scripts/backup-entrypoint.sh b/scripts/backup-entrypoint.sh
+index 055aa539..d553d153 100755
+--- a/scripts/backup-entrypoint.sh
++++ b/scripts/backup-entrypoint.sh
+@@ -115,7 +115,13 @@ upload_to_s3() {
+     date_value="$(date -R)"
+     local content_type="application/octet-stream"
+     local resource="/${S3_BUCKET}/backups/${s3_key}"
+-    local string_to_sign="PUT\n\n${content_type}\n${date_value}\n${resource}"
++    # BUG-004: the AWS SigV2 string-to-sign must contain REAL newlines. Bash
++    # double quotes do NOT expand "\n", and `printf '%s'` prints its argument
++    # verbatim, so the previous "PUT\n\n..." form signed over the literal
++    # two-character sequence backslash-n — every PUT was rejected with
++    # SignatureDoesNotMatch and offsite backups silently never happened. Use
++    # ANSI-C quoting ($'\n') so the separators are actual newline bytes.
++    local string_to_sign=$'PUT\n\n'"${content_type}"$'\n'"${date_value}"$'\n'"${resource}"
+     local signature
+     signature="$(printf '%s' "$string_to_sign" | openssl dgst -sha1 -hmac "$S3_SECRET_ACCESS_KEY" -binary | base64)"
+ 
+diff --git a/scripts/install.sh b/scripts/install.sh
+index 6fac66c7..1d11ace3 100755
+--- a/scripts/install.sh
++++ b/scripts/install.sh
+@@ -58,6 +58,14 @@ generate_jwt_secret() {
+   fail "cannot generate JWT_SECRET_KEY: install openssl, or run on a host with /dev/urandom."
+ }
+ 
++# Generate a strong password from the same entropy source as the JWT secret.
++# The "Aa" prefix + "_1" suffix guarantee 4 character classes (upper, lower,
++# digit, symbol) so the value satisfies a multi-class complexity policy, and
++# uses only .env / connection-string-safe characters (no = $ " ' @ : / space).
++generate_password() {
++  printf 'Aa%s_1\n' "$(generate_jwt_secret)"
++}
++
+ check_port() {
+   port="$1"
+   if command -v lsof >/dev/null 2>&1 && lsof -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+@@ -238,8 +246,10 @@ else
+   PROJECT_HINT="$INSTALL_DIR"
+ fi
+ 
++ENV_CREATED=false
+ if [ ! -f .env ]; then
+   cp .env.example .env
++  ENV_CREATED=true
+ fi
+ 
+ # JWT_SECRET_KEY: generate iff missing or empty. Existing real values are kept.
+@@ -250,15 +260,44 @@ if [ -z "$existing_jwt" ]; then
+   say "Generated JWT_SECRET_KEY."
+ fi
+ 
+-# Admin credentials: prompt only if either is empty. Honors GEOLENS_ADMIN_USERNAME /
++# POSTGRES_PASSWORD (SEC-010): .env.example ships the publicly-known default
++# `geolens`. On a FRESH install replace it with a strong value so the database
++# is initialized with a real password. On a re-run we must NOT rotate it — the
++# pgdata volume is already initialized with the existing value and changing it
++# would lock the app out.
++existing_pg_pw="$(get_env_value POSTGRES_PASSWORD)"
++if [ "$ENV_CREATED" = "true" ] && { [ -z "$existing_pg_pw" ] || [ "$existing_pg_pw" = "geolens" ]; }; then
++  update_env_value POSTGRES_PASSWORD "$(generate_password)"
++  say "Generated POSTGRES_PASSWORD."
++elif [ "$existing_pg_pw" = "geolens" ]; then
++  warn "POSTGRES_PASSWORD is still the public default 'geolens'. If the database has not been initialized yet, set a strong value in .env before first start."
++fi
++
++# Admin credentials: set only if either is empty. Honors GEOLENS_ADMIN_USERNAME /
+ # GEOLENS_ADMIN_PASSWORD env vars for non-interactive installs.
+ existing_admin_user="$(get_env_value GEOLENS_ADMIN_USERNAME)"
+ existing_admin_pass="$(get_env_value GEOLENS_ADMIN_PASSWORD)"
++generated_admin_pw=false
+ if [ -z "$existing_admin_user" ] || [ -z "$existing_admin_pass" ]; then
+   admin_user="$(prompt_value 'Admin username' 'admin' false GEOLENS_ADMIN_USERNAME)"
+-  admin_password="$(prompt_value 'Admin password' 'admin' true GEOLENS_ADMIN_PASSWORD)"
++  # Password (SEC-011): honor an explicitly-provided GEOLENS_ADMIN_PASSWORD;
++  # interactively let the operator type one (blank = generate). Otherwise
++  # GENERATE a strong password — never silently default to 'admin', which a
++  # headless `curl | sh` install would otherwise do for an internet-facing app.
++  admin_password="${GEOLENS_ADMIN_PASSWORD:-}"
++  if [ -z "$admin_password" ] && [ "$HAS_TTY" = "true" ]; then
++    admin_password="$(prompt_value 'Admin password (blank = generate a strong one)' '' true)"
++  fi
++  if [ -z "$admin_password" ]; then
++    admin_password="$(generate_password)"
++    generated_admin_pw=true
++  fi
+   update_env_value GEOLENS_ADMIN_USERNAME "$admin_user"
+   update_env_value GEOLENS_ADMIN_PASSWORD "$admin_password"
++  if [ "$generated_admin_pw" = "true" ]; then
++    # Do not echo the secret to stdout/logs; it is stored in .env.
++    say "Generated a strong admin password — retrieve it with: grep '^GEOLENS_ADMIN_PASSWORD=' .env"
++  fi
+ else
+   say ".env already has admin credentials; leaving unchanged."
+ fi
+diff --git a/sdks/python/.openapi-python-client.yaml b/sdks/python/.openapi-python-client.yaml
+index e488ff3d..ebd10477 100644
+--- a/sdks/python/.openapi-python-client.yaml
++++ b/sdks/python/.openapi-python-client.yaml
+@@ -4,7 +4,7 @@ project_name_override: geolens
+ package_name_override: geolens
+ # Rewritten on every `make sdks` run by scripts/sync_sdk_versions.py to match
+ # backend/openapi.json info.version. Do not edit by hand.
+-package_version_override: 1.2.3
++package_version_override: 1.2.4
+ 
+ # Cleaner enum output (matches our pydantic v2 backend's enum emission).
+ literal_enums: true
+diff --git a/sdks/python/pyproject.toml b/sdks/python/pyproject.toml
+index 60de5184..f78b6ef8 100644
+--- a/sdks/python/pyproject.toml
++++ b/sdks/python/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "geolens"
+-version = "1.2.3"
++version = "1.2.4"
+ description = "Auto-generated Python SDK for the GeoLens API. Typed clients with Bearer + API-key auth helpers."
+ readme = "README.md"
+ license = { text = "Apache-2.0" }
+diff --git a/sdks/typescript/package-lock.json b/sdks/typescript/package-lock.json
+index a74c3393..ccf29ff6 100644
+--- a/sdks/typescript/package-lock.json
++++ b/sdks/typescript/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "@geolens/sdk",
+-  "version": "1.2.3",
++  "version": "1.2.4",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "@geolens/sdk",
+-      "version": "1.2.3",
++      "version": "1.2.4",
+       "license": "Apache-2.0",
+       "dependencies": {
+         "@hey-api/client-fetch": "0.13.1"
+diff --git a/sdks/typescript/package.json b/sdks/typescript/package.json
+index 20c6bd3c..7cd8fcff 100644
+--- a/sdks/typescript/package.json
++++ b/sdks/typescript/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@geolens/sdk",
+-  "version": "1.2.3",
++  "version": "1.2.4",
+   "description": "Auto-generated TypeScript SDK for the GeoLens API. Typed clients with Bearer + API-key auth helpers.",
+   "license": "Apache-2.0",
+   "homepage": "https://github.com/geolens-io/geolens",

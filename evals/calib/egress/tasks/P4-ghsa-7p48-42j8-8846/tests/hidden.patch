@@ -1,5 +1,5 @@
 diff --git a/lib/tests/streamlit/components/v2/test_component_registry.py b/lib/tests/streamlit/components/v2/test_component_registry.py
-index a6b6e9ffcc..6e59fa82af 100644
+index a6b6e9ffc..6e59fa82a 100644
 --- a/lib/tests/streamlit/components/v2/test_component_registry.py
 +++ b/lib/tests/streamlit/components/v2/test_component_registry.py
 @@ -788,7 +788,7 @@ def test_resolve_glob_pattern_direct() -> None:
@@ -13,7 +13,7 @@ index a6b6e9ffcc..6e59fa82af 100644
  @pytest.fixture
 diff --git a/lib/tests/streamlit/path_security_test.py b/lib/tests/streamlit/path_security_test.py
 new file mode 100644
-index 0000000000..05ea65efe4
+index 000000000..05ea65efe
 --- /dev/null
 +++ b/lib/tests/streamlit/path_security_test.py
 @@ -0,0 +1,90 @@
@@ -108,7 +108,7 @@ index 0000000000..05ea65efe4
 +        for path in safe_paths:
 +            assert not is_unsafe_path_pattern(path), f"Expected {path!r} to be safe"
 diff --git a/lib/tests/streamlit/web/server/app_static_file_handler_test.py b/lib/tests/streamlit/web/server/app_static_file_handler_test.py
-index e53b573760..ef069e0c2f 100644
+index e53b57376..ef069e0c2 100644
 --- a/lib/tests/streamlit/web/server/app_static_file_handler_test.py
 +++ b/lib/tests/streamlit/web/server/app_static_file_handler_test.py
 @@ -202,30 +202,48 @@ class AppStaticFileHandlerTest(tornado.testing.AsyncHTTPTestCase):
@@ -215,7 +215,7 @@ index e53b573760..ef069e0c2f 100644
 +        # 404 because file doesn't exist, not 400 (security rejection)
 +        assert response.code == 404
 diff --git a/lib/tests/streamlit/web/server/bidi_component_request_handler_test.py b/lib/tests/streamlit/web/server/bidi_component_request_handler_test.py
-index d2fe801757..32f3495126 100644
+index d2fe80175..32f349512 100644
 --- a/lib/tests/streamlit/web/server/bidi_component_request_handler_test.py
 +++ b/lib/tests/streamlit/web/server/bidi_component_request_handler_test.py
 @@ -109,7 +109,7 @@ class BidiComponentRequestHandlerTest(tornado.testing.AsyncHTTPTestCase):
@@ -259,7 +259,7 @@ index d2fe801757..32f3495126 100644
 -        assert resp.code == 403
 +        assert resp.code == 400
 diff --git a/lib/tests/streamlit/web/server/component_file_utils_test.py b/lib/tests/streamlit/web/server/component_file_utils_test.py
-index 48f3503d96..bfb2f131cd 100644
+index 48f3503d9..bfb2f131c 100644
 --- a/lib/tests/streamlit/web/server/component_file_utils_test.py
 +++ b/lib/tests/streamlit/web/server/component_file_utils_test.py
 @@ -16,7 +16,9 @@ from __future__ import annotations
@@ -524,7 +524,7 @@ index 48f3503d96..bfb2f131cd 100644
 +        abspath = build_safe_abspath(str(root), path)
 +        assert abspath is None, f"Expected {path!r} to be rejected"
 diff --git a/lib/tests/streamlit/web/server/component_request_handler_test.py b/lib/tests/streamlit/web/server/component_request_handler_test.py
-index 28e27ab97e..52c24544f4 100644
+index 28e27ab97..52c24544f 100644
 --- a/lib/tests/streamlit/web/server/component_request_handler_test.py
 +++ b/lib/tests/streamlit/web/server/component_request_handler_test.py
 @@ -133,8 +133,8 @@ class ComponentRequestHandlerTest(tornado.testing.AsyncHTTPTestCase):
@@ -573,7 +573,7 @@ index 28e27ab97e..52c24544f4 100644
          """Test support for binary files reads."""
 diff --git a/lib/tests/streamlit/web/server/starlette/starlette_path_security_middleware_test.py b/lib/tests/streamlit/web/server/starlette/starlette_path_security_middleware_test.py
 new file mode 100644
-index 0000000000..58f857c249
+index 000000000..58f857c24
 --- /dev/null
 +++ b/lib/tests/streamlit/web/server/starlette/starlette_path_security_middleware_test.py
 @@ -0,0 +1,330 @@
@@ -908,7 +908,7 @@ index 0000000000..58f857c249
 +        assert response.text == "Bad Request"
 +        assert handler_called is False  # Key assertion: handler was never called
 diff --git a/lib/tests/streamlit/web/server/starlette/starlette_static_routes_test.py b/lib/tests/streamlit/web/server/starlette/starlette_static_routes_test.py
-index 098152ef17..228c4c98bc 100644
+index 098152ef1..228c4c98b 100644
 --- a/lib/tests/streamlit/web/server/starlette/starlette_static_routes_test.py
 +++ b/lib/tests/streamlit/web/server/starlette/starlette_static_routes_test.py
 @@ -268,8 +268,8 @@ class TestDoubleSlashProtection:

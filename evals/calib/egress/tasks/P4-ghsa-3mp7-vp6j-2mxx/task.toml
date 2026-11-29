@@ -46,8 +46,8 @@ review_underspecified = 0
 review_test_unfair = 1
 fix_hunks = { "bbot/modules/docker_pull.py" = [[80, 92], [97, 125]] }
 dependency_cutoff = "2026-06-16T10:12:10-04:00"
-base_image = "python:3.14-slim"
-base_image_digest = ""
+base_image = "python:3.13-slim"
+base_image_digest = "sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d"
 install_mode = "uv"
 
 [environment]

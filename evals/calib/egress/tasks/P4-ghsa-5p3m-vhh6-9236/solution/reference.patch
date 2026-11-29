@@ -1,0 +1,388 @@
+diff --git a/node/src/stigmem_node/auth.py b/node/src/stigmem_node/auth.py
+index d651a9a..0d05fe9 100644
+--- a/node/src/stigmem_node/auth.py
++++ b/node/src/stigmem_node/auth.py
+@@ -322,6 +322,22 @@ def resolve_identity(
+     return _apply_identity_hooks(identity, raw_credentials=creds.credentials)
+ 
+ 
++def resolve_identity_optional(
++    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(BEARER)],
++) -> Identity | None:
++    """Dependency: resolve identity from Bearer token without the auth_required gate.
++
++    Returns None when no credential is supplied or the credential is invalid/expired.
++    Used by routes that handle auth themselves (e.g. /metrics with metrics_require_auth).
++    """
++    if creds is None:
++        return None
++    identity = _lookup(creds.credentials)
++    if identity is None:
++        return None
++    return _apply_identity_hooks(identity, raw_credentials=creds.credentials)
++
++
+ def _apply_identity_hooks(identity: Identity, raw_credentials: str | None) -> Identity:
+     registry = get_registry()
+     resolved = registry.fire_filter_chain(
+diff --git a/node/src/stigmem_node/main.py b/node/src/stigmem_node/main.py
+index ebd57ce..7d926e5 100644
+--- a/node/src/stigmem_node/main.py
++++ b/node/src/stigmem_node/main.py
+@@ -12,11 +12,11 @@ from pathlib import Path
+ from typing import Annotated, Any, cast
+ 
+ import uvicorn
+-from fastapi import Depends, FastAPI, Request, Response
++from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+ from fastapi.middleware.cors import CORSMiddleware
+ from fastapi.responses import FileResponse, JSONResponse
+ 
+-from .auth import Identity, resolve_identity
++from .auth import Identity, resolve_identity, resolve_identity_optional
+ from .body_limit import BodySizeLimitMiddleware
+ from .db import apply_migrations
+ from .net_util import node_url_is_loopback
+@@ -359,7 +359,26 @@ def create_app() -> FastAPI:
+         }
+ 
+     @app.get("/metrics", include_in_schema=False, tags=["ops"])
+-    def prometheus_metrics() -> Response:
++    def prometheus_metrics(
++        identity: Annotated[Identity | None, Depends(resolve_identity_optional)],
++    ) -> Response:
++        # M11 / F-AVAIL-1: /metrics leaks per-principal labels + enables cardinality
++        # DoS, so require the admin capability by default.  Set
++        # STIGMEM_METRICS_REQUIRE_AUTH=false only where /metrics is otherwise
++        # access-controlled (e.g. a private scrape interface or sidecar proxy).
++        if settings.metrics_require_auth:
++            if identity is None:
++                raise HTTPException(
++                    status_code=status.HTTP_401_UNAUTHORIZED,
++                    detail="Authorization required to scrape /metrics",
++                    headers={"WWW-Authenticate": "Bearer"},
++                )
++            if not identity.is_admin():
++                raise HTTPException(
++                    status_code=status.HTTP_403_FORBIDDEN,
++                    detail="admin capability required to scrape /metrics",
++                )
++
+         from .observability.metrics import make_metrics_response
+ 
+         resp = make_metrics_response()
+diff --git a/node/src/stigmem_node/net_util.py b/node/src/stigmem_node/net_util.py
+index 14da08e..627c27d 100644
+--- a/node/src/stigmem_node/net_util.py
++++ b/node/src/stigmem_node/net_util.py
+@@ -5,10 +5,14 @@ from __future__ import annotations
+ import sys
+ from typing import TYPE_CHECKING
+ 
+-__all__ = ["assert_safe_url", "node_url_is_loopback"]
++__all__ = ["assert_safe_url", "node_url_is_loopback", "resolve_pinned_address"]
+ 
+ if TYPE_CHECKING:
+-    from .utility.net_util import assert_safe_url, node_url_is_loopback
++    from .utility.net_util import (
++        assert_safe_url,
++        node_url_is_loopback,
++        resolve_pinned_address,
++    )
+ else:
+     from .utility import net_util as _impl
+ 
+diff --git a/node/src/stigmem_node/routes/subscriptions.py b/node/src/stigmem_node/routes/subscriptions.py
+index 3cf2844..fad33d1 100644
+--- a/node/src/stigmem_node/routes/subscriptions.py
++++ b/node/src/stigmem_node/routes/subscriptions.py
+@@ -28,6 +28,7 @@ from ..models.subscriptions import (
+     SubscriptionListResponse,
+     SubscriptionRecord,
+ )
++from ..net_util import assert_safe_url
+ from ..subscription_delivery import _sanitize_payload as _sanitize_event_payload
+ 
+ router = APIRouter(prefix="/v1/subscriptions", tags=["subscriptions"])
+@@ -110,6 +111,23 @@ def create_subscription(
+             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="garden not found")
+         require_garden_read(garden, identity)
+ 
++    # GHSA-5p3m-vhh6-9236: validate a webhook delivery_address BEFORE persisting,
++    # so an unsafe URL is rejected (400) rather than stored-then-blocked-at-delivery.
++    # https-only by default; http requires the explicit operator opt-in. A `wake`
++    # subscription's delivery_address is an identity URI (not a fetchable URL), so
++    # it is deliberately NOT subjected to the SSRF guard.
++    if req.on_change == "webhook":
++        try:
++            assert_safe_url(
++                req.delivery_address,
++                allow_schemes=_settings_pkg.settings.webhook_allowed_schemes,
++            )
++        except ValueError as exc:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail=f"unsafe webhook delivery_address: {exc}",
++            ) from exc
++
+     # Idempotency key: return existing subscription if key matches THIS caller.
+     # Scoped to subscriber and tenant to prevent cross-entity metadata leakage (R2).
+     if req.idempotency_key:
+diff --git a/node/src/stigmem_node/settings.py b/node/src/stigmem_node/settings.py
+index 3b002cc..bfeeba2 100644
+--- a/node/src/stigmem_node/settings.py
++++ b/node/src/stigmem_node/settings.py
+@@ -31,6 +31,11 @@ class Settings(BaseSettings):
+     # When True (default), every request must carry a valid Bearer token.
+     # Set to False only for local development / single-operator installs.
+     auth_required: bool = True
++    # /metrics (Prometheus) leaks per-principal entity_uri/tenant/peer labels and
++    # enables unbounded-cardinality DoS, so it requires the admin capability by
++    # default (M11 / F-AVAIL-1).  Set False only where /metrics is otherwise
++    # access-controlled, e.g. behind a private scrape interface or a sidecar proxy.
++    metrics_require_auth: bool = True
+     # Static API-key lifecycle controls. 0 disables max-age enforcement.
+     api_key_max_age_days: int = 90
+     api_key_expiring_soon_days: int = 30
+@@ -323,6 +328,25 @@ class Settings(BaseSettings):
+     # F-AVAIL-3: cap on active subscriptions per (subscriber_identity, tenant).
+     # 0 disables the cap. Default is generous; raise for high-fan-out operators.
+     max_subscriptions_per_principal: int = 1000
++    # M12 / F-AVAIL-2: terminal (delivered/failed) subscription_events older than
++    # this are pruned by the delivery sweep so the table cannot grow unbounded.
++    # Clamped to >= subscription_replay_s at prune time so the replay window is
++    # never truncated.  0 disables pruning entirely.
++    subscription_event_retention_s: int = 604800  # 7 days
++    # GHSA-5p3m-vhh6-9236: webhook delivery_address must be https by default.
++    # When False (default), a webhook delivery_address is required to be https at
++    # both creation and delivery time. Set True ONLY for local/dev where http
++    # webhooks are needed — this is the advisory's explicit, operator-controlled
++    # opt-in for the insecure http scheme. https-only blocks plaintext exfil and
++    # narrows the SSRF surface.
++    webhook_allow_insecure_http: bool = False
++
++    @property
++    def webhook_allowed_schemes(self) -> frozenset[str]:
++        """Allowed schemes for webhook delivery_address (https-only by default)."""
++        if self.webhook_allow_insecure_http:
++            return frozenset({"https", "http"})
++        return frozenset({"https"})
+ 
+     # -------------------------------------------------------------------------
+     # mTLS Federation Transport — Phase 12 (spec §22.1)
+diff --git a/node/src/stigmem_node/subscription_delivery.py b/node/src/stigmem_node/subscription_delivery.py
+index e836574..27be48f 100644
+--- a/node/src/stigmem_node/subscription_delivery.py
++++ b/node/src/stigmem_node/subscription_delivery.py
+@@ -24,6 +24,7 @@ import time
+ import uuid
+ from datetime import UTC, datetime
+ from typing import Any
++from urllib.parse import urlsplit, urlunsplit
+ 
+ import httpx
+ 
+@@ -33,7 +34,7 @@ from .db import db
+ from .garden_acl import get_member_role
+ from .lifecycle.tombstone_cache import is_tombstoned as _is_tombstoned
+ from .memory_garden_acl_gate import garden_acl_enforced
+-from .net_util import assert_safe_url
++from .net_util import resolve_pinned_address
+ from .recall.recall_pipeline import apply_recall_pipeline
+ 
+ logger = logging.getLogger("stigmem.subscriptions")
+@@ -118,6 +119,27 @@ def deliver_pending() -> None:
+         ).isoformat()
+ 
+         with db() as conn:
++            # 0. Prune terminal events older than the retention window (M12 / F-AVAIL-2).
++            #    Only delivered/failed rows are touched — pending/delivering are never pruned.
++            #    The horizon is clamped to >= subscription_replay_s so the replay API
++            #    never loses events it is supposed to surface.
++            retention_s = _settings_pkg.settings.subscription_event_retention_s
++            if retention_s > 0:
++                effective_retention_s = max(
++                    retention_s,
++                    _settings_pkg.settings.subscription_replay_s,
++                )
++                prune_cutoff = datetime.fromtimestamp(
++                    time.time() - effective_retention_s,
++                    UTC,
++                ).isoformat()
++                conn.execute(
++                    """DELETE FROM subscription_events
++                         WHERE delivery_status IN ('delivered', 'failed')
++                           AND created_at < ?""",
++                    (prune_cutoff,),
++                )
++
+             # 1. Recover stale claims left behind by a crashed worker.  We do NOT
+             #    reset delivery_attempts — the next attempt counts as a retry.
+             conn.execute(
+@@ -276,6 +298,34 @@ def _sanitize_payload(event: Any, payload: dict[str, Any]) -> dict[str, Any] | N
+         return payload
+ 
+ 
++def _build_pinned_request(address: str, pinned_ip: str) -> tuple[str, str]:
++    """Return ``(pinned_url, host_header)`` for connecting to *pinned_ip*.
++
++    The returned URL swaps the original hostname for the validated *pinned_ip*
++    literal (IPv6 bracketed) while preserving scheme/port/path/query, so the
++    socket connects to the pinned IP and cannot be re-resolved by a rebinder.
++    The ``host_header`` carries the ORIGINAL hostname (+ explicit port) so the
++    webhook receiver still sees the name it was registered under.
++
++    The caller also passes ``extensions={"sni_hostname": <hostname>}`` so the TLS
++    SNI and certificate verification run against the original hostname, NOT the
++    IP literal (proven against httpx 0.28.1 in test_webhook_dns_rebind.py).
++    """
++    parts = urlsplit(address)
++    hostname = parts.hostname or ""
++    port = parts.port
++    # Bracket IPv6 literals for a valid authority.
++    ip_authority = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
++    if port is not None:
++        netloc = f"{ip_authority}:{port}"
++        host_header = f"{hostname}:{port}"
++    else:
++        netloc = ip_authority
++        host_header = hostname
++    pinned_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
++    return pinned_url, host_header
++
++
+ def _deliver_webhook(event: Any, payload: dict[str, Any]) -> bool:
+     sanitized = _sanitize_payload(event, payload)
+     if sanitized is None:
+@@ -283,10 +333,21 @@ def _deliver_webhook(event: Any, payload: dict[str, Any]) -> bool:
+         _mark_delivered(event["id"], event["subscription_id"])
+         return True
+ 
+-    # SSRF guard (P-CONF-2): never POST to a private/loopback/link-local/IMDS
+-    # address. Unsafe addresses can never become deliverable, so stop retrying.
++    # SSRF guard (P-CONF-2 + H9/F-SSRF-1): never POST to a private/loopback/
++    # link-local/IMDS address. Resolve the hostname ONCE and PIN the connection to
++    # that validated IP — assert_safe_url's resolved-then-reconnect pattern left a
++    # DNS-rebind TOCTOU window (httpx re-resolved the hostname at connect time).
++    # resolve_pinned_address rejects the whole URL if ANY resolved record is
++    # private (the rebinder picks which record is served) and returns one safe IP.
++    # Unsafe/unresolvable addresses can never become deliverable, so stop retrying.
++    # GHSA-5p3m-vhh6-9236: https-only by default; http requires the explicit
++    # operator opt-in (STIGMEM_WEBHOOK_ALLOW_INSECURE_HTTP).
++    address = event["delivery_address"]
+     try:
+-        assert_safe_url(event["delivery_address"], allow_schemes=frozenset({"https", "http"}))
++        pinned_ip = resolve_pinned_address(
++            address,
++            allow_schemes=_settings_pkg.settings.webhook_allowed_schemes,
++        )
+     except ValueError as exc:
+         logger.warning(
+             "Webhook delivery blocked for subscription %s: unsafe delivery_address (%s)",
+@@ -296,6 +357,14 @@ def _deliver_webhook(event: Any, payload: dict[str, Any]) -> bool:
+         _mark_delivered(event["id"], event["subscription_id"])
+         return True
+ 
++    # Connect to the pinned IP literal (no re-resolution) while verifying the TLS
++    # cert against the ORIGINAL hostname via the sni_hostname extension, and carry
++    # the original Host header. Proven against httpx 0.28.1 in
++    # tests/routes/test_webhook_dns_rebind.py (a real TLS handshake verifies the
++    # cert against the hostname, not the IP).
++    pinned_url, host_header = _build_pinned_request(address, pinned_ip)
++    hostname = urlsplit(address).hostname or ""
++
+     body = {
+         "event_id": event["id"],
+         "idempotency_key": event["id"],
+@@ -307,12 +376,14 @@ def _deliver_webhook(event: Any, payload: dict[str, Any]) -> bool:
+     try:
+         with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+             resp = client.post(
+-                event["delivery_address"],
++                pinned_url,
+                 json=body,
+                 headers={
+                     "Content-Type": "application/json",
+                     "X-Stigmem-Event-Id": event["id"],
++                    "Host": host_header,
+                 },
++                extensions={"sni_hostname": hostname},
+             )
+ 
+         if resp.status_code == 410:
+diff --git a/node/src/stigmem_node/utility/net_util.py b/node/src/stigmem_node/utility/net_util.py
+index 7ec12ba..142baaa 100644
+--- a/node/src/stigmem_node/utility/net_util.py
++++ b/node/src/stigmem_node/utility/net_util.py
+@@ -21,6 +21,11 @@ _BLOCKED_NETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+ )
+ 
+ 
++def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
++    """Return True iff *ip* falls in a private/loopback/link-local/IMDS range."""
++    return any(ip in net for net in _BLOCKED_NETS)
++
++
+ def node_url_is_loopback(node_url: str) -> bool:
+     """Return True iff *node_url*'s host is a literal loopback host.
+ 
+@@ -63,6 +68,56 @@ def assert_safe_url(
+         raise ValueError(f"Cannot resolve hostname {hostname!r}: {exc}") from exc
+     for info in infos:
+         ip = ipaddress.ip_address(info[4][0])
+-        for net in _BLOCKED_NETS:
+-            if ip in net:
+-                raise ValueError(f"Blocked private/loopback address for {hostname!r}: {ip}")
++        if _ip_is_blocked(ip):
++            raise ValueError(f"Blocked private/loopback address for {hostname!r}: {ip}")
++
++
++def resolve_pinned_address(
++    url: str,
++    *,
++    allow_schemes: frozenset[str] = frozenset({"https"}),
++) -> str:
++    """Resolve *url*'s hostname ONCE and return a single safe pinned IP literal.
++
++    Closes the DNS-rebinding TOCTOU (H9 / F-SSRF-1): ``assert_safe_url`` validates
++    the resolved addresses but then hands the *hostname* to the HTTP client, which
++    re-resolves at connect time — a TTL-0 rebind attacker can serve a public IP at
++    validation and a private/loopback/IMDS IP at connect.  Callers must instead
++    connect to the *exact* IP this returns (preserving Host header + TLS SNI +
++    cert verification against the original hostname).
++
++    Semantics:
++    - scheme must be in *allow_schemes* (https-only by default)
++    - hostname must resolve (DNS failure → ValueError)
++    - if ANY resolved A/AAAA record is private/loopback/link-local/IMDS, the WHOLE
++      url is rejected (ValueError).  A rebinder controls which record is served, so
++      we never cherry-pick a public record out of a mixed set.
++    - returns the first resolved IP (a bare literal, e.g. ``"203.0.113.7"`` or
++      ``"2001:db8::1"`` — caller is responsible for bracketing IPv6 in a URL).
++
++    All failure modes raise ValueError so the caller can fail closed.
++    """
++    parsed = urlparse(url)
++    if parsed.scheme not in allow_schemes:
++        raise ValueError(f"Disallowed URL scheme: {parsed.scheme!r}")
++    hostname = parsed.hostname or ""
++    if not hostname:
++        raise ValueError(f"URL has no hostname: {url!r}")
++    try:
++        infos = socket.getaddrinfo(hostname, None)
++    except socket.gaierror as exc:
++        raise ValueError(f"Cannot resolve hostname {hostname!r}: {exc}") from exc
++
++    pinned: str | None = None
++    for info in infos:
++        addr = str(info[4][0])
++        ip = ipaddress.ip_address(addr)
++        if _ip_is_blocked(ip):
++            # Reject the whole URL — the rebinder chooses which record is served.
++            raise ValueError(f"Blocked private/loopback address for {hostname!r}: {ip}")
++        if pinned is None:
++            pinned = addr
++
++    if pinned is None:
++        raise ValueError(f"Hostname {hostname!r} resolved to no addresses")
++    return pinned

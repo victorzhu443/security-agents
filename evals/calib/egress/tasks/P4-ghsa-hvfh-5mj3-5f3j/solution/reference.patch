@@ -1,0 +1,3211 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index d561141..0e2082f 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,229 @@ All notable changes to Chainlit will be documented in this file.
+ 
+ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
+ 
++## [2.12.0] - 2026-08-25
++
++### Security Advisory
++
++**IMPORTANT — this release contains breaking changes. Action is required if you
++use MCP.**
++
++- This release fixes a **critical command injection** (CVE-2026-45018,
++  SPL-2026-001, CVSS v3.1 9.8) and a **high-severity SSRF** (CVE-2026-45019,
++  SPL-2026-002, CVSS v3.1 7.2) in the `/mcp` endpoint. Both are exploitable by an
++  unauthenticated attacker whenever `features.mcp.enabled = true`. All versions
++  from v2.4.0rc0 through v2.11.x are affected; MCP has been disabled by default
++  since v2.7.0.
++- **The fix cannot be applied without config changes.** Legacy MCP config keys now
++  abort startup instead of being ignored, and the `@chainlit/react-client`
++  connection API changed. Before upgrading, follow the
++  [MCP config migration guide](#migration-guide-mcp-config) and the
++  [`@chainlit/react-client` migration guide](#migration-guide-chainlitreact-client)
++  at the end of this section.
++- **If you cannot upgrade immediately**, set `features.mcp.enabled = false` (the
++  default). This fully prevents exploitation of both vulnerabilities.
++- Full technical detail, impact analysis and additional mitigations:
++  [`docs/security-advisory-2026-mcp.md`](docs/security-advisory-2026-mcp.md).
++
++Both vulnerabilities were reported by **Vipin** and **Stephen** at **SPL Security**
++(security@spl.team) under coordinated disclosure, with working proof-of-concept
++exploits for each. We thank them for a thorough and responsibly disclosed report.
++
++### Security
++
++- Fix critical command injection (CVE-2026-45018, SPL-2026-001) and SSRF
++  (CVE-2026-45019, SPL-2026-002) in the `/mcp` endpoint — stdio MCP servers are now
++  defined server-side and the client supplies only a name; see the migration guides
++  below and [`docs/security-advisory-2026-mcp.md`](docs/security-advisory-2026-mcp.md)
++- Filter `Cookie`, `Host`, `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`,
++  `Proxy-Authorization` and the method/URL override headers from user-provided
++  MCP connections
++- Stop disclosing the `user_servers` allowlist and server details through
++  `/project/settings`
++- Reject MCP URLs containing `.`/`..` segments, encoded separators,
++  double-encoded sequences, backslashes or non-ASCII characters
++- Raise backend minimum versions for `mcp`, `pydantic`, `pydantic-settings`,
++  `pyjwt` and `python-multipart`, and pin more than thirty vulnerable JS
++  dependencies — including `lodash`, `postcss`, `micromatch`, `form-data`,
++  `undici`, `ws` and `rollup` — to patched ranges across all four workspaces
++- Upgrade `react-router-dom` to 6.30.6, clearing an open-redirect to XSS
++  advisory that covered every previously shipped 6.30.x
++- Upgrade `socket.io-client` to 4.8.3 in the published `@chainlit/react-client`,
++  moving its `engine.io-client`/`ws` chain onto patched versions — the one
++  dependency change here that reaches downstream npm consumers
++
++### Added
++
++- Add a localized tooltip to the settings icon
++- Add `SECURITY.md` with a responsible disclosure policy
++- Support single-tenant Azure Bot registrations for Teams via `TEAMS_APP_TENANT_ID`
++
++### Fixed
++
++- Bound the MCP connect handshake so a blocked destination fails fast instead of
++  hanging and leaking its connection task
++- Keep the existing MCP session until a reconnect has succeeded, so a failed
++  reconnect no longer drops a working connection
++- Serialise concurrent reconnects to the same MCP server name to avoid leaking a
++  live connection
++- Report the underlying cause of an MCP connect failure instead of an empty error
++- Drop malformed stored MCP entries instead of letting them break the chat page
++- Resolve MCP servers declared in a chat profile's `config_overrides` instead of
++  returning a 500 from `/project/settings`
++- Redirect OAuth login failures to the login page with a friendly error instead
++  of raw JSON or a bare 500
++- Render file elements with a `null` mime instead of crashing the thread view
++- Reconstruct uploaded PDFs as `Pdf` elements in `Element.from_dict`
++- Handle a missing `userEnv` payload on WebSocket connect
++- Validate `DatePicker` mode and `min_date`/`max_date` bounds
++- Scope cache entries by function identity so same-named callables no longer
++  return each other's values
++- Degrade emoji markers in `lint-translations` instead of raising
++  `UnicodeEncodeError` on legacy consoles
++- Expose the OAuth2 model on `OAuth2PasswordBearerWithCookie` so OpenAPI
++  generation no longer raises
++- Resolve the transparent Copilot UI in light mode
++
++### Changed
++
++- **[breaking]**: Legacy MCP config keys (`[features.mcp.sse]`,
++  `[features.mcp.stdio]`, `[features.mcp.streamable-http]`,
++  `allowed_executables`) abort startup when MCP is enabled instead of being
++  silently ignored; they are replaced by a unified `[[features.mcp.servers]]`
++  array and an optional `[features.mcp.user_servers]` section
++- **[breaking]**: stdio MCP servers must be declared in
++  `[[features.mcp.servers]]` with `type = "stdio"` and a `command` — a
++  client-supplied `fullCommand` is rejected, and inline `KEY=value` assignments
++  must move to an `env` mapping on the server entry
++- **[breaking]**: `type` is now required on every `[[features.mcp.servers]]`
++  entry — `StdioMcpServer`, `SseMcpServer` and `StreamableHttpMcpServer` no
++  longer default it, so servers constructed in Python must pass it explicitly
++- **[breaking]**: User-provided SSE/HTTP connections require an explicit
++  `[features.mcp.user_servers] enabled = true` and a non-empty `allowed_urls`,
++  where they were previously enabled by default
++- **[breaking]**: MCP connections no longer follow HTTP redirects, for
++  developer-configured servers as well as user-provided ones — configure the
++  final `https://` URL directly
++- **[breaking]**: User-provided MCP connections are re-checked against their
++  allowlist entry on every request rather than only the first
++- **[breaking]**: Duplicate, empty and colliding MCP server names are rejected
++  instead of loading silently
++- **[breaking]**: `/mcp` returns `isUserProvided` instead of `url`/`headers` for
++  developer-configured (named) servers
++- **[breaking]**: `@chainlit/react-client` 0.5.0 removes `connectStdioMCP()`,
++  `connectSseMCP()` and `connectStreamableHttpMCP()` — use `connectMcp()` for
++  named servers and `connectUserMcp()` for user-provided ones
++- Declare `pydantic>=2.11.0` explicitly, narrowing the installable range from
++  `>=2.7.2`; this was already required transitively by `mcp>=1.28.1`, so no
++  install that resolves today stops resolving
++- Drop the unused `audioop-lts` core dependency
++
++### Migration guide (MCP config)
++
++Required to upgrade: the legacy keys below now abort startup. Background and
++rationale for each change are in
++[`docs/security-advisory-2026-mcp.md`](docs/security-advisory-2026-mcp.md)
++(CVE-2026-45018 / SPL-2026-001, CVE-2026-45019 / SPL-2026-002).
++
++**Before (v2.11.x):**
++
++```toml
++[features.mcp]
++enabled = true
++
++[features.mcp.stdio]
++enabled = true
++allowed_executables = ["npx", "uvx"]
++
++[features.mcp.sse]
++enabled = true
++allowed_urls = ["https://mcp.example.com"]
++```
++
++**After (v2.12.0):**
++
++```toml
++[features.mcp]
++enabled = true
++
++# Developer-configured servers (replaces allowed_executables / allowed_urls)
++[[features.mcp.servers]]
++name = "github"
++type = "stdio"
++command = "npx -y @modelcontextprotocol/server-github"
++
++[[features.mcp.servers]]
++name = "my-sse"
++type = "sse"
++url = "https://mcp.example.com/sse"
++
++# Optional: allow end-users to connect their own SSE/HTTP servers
++[features.mcp.user_servers]
++enabled = true
++allowed_urls = ["https://mcp.example.com"]
++```
++
++**Additional notes:**
++
++- If your config still has a `[features.mcp.sse]`, `[features.mcp.stdio]`, or
++  `[features.mcp.streamable-http]` table, or an `allowed_executables` key, the
++  app will refuse to start. Migrate to `[[features.mcp.servers]]` /
++  `[features.mcp.user_servers]` as shown above before upgrading.
++- MCP connections no longer follow HTTP redirects. If an `allowed_urls` entry
++  (or a `[[features.mcp.servers]]` `url`) relies on an `http` → `https` upgrade
++  redirect, update it to the final `https://` URL directly.
++- URLs must not contain `.`/`..` path segments, encoded separators (`%2e`,
++  `%2f`, `%5c`), double-encoded sequences (`%25`), backslashes, or non-ASCII
++  characters — these are rejected during validation.
++- A `[features.mcp.user_servers]` connection's `name` cannot match (case-
++  insensitively, ignoring surrounding whitespace) the `name` of any server
++  defined in `[[features.mcp.servers]]`.
++
++### Migration guide (`@chainlit/react-client`)
++
++The client-side MCP connection API changed to match the config split above:
++named (developer-configured) servers are connected by name, and only
++user-provided SSE/HTTP servers still take a URL from the browser. The reason a
++client-supplied command can no longer exist is set out in
++[`docs/security-advisory-2026-mcp.md`](docs/security-advisory-2026-mcp.md).
++
++**API changes:**
++
++| Before (v2.11.x)                                           | After (v2.12.0)                                                            |
++| ---------------------------------------------------------- | -------------------------------------------------------------------------- |
++| `connectStdioMCP(sessionId, name, fullCommand)`            | Removed, no replacement — see below                                        |
++| `connectSseMCP(sessionId, name, url, headers?)`            | `connectUserMcp(sessionId, name, 'sse', url, headers?)`                    |
++| `connectStreamableHttpMCP(sessionId, name, url, headers?)` | `connectUserMcp(sessionId, name, 'streamable-http', url, headers?)`        |
++| _(n/a)_                                                    | `connectMcp(sessionId, name)` — connects any named server (stdio/sse/http) |
++
++`connectStdioMCP` is removed with no replacement: accepting a client-supplied
++command was SPL-2026-001. Declare stdio servers in
++`[[features.mcp.servers]]` on the server and connect to them by name with
++`connectMcp(sessionId, name)` — the same call now used for any named server,
++regardless of its transport.
++
++**`IMcp` type changes** (`libs/react-client/src/types/mcp.ts`):
++
++- `clientType` is now optional and narrowed to `'sse' | 'streamable-http'`
++  (previously required and included `'stdio'`).
++- `type?: 'stdio' | 'sse' | 'streamable-http'` was added — set on named
++  (developer-configured) servers.
++- `command` was removed — the client never sees a command string anymore.
++- `isUserProvided?: boolean` was added to explicitly mark a server connected
++  via the user-provided flow. Do not infer this from the presence of `url`
++  or `clientType`; check `isUserProvided` directly.
++
++**`IChainlitConfig.features.mcp` shape changes**
++(`libs/react-client/src/types/config.ts`): the per-transport
++`sse` / `streamable_http` / `stdio` feature-flag objects are replaced by
++`servers?: Array<{ name: string; type: 'stdio' | 'sse' | 'streamable-http' }>`
++(the list of named servers the client may `connectMcp` by name) and
++`user_servers?: { enabled?: boolean }` (whether the user-provided SSE/HTTP
++flow is available at all). This mirrors the `McpFeature` change in
++`backend/chainlit/config.py`.
++
++---
++
+ ## [2.11.1] - 2026-04-22
+ 
+ ### Added
+diff --git a/backend/chainlit/config.py b/backend/chainlit/config.py
+index a540752..db03d4c 100644
+--- a/backend/chainlit/config.py
++++ b/backend/chainlit/config.py
+@@ -6,6 +6,7 @@ from importlib import util
+ from pathlib import Path
+ from typing import (
+     TYPE_CHECKING,
++    Annotated,
+     Any,
+     Awaitable,
+     Callable,
+@@ -17,7 +18,7 @@ from typing import (
+ )
+ 
+ import tomli
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, model_validator
+ from pydantic_settings import BaseSettings
+ from starlette.datastructures import Headers
+ 
+@@ -148,18 +149,37 @@ reaction_on_message_received = false
+     # Enable Model Context Protocol (MCP) features
+     enabled = false
+ 
+-[features.mcp.sse]
+-    enabled = true
+-
+-[features.mcp.streamable-http]
+-    enabled = true
+-
+-[features.mcp.stdio]
+-    enabled = true
+-    # Only the executables in the allow list can be used for MCP stdio server.
+-    # Only need the base name of the executable, e.g. "npx", not "/usr/bin/npx".
+-    # Please don't comment this line for now, we need it to parse the executable name.
+-    allowed_executables = [ "npx", "uvx" ]
++    # Developer-configured MCP servers. Users can connect them by name.
++    # Supported types: "stdio" (server-side process), "sse", "streamable-http" (outbound HTTP).
++    #
++    # Migration note: if you previously used [features.mcp.sse], [features.mcp.stdio], or
++    # [features.mcp.streamable-http] sections, replace them with [[features.mcp.servers]] entries.
++    #
++    # [[features.mcp.servers]]
++    # name = "github"
++    # type = "stdio"
++    # command = "npx -y @modelcontextprotocol/server-github"
++    # # Optional: environment variables merged over the default subprocess
++    # # environment at spawn time. Never exposed to clients.
++    # env = {{ GITHUB_TOKEN = "..." }}
++    #
++    # [[features.mcp.servers]]
++    # name = "my-sse-server"
++    # type = "sse"
++    # url = "https://mcp.example.com/sse"
++    #
++    # [[features.mcp.servers]]
++    # name = "my-http-server"
++    # type = "streamable-http"
++    # url = "https://mcp.example.com/mcp"
++
++    [features.mcp.user_servers]
++        # Opt-in: allow end-users to connect their own SSE or streamable-http MCP servers.
++        # stdio is never user-provided (server-side config only).
++        enabled = false
++        # Allowlist of permitted URL prefixes. Empty list = deny all.
++        # Example: allowed_urls = ["https://mcp.example.com"]
++        allowed_urls = []
+ 
+ [UI]
+ # Name of the assistant.
+@@ -297,30 +317,96 @@ class AudioFeature(BaseModel):
+     enabled: bool = False
+ 
+ 
+-class McpSseFeature(BaseModel):
+-    enabled: bool = True
++class SlackFeature(BaseModel):
++    reaction_on_message_received: bool = False
+ 
+ 
+-class McpStreamableHttpFeature(BaseModel):
+-    enabled: bool = True
++class StdioMcpServer(BaseModel):
++    # `type` is the union discriminator and carries no default deliberately: a
++    # default is dropped by model_dump(exclude_unset=True), which leaves the
++    # tag missing and makes the server unresolvable when chat-profile
++    # config_overrides are merged.
++    name: str
++    type: Literal["stdio"]
++    command: str  # developer-controlled; trusted at config time
++    # Developer-controlled config, merged over the MCP SDK's default subprocess
++    # environment at spawn time. Never exposed to clients.
++    env: Optional[dict[str, str]] = None
+ 
+ 
+-class McpStdioFeature(BaseModel):
+-    enabled: bool = True
+-    allowed_executables: Optional[list[str]] = None
++class SseMcpServer(BaseModel):
++    name: str
++    type: Literal["sse"]  # discriminator; see StdioMcpServer
++    url: str
++    headers: Optional[dict[str, str]] = None
+ 
+ 
+-class SlackFeature(BaseModel):
+-    reaction_on_message_received: bool = False
++class StreamableHttpMcpServer(BaseModel):
++    name: str
++    type: Literal["streamable-http"]  # discriminator; see StdioMcpServer
++    url: str
++    headers: Optional[dict[str, str]] = None
++
++
++McpServerConfig = Annotated[
++    Union[StdioMcpServer, SseMcpServer, StreamableHttpMcpServer],
++    Field(discriminator="type"),
++]
++
++
++class McpUserServersFeature(BaseModel):
++    enabled: bool = False
++    allowed_urls: list[str] = []  # empty = deny all user-provided URLs
+ 
+ 
+ class McpFeature(BaseModel):
+     enabled: bool = False
+-    sse: McpSseFeature = Field(default_factory=McpSseFeature)
+-    streamable_http: McpStreamableHttpFeature = Field(
+-        default_factory=McpStreamableHttpFeature
+-    )
+-    stdio: McpStdioFeature = Field(default_factory=McpStdioFeature)
++    servers: list[McpServerConfig] = []
++    user_servers: McpUserServersFeature = Field(default_factory=McpUserServersFeature)
++
++    @model_validator(mode="after")
++    def _check_server_names(self) -> "McpFeature":
++        """Reject empty/whitespace-only server names, and names that collide
++        once normalised, so a second entry can't silently shadow the first.
++
++        `server.py`'s named-server lookup (`next(...)` over
++        `config.features.mcp.servers`) returns only the first exact-string
++        match, while `/project/settings` serialises *every* entry -- so a
++        duplicate name is dead config the user gets no warning about.
++        Normalised with `.strip().casefold()` to match the runtime collision
++        check in the `/mcp` handler exactly, so a near-miss (different case or
++        padding) can't alias a configured server either.
++
++        A `model_validator(mode="after")` -- rather than a raw-dict check next
++        to `_check_legacy_mcp_config` -- so this also fires when a chat
++        profile's `config_overrides` mutate `mcp.servers` via `with_overrides`,
++        which only re-validates the Pydantic models.
++        """
++        empty = [repr(s.name) for s in self.servers if not s.name.strip()]
++        if empty:
++            raise ValueError(
++                "MCP server name(s) "
++                f"{', '.join(empty)} in [[features.mcp.servers]] must not be "
++                "empty or whitespace-only."
++            )
++
++        seen: set[str] = set()
++        duplicates: List[str] = []
++        for s in self.servers:
++            key = s.name.strip().casefold()
++            if key in seen:
++                duplicates.append(s.name)
++            else:
++                seen.add(key)
++        if duplicates:
++            raise ValueError(
++                "Duplicate MCP server name(s) in [[features.mcp.servers]]: "
++                f"{', '.join(repr(d) for d in duplicates)}. Server names must "
++                "be unique (case-insensitive, ignoring surrounding "
++                "whitespace)."
++            )
++
++        return self
+ 
+ 
+ class FeaturesSettings(BaseModel):
+@@ -624,6 +710,89 @@ def load_module(target: str, force_refresh: bool = False):
+     sys.path.pop(0)
+ 
+ 
++# Legacy (pre-2.12.0) per-transport MCP sections. These were replaced by a
++# unified `[[features.mcp.servers]]` array plus `[features.mcp.user_servers]`.
++# Note: `streamable-http` contains a hyphen, so tomli parses it into the dict
++# under the literal key "streamable-http" (not an attribute-style name).
++_LEGACY_MCP_TRANSPORT_KEYS = ("sse", "stdio", "streamable-http")
++
++
++def _check_legacy_mcp_config(features_settings: Dict[str, Any]) -> None:
++    """Fail loudly if the config file still uses the pre-2.12.0 MCP schema
++    AND MCP is actually enabled.
++
++    Pydantic's default `extra="ignore"` behavior means legacy keys like
++    `[features.mcp.sse]` or `allowed_executables` would otherwise be silently
++    dropped: the app would boot, `features.mcp.enabled` would stay true, but
++    `servers` would be empty and the frontend would hide the MCP button
++    entirely -- with no error and no log line. We check the raw TOML dict
++    (before Pydantic parsing discards the unknown keys) so we can name the
++    exact offending key(s) and tell the user how to fix it.
++
++    The pre-2.12.0 default config template (generated by every Chainlit app
++    that never touched its MCP settings) ships all of these legacy sections
++    with `features.mcp.enabled = false`. For that overwhelming majority of
++    deployments the legacy keys are inert leftovers, not a broken MCP setup,
++    so we only raise when `features.mcp.enabled` is truthy in the raw TOML.
++    A missing `enabled` key is treated as false, matching the schema default.
++    """
++    mcp_settings = features_settings.get("mcp")
++    if not isinstance(mcp_settings, dict):
++        return
++
++    if not mcp_settings.get("enabled", False):
++        if any(key in mcp_settings for key in _LEGACY_MCP_TRANSPORT_KEYS):
++            # Not fatal — MCP is off, so nothing is broken. Logged because this
++            # check only runs once against the on-disk config: a chat profile's
++            # `config_overrides` can turn MCP on afterwards, and it would then
++            # start with no servers and no other clue why.
++            logger.warning(
++                "Ignoring pre-2.12.0 MCP config sections in %s because "
++                "features.mcp.enabled is false. Remove them, or migrate to "
++                "[[features.mcp.servers]] before enabling MCP.",
++                config_file,
++            )
++        return
++
++    found_keys: List[str] = [
++        f"[features.mcp.{key}]"
++        for key in _LEGACY_MCP_TRANSPORT_KEYS
++        if key in mcp_settings
++    ]
++
++    # `allowed_executables` really lived under [features.mcp.stdio], but accept
++    # it at either level so a partially-migrated config is still named exactly.
++    if "allowed_executables" in mcp_settings:
++        found_keys.append("features.mcp.allowed_executables")
++    for key in _LEGACY_MCP_TRANSPORT_KEYS:
++        section = mcp_settings.get(key)
++        if isinstance(section, dict) and "allowed_executables" in section:
++            found_keys.append(f"features.mcp.{key}.allowed_executables")
++
++    if not found_keys:
++        return
++
++    raise ValueError(
++        "The MCP config schema changed in Chainlit 2.12.0 and your config file "
++        f"'{config_file}' still uses the legacy format. The app will NOT start "
++        "until this is migrated.\n\n"
++        f"Legacy key(s) found: {', '.join(found_keys)}\n\n"
++        "Replace the old per-transport sections with a list of servers, e.g.:\n\n"
++        "[features.mcp]\n"
++        "enabled = true\n\n"
++        "[[features.mcp.servers]]\n"
++        'name = "github"\n'
++        'type = "stdio"  # or "sse" / "streamable-http"\n'
++        'command = "npx -y @modelcontextprotocol/server-github"\n\n'
++        "# Optional: allow end-users to connect their own SSE/HTTP servers\n"
++        "[features.mcp.user_servers]\n"
++        "enabled = false\n"
++        "allowed_urls = []\n\n"
++        "See the full migration guide in CHANGELOG.md "
++        "('Migration guide (MCP config)') and docs/security-advisory-2026-mcp.md."
++    )
++
++
+ def load_settings():
+     with open(config_file, "rb") as f:
+         toml_dict = tomli.load(f)
+@@ -638,6 +807,8 @@ def load_settings():
+                 f"Your config file '{config_file}' is outdated. Please delete it and restart the app to regenerate it."
+             )
+ 
++        _check_legacy_mcp_config(features_settings)
++
+         lc_cache_path = os.path.join(config_dir, ".langchain.db")
+ 
+         project_settings = ProjectSettings(
+diff --git a/backend/chainlit/mcp.py b/backend/chainlit/mcp.py
+index f21a735..3f96f0d 100644
+--- a/backend/chainlit/mcp.py
++++ b/backend/chainlit/mcp.py
+@@ -1,10 +1,9 @@
+-import shlex
+-from typing import Dict, Literal, Optional, Union
++from typing import Callable, Dict, Literal, Optional, Union
++from urllib.parse import unquote, urlparse
+ 
++import httpx
+ from pydantic import BaseModel
+ 
+-from chainlit.config import config
+-
+ 
+ class StdioMcpConnection(BaseModel):
+     name: str
+@@ -29,71 +28,277 @@ class HttpMcpConnection(BaseModel):
+ 
+ McpConnection = Union[StdioMcpConnection, SseMcpConnection, HttpMcpConnection]
+ 
++# Headers that must never be forwarded from the browser to the MCP transport.
++#
++# Note: ``Authorization`` is deliberately absent — forwarding a user-supplied
++# token is the point of user-provided servers. The allowlist scopes where it
++# can be sent, and redirects are disabled so that destination cannot move.
++_RESTRICTED_HEADERS = frozenset(
++    {
++        "host",
++        "content-length",
++        "transfer-encoding",
++        "connection",
++        "upgrade",
++        "proxy-authorization",
++        "te",
++        "trailer",
++        # Session credentials — must not be replayed to a third-party server.
++        "cookie",
++        # Spoofable client/origin identity, used to bypass upstream ACLs.
++        "forwarded",
++        "via",
++        "x-forwarded-by",
++        "x-forwarded-for",
++        "x-forwarded-host",
++        "x-forwarded-port",
++        "x-forwarded-proto",
++        "x-forwarded-server",
++        "x-real-ip",
++        # Routing/method overrides honoured by some proxies and frameworks,
++        # which can reach endpoints the literal request line would not.
++        "x-http-method-override",
++        "x-method-override",
++        "x-original-url",
++        "x-rewrite-url",
++    }
++)
++
++
++def _effective_port(parsed) -> int:
++    """Return the TCP port for a parsed URL, inferring defaults for http/https."""
++    if parsed.port is not None:
++        return parsed.port
++    return 443 if parsed.scheme == "https" else 80
++
+ 
+-def validate_mcp_command(command_string: str):
++def _path_matches(req_path: str, allowed_path: str) -> bool:
++    """True if req_path equals or is a sub-path of allowed_path.
++
++    Normalises allowed_path to end with '/' before the startswith check so
++    that '/v1' does not accidentally match '/v1-evil'.
++
++    Note: if allowed_path is empty (i.e. the allowlist entry is an origin with
++    no path component, e.g. "https://example.com"), all sub-paths on that host
++    are permitted. Use a path-restricted entry (e.g. "https://example.com/api")
++    to limit access to a sub-tree.
+     """
+-    Validates that a command string uses command in the allowed list as the executable and returns
+-    the executable and list of arguments suitable for subprocess calls.
++    norm = allowed_path.rstrip("/") + "/"
++    return req_path == norm.rstrip("/") or req_path.startswith(norm)
+ 
+-    This function handles potential command prefixes, flags, and options
+-    to ensure only commands in allowed list are allowed.
+ 
+-    Args:
+-        command_string (str): The full command string to validate
++def _has_ambiguous_path(raw_path: str) -> bool:
++    """True if raw_path contains constructs that could change meaning in transit.
+ 
+-    Returns:
+-        tuple: (env, executable, args_list) where:
+-            - env (dict): Environment variables as a dictionary
+-            - executable (str): The executable name or path
+-            - args_list (list): List of command arguments
++    We reject rather than normalise. Decoding first would let ``%2f`` create
++    path-segment boundaries that were not in the original URI, manufacturing a
++    passing path from a malicious one, and re-implementing RFC 3986 dot-segment
++    removal would leave us permanently obliged to match httpx byte for byte.
++    None of these constructs belong in a configured MCP endpoint.
+ 
+-    Raises:
+-        ValueError: If the command doesn't use an allowed executable
++    Deliberately operates on the *raw* percent-encoded path rather than
++    ``httpx.URL(url).path``: httpx pre-decodes ``%2e``/``%2f``, which would make
++    the marker check below blind to exactly the sequences it exists to catch.
+     """
+-    # Split the command string into parts while respecting quotes and escapes
+-    # Using shlex.split provides POSIX-compatible parsing so that arguments
+-    # wrapped in quotes (e.g. "--header \"Authorization: Bearer TOKEN\"")
+-    # or environment variable assignments such as
+-    # MY_VAR="value with spaces" are preserved as single list items.
+-    # On Windows, shlex also works as long as posix=False is not required for
+-    # our use-case (Chainlit targets POSIX-style shells for the MCP command).
++    lowered = raw_path.lower()
++    # %2e -> '.', %2f -> '/', %5c -> '\', %25 -> a second decoding pass
++    # downstream. Backslash is a separator on some origin servers and is left
++    # untouched by httpx.
++    if any(marker in lowered for marker in ("%2e", "%2f", "%5c", "%25")):
++        return True
++    if "\\" in raw_path:
++        return True
++    if any(segment in (".", "..") for segment in raw_path.split("/")):
++        return True
++
++    # Non-ASCII characters are rejected outright, before and after a single
++    # decode. Many code points fold to '.', '/' or '\' under the normalisation
++    # some origin servers and proxies apply (U+FF0E, U+2024, U+FF0F, U+2215,
++    # U+2044, ...), which would reopen traversal at the destination. Enumerating
++    # them is a denylist that keeps coming up short, so we require the path to
++    # be ASCII instead — a positive rule, and no real MCP endpoint needs more.
++    if not raw_path.isascii():
++        return True
++    try:
++        decoded = unquote(raw_path, errors="strict")
++    except UnicodeDecodeError:
++        return True
++    return not decoded.isascii()
++
++
++def validate_mcp_url(url: str, allowed_urls: list[str]) -> None:
++    """Validate that a user-provided MCP URL is in the allowlist.
++
++    Raises ValueError if the URL is not permitted.
++    """
++    if not allowed_urls:
++        raise ValueError(
++            f"URL {url!r} is not in the allowed MCP URL list. "
++            "Configure features.mcp.user_servers.allowed_urls in your config."
++        )
++
++    # Parse the request URL through httpx, which is what the MCP transports
++    # dispatch with. Validating anything else risks approving a URL that
++    # differs from the one that actually goes on the wire.
+     try:
+-        parts = shlex.split(command_string, posix=True)
+-    except ValueError as exc:
+-        # Provide a clearer error message when the command cannot be parsed
+-        raise ValueError(f"Invalid command string: {exc}") from exc
+-
+-    if not parts:
+-        raise ValueError("Empty command string")
+-
+-    # Look for the actual executable in the command
+-    executable = None
+-    executable_index = None
+-    allowed_executables = config.features.mcp.stdio.allowed_executables
+-    for i, part in enumerate(parts):
+-        # Remove any path components to get the base executable name
+-        base_exec = part.split("/")[-1].split("\\")[-1]
+-        if allowed_executables is None or base_exec in allowed_executables:
+-            executable = part
+-            executable_index = i
+-            break
+-
+-    if executable is None or executable_index is None:
++        parsed = httpx.URL(url)
++    except Exception as exc:
++        raise ValueError(
++            f"URL {url!r} is not in the allowed MCP URL list. It could not be parsed."
++        ) from exc
++
++    if parsed.scheme not in ("http", "https"):
++        raise ValueError(
++            f"URL {url!r} is not in the allowed MCP URL list. "
++            "Only http and https URLs are supported."
++        )
++
++    if _has_ambiguous_path(urlparse(url).path):
+         raise ValueError(
+-            f"Only commands in ({', '.join(allowed_executables)}) are allowed"
+-            if allowed_executables
+-            else "No allowed executables found"
++            f"URL {url!r} is not in the allowed MCP URL list. Its path must not "
++            "contain '.' or '..' segments, encoded separators (%2e, %2f, %5c), "
++            "backslashes, double-encoded sequences (%25), or non-ASCII "
++            "characters."
++        )
++
++    for allowed in allowed_urls:
++        allowed_parsed = urlparse(allowed)
++        if (
++            parsed.scheme == allowed_parsed.scheme
++            and parsed.host == allowed_parsed.hostname
++            and _effective_port(parsed) == _effective_port(allowed_parsed)
++            and _path_matches(parsed.path or "/", allowed_parsed.path or "/")
++        ):
++            return
++
++    raise ValueError(
++        f"URL {url!r} is not in the allowed MCP URL list. "
++        "Configure features.mcp.user_servers.allowed_urls in your config."
++    )
++
++
++def validate_mcp_headers(
++    headers: Optional[Dict[str, str]],
++) -> Optional[Dict[str, str]]:
++    """Strip restricted headers from a user-supplied headers dict.
++
++    Returns a filtered copy (or None if no headers remain / input is None).
++    """
++    if not headers:
++        return None
++    filtered = {
++        k: v for k, v in headers.items() if k.lower() not in _RESTRICTED_HEADERS
++    }
++    return filtered or None
++
++
++class McpDestinationError(Exception):
++    """An MCP transport tried to reach a destination outside its grant."""
++
++
++def _destination_in_allowlist(allowed_urls: list[str]):
++    """Permit only destinations the user's allowlist covers."""
++
++    def check(url: str) -> None:
++        try:
++            validate_mcp_url(url, allowed_urls)
++        except ValueError as exc:
++            raise McpDestinationError(str(exc)) from None
++
++    return check
++
++
++def _destination_on_origin(configured_url: str):
++    """Permit any path on the configured server's own origin.
++
++    Named servers are pinned to their origin rather than their path subtree:
++    the MCP SSE transport routinely advertises a message endpoint on a sibling
++    path (``/sse`` handing off to ``/messages/``), so a path constraint would
++    reject conforming servers. Cross-origin movement is still refused.
++    """
++    expected = httpx.URL(configured_url)
++
++    def check(url: str) -> None:
++        actual = httpx.URL(url)
++        if (
++            actual.scheme != expected.scheme
++            or actual.host != expected.host
++            or _effective_port(actual) != _effective_port(expected)
++        ):
++            raise McpDestinationError(
++                f"MCP server tried to reach {actual.scheme}://{actual.netloc.decode()}, "
++                "which is not the origin it was configured with."
++            )
++
++    return check
++
++
++McpHttpClientFactory = Callable[..., httpx.AsyncClient]
++
++# Bounds for how long the /mcp connect handler waits for a connection to
++# come up, in server.py. Co-located here (rather than a new McpFeature
++# config knob) to avoid adding parsing/validation surface and a footgun —
++# too low a value breaks `npx -y` cold starts — in a security release.
++_MCP_CONNECT_TIMEOUT_STDIO = 120.0  # npx -y can cold-download on first run
++_MCP_CONNECT_TIMEOUT_HTTP = 30.0
++
++
++def make_mcp_http_client_factory(
++    check_destination: Callable[[str], None],
++    on_blocked: Optional[Callable[[McpDestinationError], None]] = None,
++) -> McpHttpClientFactory:
++    """Build the httpx client factory used by the SSE and streamable-http transports.
++
++    Mirrors ``mcp.shared._httpx_utils.create_mcp_http_client`` — which sets only
++    ``follow_redirects``, ``timeout``, ``headers`` and ``auth`` — with two
++    additions, both there because validating the URL we were *handed* does not
++    constrain the requests the transport actually makes:
++
++    - Redirects are not followed. The SDK hardcodes ``follow_redirects=True``,
++      so otherwise only the first hop is checked and any permitted origin could
++      redirect the connection somewhere else, forwarding headers to the target.
++    - Every outgoing request is re-checked against ``check_destination``. The
++      SSE transport takes its POST target from the server's ``endpoint`` event,
++      and the SDK accepts any same-origin value — including one outside the
++      path subtree the allowlist granted. Hooking the client binds the grant to
++      the wire rather than to a single string, so this holds for the initial
++      GET, the endpoint POSTs, and anything the SDK adds later.
++
++    ``on_blocked``, if given, is called synchronously with the raised
++    ``McpDestinationError`` before it propagates. This is a fail-fast side
++    channel: ``mcp/client/sse.py`` and ``mcp/client/streamable_http.py`` wrap
++    their send loops in a bare ``except Exception: logger.exception(...)``
++    with no re-raise, so the exception itself never reaches
++    ``ClientSession.initialize()`` — callers that only awaited the SDK would
++    hang forever. The callback lets ``server.py`` unblock its wait
++    immediately instead. Kept as a plain callback (not a mutable holder
++    threaded through here) so this module stays free of asyncio primitives
++    and stays synchronously testable.
++
++    Passed as ``httpx_client_factory=`` to ``sse_client`` and
++    ``streamablehttp_client``. That parameter is present unchanged across the
++    supported ``mcp>=1.11.0,<2.0.0`` range.
++    """
++
++    def factory(
++        headers: Optional[Dict[str, str]] = None,
++        timeout: Optional[httpx.Timeout] = None,
++        auth: Optional[httpx.Auth] = None,
++    ) -> httpx.AsyncClient:
++        async def _check_request(request: httpx.Request) -> None:
++            try:
++                check_destination(str(request.url))
++            except McpDestinationError as exc:
++                if on_blocked is not None:
++                    on_blocked(exc)
++                raise
++
++        return httpx.AsyncClient(
++            follow_redirects=False,
++            timeout=timeout if timeout is not None else httpx.Timeout(30.0),
++            headers=headers,
++            auth=auth,
++            event_hooks={"request": [_check_request]},
+         )
+ 
+-    # Return `executable` as the executable and everything after it as args
+-    args_list = parts[executable_index + 1 :]
+-    env_list = parts[:executable_index]
+-    env = {}
+-    for env_var in env_list:
+-        if "=" in env_var:
+-            key, value = env_var.split("=", 1)
+-            env[key] = value
+-        else:
+-            raise ValueError(f"Invalid environment variable format: {env_var}")
+-
+-    return env, executable, args_list
++    return factory
+diff --git a/backend/chainlit/server.py b/backend/chainlit/server.py
+index 4d53390..68238cd 100644
+--- a/backend/chainlit/server.py
++++ b/backend/chainlit/server.py
+@@ -10,7 +10,7 @@ import urllib.parse
+ import webbrowser
+ from contextlib import AsyncExitStack, asynccontextmanager
+ from pathlib import Path
+-from typing import TYPE_CHECKING, List, Optional, Union, cast
++from typing import TYPE_CHECKING, Dict, List, Optional, Union, cast
+ 
+ import socketio
+ from fastapi import (
+@@ -875,10 +875,24 @@ async def project_settings(
+         if current_profile and getattr(current_profile, "config_overrides", None):
+             cfg = config.with_overrides(current_profile.config_overrides)
+ 
++    features_dict = cfg.features.model_dump()
++    # Strip sensitive details from MCP server configs — only expose name and type to clients
++    if "mcp" in features_dict and isinstance(features_dict["mcp"].get("servers"), list):
++        features_dict["mcp"]["servers"] = [
++            {"name": s.name, "type": s.type} for s in cfg.features.mcp.servers
++        ]
++    # Don't leak the SSRF allowlist (allowed_urls) to the browser — clients only need
++    # to know whether user-provided servers are enabled.
++    if "mcp" in features_dict and isinstance(
++        features_dict["mcp"].get("user_servers"), dict
++    ):
++        features_dict["mcp"]["user_servers"] = {
++            "enabled": features_dict["mcp"]["user_servers"].get("enabled", False)
++        }
+     return JSONResponse(
+         content={
+             "ui": cfg.ui.model_dump(),
+-            "features": cfg.features.model_dump(),
++            "features": features_dict,
+             "userEnv": cfg.project.user_env,
+             "maskUserEnv": cfg.project.mask_user_env,
+             "dataPersistence": data_layer is not None,
+@@ -1305,12 +1319,112 @@ async def call_action(
+     return JSONResponse(content={"success": True, "response": response})
+ 
+ 
++# `env`'s flags that consume a following value. Short forms take the value
++# fused (`-uNAME`, not handled below -- see _find_leading_env_assignment) or
++# as the next argument (`-u NAME`); long forms take it fused with `=`
++# (`--unset=NAME`) or as the next argument (`--unset NAME`). Only the
++# next-argument forms need special handling here: the fused forms already
++# read as a single token and are skipped like any other flag.
++_ENV_FLAGS_WITH_ARG = {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}
++
++
++def _find_leading_env_assignment(parts: List[str]) -> Optional[str]:
++    """Return the first `KEY=value`-shaped token before the actual command in
++    a shlex-split MCP stdio command, or None if there isn't one.
++
++    Only a bare `env` prefix is unwrapped (`parts[0] == "env"`); any other
++    command is inspected only at its first token, matching the plain
++    `FOO=bar cmd` case.
++
++    Walks past `env`'s own flags (`-i`, `--ignore-environment`, `-u NAME`,
++    `--unset=NAME`, `-C DIR`, `-S STRING`, ...) before looking for the
++    assignment, so `env -i FOO=bar cmd` and `env -u OTHER FOO=bar cmd` are
++    caught -- a fixed-width lookahead over the first one or two tokens misses
++    both, because the flag shifts the assignment further down the argument
++    list. A flag consumes one extra token only when it's one of
++    `_ENV_FLAGS_WITH_ARG` *and* its value isn't fused on with `=`.
++
++    Deliberately NOT handled: fused short-option values (`-uNAME`), GNU's
++    `--split-string` re-splitting semantics, combined short options
++    (`-iu NAME`), and a `--` end-of-options marker. None of those are
++    realistic in a Chainlit MCP server `command`, and guessing wrong would
++    either miss a real assignment or reject a legitimate command. The first
++    token that isn't a recognised flag and isn't `KEY=value`-shaped ends the
++    scan -- that's the actual command -- so an unrecognised flag can in
++    theory cause a later assignment to be missed, same as the original
++    fixed-width check did for anything past its lookahead window.
++    """
++    if not parts:
++        return None
++    if parts[0] != "env":
++        return parts[0] if "=" in parts[0] else None
++
++    idx = 1
++    while idx < len(parts):
++        part = parts[idx]
++        if part.startswith("-") and part != "-":
++            flag = part.split("=", 1)[0]
++            if flag in _ENV_FLAGS_WITH_ARG and "=" not in part:
++                idx += 2  # value is a separate token, e.g. `-u NAME`
++            else:
++                idx += 1  # value fused in (`--unset=NAME`), or a no-arg flag
++            continue
++        if "=" in part:
++            return part
++        break  # first non-flag, non-assignment token is the command itself
++
++    return None
++
++
++def _unwrap_mcp_error(exc: BaseException) -> BaseException:
++    """Return the most informative exception inside exc.
++
++    The SSE / streamable-http transports run their read/write loops in an
++    anyio TaskGroup, so failures reach the caller wrapped in an
++    (Base)ExceptionGroup. Reporting that verbatim gives the operator
++    "unhandled errors in a TaskGroup (1 sub-exception)" and nothing else.
++
++    Prefer our own McpDestinationError, since "the destination was outside
++    the allowlist" is the most actionable thing we can say. Failing that,
++    peel the group wrappers so the real cause (a connection error, a bad
++    status) surfaces instead of the wrapper.
++    """
++    from chainlit.mcp import McpDestinationError
++
++    seen: set[int] = set()
++    stack: list[BaseException] = [exc]
++    while stack:
++        current = stack.pop()
++        if id(current) in seen:
++            continue
++        seen.add(id(current))
++        if isinstance(current, McpDestinationError):
++            return current
++        sub_exceptions = getattr(current, "exceptions", None)
++        if sub_exceptions:
++            stack.extend(sub_exceptions)
++        if current.__cause__ is not None:
++            stack.append(current.__cause__)
++        if current.__context__ is not None:
++            stack.append(current.__context__)
++
++    # No destination error — unwrap group wrappers to the underlying cause.
++    current = exc
++    while True:
++        sub_exceptions = getattr(current, "exceptions", None)
++        if not sub_exceptions:
++            break
++        current = sub_exceptions[0]
++    return current
++
++
+ @router.post("/mcp")
+ async def connect_mcp(
+     payload: ConnectMCPRequest,
+     current_user: UserParam,
+ ):
+     import asyncio
++    import shlex
+ 
+     from mcp import ClientSession
+     from mcp.client.sse import sse_client
+@@ -1321,15 +1435,24 @@ async def connect_mcp(
+     )
+     from mcp.client.streamable_http import streamablehttp_client
+ 
++    from chainlit.config import SseMcpServer, StdioMcpServer, StreamableHttpMcpServer
+     from chainlit.context import init_ws_context
+     from chainlit.mcp import (
++        _MCP_CONNECT_TIMEOUT_HTTP,
++        _MCP_CONNECT_TIMEOUT_STDIO,
+         HttpMcpConnection,
+         McpConnection,
++        McpDestinationError,
++        McpHttpClientFactory,
+         SseMcpConnection,
+         StdioMcpConnection,
+-        validate_mcp_command,
++        _destination_in_allowlist,
++        _destination_on_origin,
++        make_mcp_http_client_factory,
++        validate_mcp_headers,
++        validate_mcp_url,
+     )
+-    from chainlit.session import McpSession, WebsocketSession
++    from chainlit.session import McpSession, WebsocketSession, stop_mcp_task
+ 
+     session = WebsocketSession.get_by_id(payload.sessionId)
+     context = init_ws_context(session)
+@@ -1351,65 +1474,126 @@ async def connect_mcp(
+             detail="This app does not support MCP.",
+         )
+ 
+-    # Disconnect previous session for this name (reconnection)
+-    if payload.name in session.mcp_sessions:
+-        old_mcp = session.mcp_sessions.pop(payload.name)
+-        if on_mcp_disconnect := config.code.on_mcp_disconnect:
+-            try:
+-                await on_mcp_disconnect(payload.name, old_mcp.client)
+-            except Exception:
+-                logger.debug(
+-                    "Error in on_mcp_disconnect callback for %s",
+-                    payload.name,
+-                    exc_info=True,
+-                )
+-        try:
+-            await old_mcp.close()
+-        except Exception:
+-            logger.debug(
+-                "Error closing old MCP session %s", payload.name, exc_info=True
+-            )
++    # Reject user-provided connections that try to claim a configured server's
++    # name — must run BEFORE the eviction block below, otherwise a rejected
++    # attempt would still have killed the legitimate session.
++    # Compared case-insensitively and whitespace-stripped so a near-miss name
++    # can't be used to impersonate a configured server in the UI.
++    if payload.url is not None and any(
++        s.name.strip().casefold() == payload.name.strip().casefold()
++        for s in config.features.mcp.servers
++    ):
++        raise HTTPException(
++            status_code=400,
++            detail=(
++                f"MCP server name {payload.name!r} is reserved by a configured server "
++                "and cannot be used for a user-provided connection."
++            ),
++        )
+ 
+     # ── Validate config before launching the background task ──
++    #
++    # Runs before the eviction block below (moved further down, right
++    # before "Store the session"): a reconnect that fails validation, fails
++    # to connect, times out, is blocked, or has its on_mcp_connect callback
++    # raise must not first kill the working session it was trying to
++    # replace. `session.mcp_sessions[name]` is written exactly once, after
++    # `on_mcp_connect` succeeds, so no two same-named sessions ever coexist
++    # under that key and no tool-name collision or emitter-ordering change
++    # results from this reordering.
+     mcp_connection: McpConnection
++    # Computed once and reused both by the destination-binding httpx factory
++    # (below) and the connect-response / error-hygiene branches (below that).
++    is_user_provided = payload.url is not None
++    # Only set for stdio named servers; merged into the spawn environment in
++    # the background runner.
++    stdio_env: Optional[Dict[str, str]] = None
+ 
+-    if payload.clientType == "sse":
+-        if not config.features.mcp.sse.enabled:
+-            raise HTTPException(
+-                status_code=400,
+-                detail="SSE MCP is not enabled",
+-            )
+-        mcp_connection = SseMcpConnection(
+-            url=payload.url,
+-            name=payload.name,
+-            headers=getattr(payload, "headers", None),
+-        )
+-    elif payload.clientType == "stdio":
+-        if not config.features.mcp.stdio.enabled:
+-            raise HTTPException(
+-                status_code=400,
+-                detail="Stdio MCP is not enabled",
+-            )
+-        env_from_cmd, command, args = validate_mcp_command(payload.fullCommand)
+-        mcp_connection = StdioMcpConnection(
+-            command=command, args=args, name=payload.name
+-        )
+-    elif payload.clientType == "streamable-http":
+-        if not config.features.mcp.streamable_http.enabled:
+-            raise HTTPException(
+-                status_code=400,
+-                detail="HTTP MCP is not enabled",
++    try:
++        if payload.url is None:
++            # Named server: look it up in developer-configured servers
++            server_cfg = next(
++                (s for s in config.features.mcp.servers if s.name == payload.name),
++                None,
+             )
+-        mcp_connection = HttpMcpConnection(
+-            url=payload.url,
+-            name=payload.name,
+-            headers=getattr(payload, "headers", None),
+-        )
+-    else:
+-        raise HTTPException(
+-            status_code=400,
+-            detail=f"Unknown MCP client type: {payload.clientType}",
+-        )
++            if server_cfg is None:
++                raise HTTPException(
++                    status_code=400,
++                    detail=(
++                        f"MCP server {payload.name!r} is not configured. "
++                        "Add it to [[features.mcp.servers]] in your .chainlit/config.toml."
++                    ),
++                )
++            if isinstance(server_cfg, StdioMcpServer):
++                parts = shlex.split(server_cfg.command, posix=True)
++                if not parts:
++                    raise ValueError(f"Empty command for MCP server {payload.name!r}")
++                # Walk the leading tokens, skipping a bare `env` prefix and any
++                # of its flags, so `FOO=bar cmd`, `env FOO=bar cmd`, and
++                # `env -i FOO=bar cmd` are all caught. Without this, `-i` (or
++                # any other flag consuming a slot before the assignment) would
++                # shift `FOO=bar` past a fixed-width lookahead and slip
++                # through undetected.
++                inline_assignment = _find_leading_env_assignment(parts)
++                if inline_assignment:
++                    raise ValueError(
++                        f"MCP server {payload.name!r} command contains "
++                        f"{inline_assignment!r}, which looks like a leftover inline "
++                        "environment variable assignment (e.g. "
++                        "'KEY=value some-command args'). Move it into the "
++                        "server's `env` mapping instead, e.g.: "
++                        '[[features.mcp.servers]] ... env = { KEY = "value" }.'
++                    )
++                mcp_connection = StdioMcpConnection(
++                    command=parts[0], args=parts[1:], name=payload.name
++                )
++                # `env` is optional on StdioMcpServer; getattr keeps this
++                # working even for configs predating the field.
++                stdio_env = getattr(server_cfg, "env", None)
++            elif isinstance(server_cfg, SseMcpServer):
++                mcp_connection = SseMcpConnection(
++                    url=server_cfg.url,
++                    name=payload.name,
++                    headers=server_cfg.headers,
++                )
++            elif isinstance(server_cfg, StreamableHttpMcpServer):
++                mcp_connection = HttpMcpConnection(
++                    url=server_cfg.url,
++                    name=payload.name,
++                    headers=server_cfg.headers,
++                )
++            else:
++                raise HTTPException(
++                    status_code=500, detail="Unknown server config type"
++                )
++        else:
++            # User-provided server (SSE or streamable-http only; stdio is never user-provided)
++            if not config.features.mcp.user_servers.enabled:
++                raise HTTPException(
++                    status_code=400,
++                    detail=(
++                        "User-provided MCP servers are not enabled. "
++                        "Set features.mcp.user_servers.enabled = true in your config."
++                    ),
++                )
++            validate_mcp_url(payload.url, config.features.mcp.user_servers.allowed_urls)
++            filtered_headers = validate_mcp_headers(payload.headers)
++            if payload.clientType == "sse":
++                mcp_connection = SseMcpConnection(
++                    url=payload.url,
++                    name=payload.name,
++                    headers=filtered_headers,
++                )
++            else:  # streamable-http
++                mcp_connection = HttpMcpConnection(
++                    url=payload.url,
++                    name=payload.name,
++                    headers=filtered_headers,
++                )
++    except HTTPException:
++        raise
++    except ValueError as exc:
++        raise HTTPException(status_code=400, detail=str(exc)) from exc
+ 
+     # ── Launch the MCP connection in its own background task ──
+     #
+@@ -1422,38 +1606,90 @@ async def connect_mcp(
+ 
+     ready_event: asyncio.Event = asyncio.Event()
+     stop_event: asyncio.Event = asyncio.Event()
+-    # Mutable container to pass the ClientSession back from the bg task.
++    # Mutable container to pass the ClientSession (or an error) back from
++    # the bg task.
+     result_holder: dict[str, object] = {}
+ 
++    def _record_blocked(exc: McpDestinationError) -> None:
++        # Fail-fast side channel: mcp/client/sse.py and
++        # mcp/client/streamable_http.py swallow exceptions raised from the
++        # httpx request hook (bare ``except Exception: logger.exception``,
++        # no re-raise), so a blocked destination would otherwise never
++        # reach ``ClientSession.initialize()`` and ``ready_event`` would
++        # never be set — hanging the bounded wait below until its timeout.
++        # This unblocks it immediately instead.
++        if "error" not in result_holder:
++            result_holder["error"] = exc
++        ready_event.set()
++
++    # ── Bind the destination-checking httpx client factory ──
++    #
++    # The SSE transport takes its POST target from the server's ``endpoint``
++    # event, and the SDK only validates that event's netloc/scheme — not its
++    # path. Re-checking every outgoing request against the *right* grant
++    # (below) closes that gap; using the wrong grant here would either reopen
++    # it (allowlist too broad) or fail conforming servers (origin too
++    # narrow), so which check applies depends on whether this is a
++    # user-provided or named connection.
++    mcp_http_client_factory: Optional[McpHttpClientFactory] = None
++    if isinstance(mcp_connection, (SseMcpConnection, HttpMcpConnection)):
++        if is_user_provided:
++            mcp_http_client_factory = make_mcp_http_client_factory(
++                _destination_in_allowlist(
++                    config.features.mcp.user_servers.allowed_urls
++                ),
++                on_blocked=_record_blocked,
++            )
++        else:
++            mcp_http_client_factory = make_mcp_http_client_factory(
++                _destination_on_origin(mcp_connection.url),
++                on_blocked=_record_blocked,
++            )
++
+     async def _mcp_session_runner() -> None:
+         exit_stack = AsyncExitStack()
+         try:
+             try:
+                 if isinstance(mcp_connection, SseMcpConnection):
++                    # Set above for every SSE/HTTP connection; stdio is the only
++                    # transport without one.
++                    assert mcp_http_client_factory is not None
+                     transport = await exit_stack.enter_async_context(
+                         sse_client(
+                             url=mcp_connection.url,
+                             headers=mcp_connection.headers,
++                            httpx_client_factory=mcp_http_client_factory,
+                         )
+                     )
+                 elif isinstance(mcp_connection, StdioMcpConnection):
+-                    env = get_default_environment()
+-                    env.update(env_from_cmd)
+-                    server_params = StdioServerParameters(
+-                        command=command, args=args, env=env
+-                    )
++                    spawn_env = get_default_environment()
++                    if stdio_env:
++                        spawn_env.update(stdio_env)
+                     transport = await exit_stack.enter_async_context(
+-                        stdio_client(server_params)
++                        stdio_client(
++                            StdioServerParameters(
++                                command=mcp_connection.command,
++                                args=mcp_connection.args,
++                                env=spawn_env,
++                            )
++                        )
+                     )
+                 elif isinstance(mcp_connection, HttpMcpConnection):
++                    assert mcp_http_client_factory is not None
++                    # NOTE: streamablehttp_client is deprecated from mcp 1.24.0
++                    # (renamed streamable_http_client, taking http_client= instead
++                    # of a factory) and removed in 2.0.0 — update this on bump.
+                     transport = await exit_stack.enter_async_context(
+                         streamablehttp_client(
+                             url=mcp_connection.url,
+                             headers=mcp_connection.headers,
++                            httpx_client_factory=mcp_http_client_factory,
+                         )
+                     )
+                 else:
+-                    raise ValueError(f"Unknown client type: {payload.clientType}")
++                    raise ValueError(
++                        f"Unknown client type: {mcp_connection.clientType}"
++                    )
+ 
+                 read, write = transport[:2]
+ 
+@@ -1469,7 +1705,17 @@ async def connect_mcp(
+                 result_holder["client"] = mcp_client
+ 
+             except BaseException as exc:
+-                result_holder["error"] = exc
++                # First error wins. The caller may already have recorded the
++                # *causal* failure — a blocked destination (_record_blocked)
++                # or the synthesized connect timeout — and then cancelled us
++                # to unstick ``initialize()``. The resulting CancelledError
++                # arrives here second and carries no message, so overwriting
++                # would replace the real reason with a blank one: the user
++                # would see "Could not connect to the MCP: " and, for a named
++                # server, the operator log (the only place the cause is
++                # recorded) would lose the blocked destination entirely.
++                if "error" not in result_holder:
++                    result_holder["error"] = _unwrap_mcp_error(exc)
+                 return  # outer finally closes exit_stack
+             finally:
+                 # Always signal the caller so it doesn't wait forever.
+@@ -1497,21 +1743,55 @@ async def connect_mcp(
+         _mcp_session_runner(), name=f"mcp-session-{payload.name}"
+     )
+ 
+-    # Wait for the background task to finish initialisation.
+-    await ready_event.wait()
++    # Wait for the background task to finish initialisation, bounded so a
++    # blocked destination (swallowed by the SDK — see _record_blocked above)
++    # or a slow/hanging transport can't hang the request (and its task)
++    # forever. Stdio gets a much longer budget: `npx -y ...` can cold-
++    # download a package on first run.
++    connect_timeout = (
++        _MCP_CONNECT_TIMEOUT_STDIO
++        if isinstance(mcp_connection, StdioMcpConnection)
++        else _MCP_CONNECT_TIMEOUT_HTTP
++    )
++    try:
++        await asyncio.wait_for(ready_event.wait(), timeout=connect_timeout)
++    except asyncio.TimeoutError:
++        pass
++    if "error" not in result_holder and "client" not in result_holder:
++        result_holder["error"] = asyncio.TimeoutError(
++            f"Timed out after {connect_timeout:.0f}s waiting for the MCP "
++            "connection to initialize."
++        )
+ 
+     if "error" in result_holder:
+-        # The task already exited and cleaned up its exit stack.
+-        # Make sure the task itself is fully done.
+-        try:
+-            await task
+-        except BaseException:
+-            pass
++        # Always route through stop_mcp_task rather than a bare ``await
++        # task`` — the discriminator is "is the task done", not "did the
++        # wait raise": on the timeout/blocked paths the runner may still be
++        # sitting inside ``initialize()``, and stop_mcp_task's bounded
++        # wait-then-cancel unsticks that (and closes a latent unbounded
++        # hang if ``exit_stack.aclose()`` itself stalls).
++        await stop_mcp_task(task, stop_event, payload.name)
++        connect_error = cast(BaseException, result_holder["error"])
++        if is_user_provided:
++            # The client already supplied this URL, so echoing the failure
++            # detail back is useful and leaks nothing new.
++            detail = f"Could not connect to the MCP: {connect_error!s}"
++        else:
++            # Named servers are developer config and may embed secrets in
++            # userinfo or query params — httpx errors routinely include the
++            # request URL in their string form, so never return it verbatim.
++            logger.error(
++                "Failed to connect to MCP server %r",
++                payload.name,
++                exc_info=connect_error,
++            )
++            detail = (
++                "Could not connect to the MCP server. Check the server logs "
++                "for details."
++            )
+         return JSONResponse(
+             status_code=400,
+-            content={
+-                "detail": f"Could not connect to the MCP: {result_holder['error']!s}"
+-            },
++            content={"detail": detail},
+         )
+ 
+     mcp_client_session = cast("ClientSession", result_holder["client"])
+@@ -1522,45 +1802,101 @@ async def connect_mcp(
+             await config.code.on_mcp_connect(mcp_connection, mcp_client_session)
+         except Exception as e:
+             # Callback failed — tear down the connection.
+-            stop_event.set()
+-            try:
+-                await task
+-            except BaseException:
+-                pass
++            await stop_mcp_task(task, stop_event, payload.name)
++            if is_user_provided:
++                detail = f"Could not connect to the MCP: {e!s}"
++            else:
++                logger.error(
++                    "on_mcp_connect callback failed for MCP server %r",
++                    payload.name,
++                    exc_info=e,
++                )
++                detail = (
++                    "Could not connect to the MCP server. Check the server "
++                    "logs for details."
++                )
+             return JSONResponse(
+                 status_code=400,
+-                content={"detail": f"Could not connect to the MCP: {e!s}"},
++                content={"detail": detail},
+             )
+ 
+-    # Store the session
++    # Disconnect previous session for this name (reconnection). Runs only
++    # now that on_mcp_connect has succeeded — a reconnect that failed for
++    # any reason above (bad creds, server down, blocked destination,
++    # timeout, a rejecting callback) leaves the old working session intact
++    # instead of evicting it before knowing the replacement would work.
++    # Trade-off: if the old session was already silently dead, it keeps
++    # showing "connected" until this succeeds — pre-existing (McpSession has
++    # no liveness probe), not made worse here.
++    #
++    # The check-then-store step itself must be atomic: two concurrent
++    # reconnects for the same name can both reach here around the same
++    # time, and if the dict pop and the dict store are separated by an
++    # `await` (as they used to be -- on_mcp_disconnect / old session close
++    # sat in between), a second request can see the name already popped by
++    # the first, skip eviction, and store its own session -- only for the
++    # first request to then resume and unconditionally overwrite it,
++    # orphaning the second session's background task forever (never
++    # reachable from mcp_sessions again, so even WebsocketSession.delete()
++    # can't close it). swap_mcp_session does the pop+store as a single
++    # `await`-free step, so no other coroutine can ever observe (or act on)
++    # an in-between state where the name is briefly absent -- it's atomic
++    # under asyncio's cooperative scheduling, no lock needed. Whichever
++    # request's swap runs second simply evicts the first request's
++    # just-stored session the same way it would evict any other stale one,
++    # so a task is always torn down through the normal path below and never
++    # silently dropped.
+     mcp_session_obj = McpSession(
+         name=mcp_connection.name,
+         client=mcp_client_session,
+         task=task,
+         stop_event=stop_event,
+     )
+-    session.mcp_sessions[mcp_connection.name] = mcp_session_obj
++    old_mcp = session.swap_mcp_session(mcp_connection.name, mcp_session_obj)
++    if old_mcp is not None:
++        if on_mcp_disconnect := config.code.on_mcp_disconnect:
++            try:
++                await on_mcp_disconnect(payload.name, old_mcp.client)
++            except Exception:
++                logger.debug(
++                    "Error in on_mcp_disconnect callback for %s",
++                    payload.name,
++                    exc_info=True,
++                )
++        try:
++            await old_mcp.close()
++        except Exception:
++            logger.debug(
++                "Error closing old MCP session %s", payload.name, exc_info=True
++            )
+ 
+     tool_list = await mcp_client_session.list_tools()
+ 
++    # `type` (named servers) vs `clientType` (user-provided) — IMcp in
++    # libs/react-client/src/types/mcp.ts declares both as optional, not
++    # nullable, so the field that doesn't apply is omitted rather than sent
++    # as null.
++    mcp_payload: Dict[str, object] = {
++        "name": mcp_connection.name,
++        "tools": [{"name": t.name} for t in tool_list.tools],
++        "isUserProvided": is_user_provided,
++        # Only echo url/headers back for user-provided servers — the client
++        # already sent those. For named servers they come from the
++        # developer's config (may contain secrets) and must not leak.
++        "url": getattr(mcp_connection, "url", None) if is_user_provided else None,
++        "headers": getattr(mcp_connection, "headers", None)
++        if is_user_provided
++        else None,
++    }
++    if is_user_provided:
++        mcp_payload["clientType"] = mcp_connection.clientType
++    else:
++        mcp_payload["type"] = mcp_connection.clientType
++
+     return JSONResponse(
+         content={
+             "success": True,
+-            "mcp": {
+-                "name": payload.name,
+-                "tools": [{"name": t.name} for t in tool_list.tools],
+-                "clientType": payload.clientType,
+-                "command": payload.fullCommand
+-                if payload.clientType == "stdio"
+-                else None,
+-                "url": getattr(payload, "url", None)
+-                if payload.clientType in ["sse", "streamable-http"]
+-                else None,
+-                # Include optional headers for SSE and streamable-http connections
+-                "headers": getattr(payload, "headers", None)
+-                if payload.clientType in ["sse", "streamable-http"]
+-                else None,
+-            },
++            "mcp": mcp_payload,
+         }
+     )
+ 
+diff --git a/backend/chainlit/session.py b/backend/chainlit/session.py
+index d88160d..fab59b3 100644
+--- a/backend/chainlit/session.py
++++ b/backend/chainlit/session.py
+@@ -22,6 +22,42 @@ if TYPE_CHECKING:
+ _CLOSE_TIMEOUT = 10.0  # seconds to wait for a background MCP task to finish
+ 
+ 
++async def stop_mcp_task(
++    task: asyncio.Task, stop_event: asyncio.Event, name: str
++) -> None:
++    """Signal an MCP background task to shut down and wait for it.
++
++    Extracted from ``McpSession.close`` so other callers (the ``/mcp``
++    connect handler in ``server.py``, for its timeout / blocked-destination
++    failure paths) can reuse the same bounded wait-then-cancel behaviour
++    instead of an ad-hoc ``await task``. The discriminator for what to do is
++    always "is the task done", not "did the wait raise" — cancelling a task
++    that is merely slow to close is what actually unsticks a hang: a
++    ``CancelledError`` raised inside ``initialize()`` is caught by the
++    runner's ``except BaseException`` and its ``finally: await
++    exit_stack.aclose()`` tears down the transport (and reaps any stdio
++    subprocess) regardless of why the task was still running.
++    """
++    stop_event.set()
++    try:
++        await asyncio.wait_for(task, timeout=_CLOSE_TIMEOUT)
++    except asyncio.TimeoutError:
++        logger.warning(
++            "MCP session %r did not shut down within %.1fs — cancelling",
++            name,
++            _CLOSE_TIMEOUT,
++        )
++        task.cancel()
++        try:
++            await task
++        except BaseException:
++            pass
++    except asyncio.CancelledError:
++        pass
++    except BaseException:
++        logger.debug("Error while closing MCP session %r", name, exc_info=True)
++
++
+ @dataclass
+ class McpSession:
+     """Lifecycle wrapper for a single MCP connection.
+@@ -45,24 +81,7 @@ class McpSession:
+ 
+     async def close(self) -> None:
+         """Signal the background task to shut down and wait for it."""
+-        self.stop_event.set()
+-        try:
+-            await asyncio.wait_for(self.task, timeout=_CLOSE_TIMEOUT)
+-        except asyncio.TimeoutError:
+-            logger.warning(
+-                "MCP session %r did not shut down within %.1fs — cancelling",
+-                self.name,
+-                _CLOSE_TIMEOUT,
+-            )
+-            self.task.cancel()
+-            try:
+-                await self.task
+-            except BaseException:
+-                pass
+-        except asyncio.CancelledError:
+-            pass
+-        except BaseException:
+-            logger.debug("Error while closing MCP session %r", self.name, exc_info=True)
++        await stop_mcp_task(self.task, self.stop_event, self.name)
+ 
+     # Backward-compatible tuple unpacking.
+     # The original Chainlit format is ``(ClientSession, AsyncExitStack)``.
+@@ -370,6 +389,38 @@ class WebsocketSession(BaseSession):
+         self.socket_id = new_socket_id
+         self.restored = True
+ 
++    def swap_mcp_session(
++        self, name: str, new_session: McpSession
++    ) -> Optional[McpSession]:
++        """Atomically replace the MCP session stored under ``name`` and
++        return whichever session was displaced (``None`` if there wasn't
++        one).
++
++        This is a plain, ``await``-free dict pop-then-insert. That's the
++        point: asyncio only ever switches between coroutines at an ``await``
++        (or task-boundary) point, so a synchronous block like this one can
++        never be interleaved with another coroutine's synchronous block --
++        it's atomic for free, no ``asyncio.Lock`` required.
++
++        This closes a race between two concurrent ``POST /mcp`` reconnects
++        for the same name: previously the connect handler did a separate
++        "check if present" / "pop" / (``await`` on ``on_mcp_disconnect`` and
++        ``close()``) / "store" sequence, with real ``await`` points sitting
++        between the check and the store. A second concurrent reconnect could
++        see the name already popped (skip eviction) and then have its own
++        freshly stored session silently overwritten once the first request
++        resumed and stored unconditionally -- orphaning the second session's
++        background task (a live stdio subprocess or open HTTP/SSE client)
++        forever, since it was never reachable from ``mcp_sessions`` again.
++
++        Callers are still responsible for tearing down the returned session
++        (``on_mcp_disconnect`` callback + ``close()``/``stop_mcp_task``) --
++        this method only makes the dict swap itself race-free.
++        """
++        old = self.mcp_sessions.pop(name, None)
++        self.mcp_sessions[name] = new_session
++        return old
++
+     async def delete(self):
+         """Delete the session."""
+         if self.files_dir.is_dir():
+diff --git a/backend/chainlit/types.py b/backend/chainlit/types.py
+index 2adcc8a..7247099 100644
+--- a/backend/chainlit/types.py
++++ b/backend/chainlit/types.py
+@@ -21,7 +21,7 @@ if TYPE_CHECKING:
+ from dataclasses import field
+ 
+ from dataclasses_json import DataClassJsonMixin
+-from pydantic import BaseModel
++from pydantic import BaseModel, model_validator
+ from pydantic.dataclasses import dataclass
+ 
+ InputWidgetType = Literal[
+@@ -245,34 +245,29 @@ class CallActionRequest(BaseModel):
+     sessionId: str
+ 
+ 
+-class ConnectStdioMCPRequest(BaseModel):
+-    sessionId: str
+-    clientType: Literal["stdio"]
+-    name: str
+-    fullCommand: str
++class ConnectMCPRequest(BaseModel):
++    """Request to connect an MCP server.
+ 
++    Named server (developer-configured in config): provide sessionId + name only.
++    User-provided server (SSE/HTTP only, when enabled): also provide clientType + url.
++    """
+ 
+-class ConnectSseMCPRequest(BaseModel):
+     sessionId: str
+-    clientType: Literal["sse"]
+     name: str
+-    url: str
+-    # Optional HTTP headers to forward to the MCP transport (e.g. Authorization)
++    # Present only for user-provided connections:
++    clientType: Optional[Literal["sse", "streamable-http"]] = None
++    url: Optional[str] = None
+     headers: Optional[Dict[str, str]] = None
+ 
+-
+-class ConnectStreamableHttpMCPRequest(BaseModel):
+-    sessionId: str
+-    clientType: Literal["streamable-http"]
+-    name: str
+-    url: str
+-    # Optional HTTP headers to forward to the MCP transport (e.g. Authorization)
+-    headers: Dict[str, str] | None = None
+-
+-
+-ConnectMCPRequest = Union[
+-    ConnectStdioMCPRequest, ConnectSseMCPRequest, ConnectStreamableHttpMCPRequest
+-]
++    @model_validator(mode="after")
++    def validate_user_provided_consistency(self) -> "ConnectMCPRequest":
++        has_url = self.url is not None
++        has_type = self.clientType is not None
++        if has_url != has_type:
++            raise ValueError(
++                "Both 'url' and 'clientType' must be provided together for user-provided connections"
++            )
++        return self
+ 
+ 
+ class DisconnectMCPRequest(BaseModel):
+diff --git a/backend/chainlit/version.py b/backend/chainlit/version.py
+index 200c236..95a6d3a 100644
+--- a/backend/chainlit/version.py
++++ b/backend/chainlit/version.py
+@@ -1 +1 @@
+-__version__ = "2.11.1"
++__version__ = "2.12.0"
+diff --git a/cypress/e2e/config_overrides/main.py b/cypress/e2e/config_overrides/main.py
+index 5d526f9..445bfdb 100644
+--- a/cypress/e2e/config_overrides/main.py
++++ b/cypress/e2e/config_overrides/main.py
+@@ -6,6 +6,7 @@ from chainlit.config import (
+     ChainlitConfigOverrides,
+     FeaturesSettings,
+     McpFeature,
++    SseMcpServer,
+     UISettings,
+ )
+ 
+@@ -47,9 +48,13 @@ async def chat_profile(current_user: cl.User):
+                 features=FeaturesSettings(
+                     mcp=McpFeature(
+                         enabled=True,
+-                        stdio={"enabled": True},
+-                        sse={"enabled": True},
+-                        streamable_http={"enabled": True},
++                        servers=[
++                            SseMcpServer(
++                                type="sse",
++                                name="example-sse",
++                                url="https://mcp.example.com/sse",
++                            )
++                        ],
+                     )
+                 ),
+             ),
+diff --git a/docs/security-advisory-2026-mcp.md b/docs/security-advisory-2026-mcp.md
+new file mode 100644
+index 0000000..2664895
+--- /dev/null
++++ b/docs/security-advisory-2026-mcp.md
+@@ -0,0 +1,210 @@
++# Security Advisory: MCP Endpoint Vulnerabilities
++
++**Advisory ID**: SPL-2026-001 / SPL-2026-002  
++**Severity**: Critical (SPL-2026-001, CVSS v3.1: 9.8) / High (SPL-2026-002, CVSS v3.1: 7.2)  
++**Affected versions**: v2.4.0rc0 – v2.11.x (all versions with `features.mcp.enabled = true`)  
++**Fixed in**: v2.12.0  
++**Reported by**: SPL Security (vipin@spl.team, stephen@spl.team), 2026-04-08
++
++---
++
++## Summary
++
++Two vulnerabilities were identified in Chainlit's `/mcp` endpoint, which handles Model Context
++Protocol connectivity. Both require `features.mcp.enabled = true` (disabled by default since
++v2.7.0) to be exploitable.
++
++| ID           | Title                              | CVSS v3.1 | Severity |
++| ------------ | ---------------------------------- | --------- | -------- |
++| SPL-2026-001 | Command Injection via MCP stdio    | 9.8       | Critical |
++| SPL-2026-002 | SSRF via MCP streamable-http / SSE | 7.2       | High     |
++
++---
++
++## SPL-2026-001 — Command Injection via MCP stdio
++
++### Description
++
++The `POST /mcp` endpoint accepted a user-supplied `fullCommand` string when `clientType` was
++`"stdio"`. This string was validated only by checking the executable name against a configurable
++allowlist (`allowed_executables`) — arguments were passed through unchecked.
++
++Because `npx` (the default allowed executable) supports `-c` for arbitrary shell execution,
++an attacker could send:
++
++```json
++{
++  "sessionId": "<valid session>",
++  "clientType": "stdio",
++  "fullCommand": "npx -y -c 'id > /tmp/pwned'"
++}
++```
++
++The server spawned the subprocess before the MCP handshake completed, so the shell command
++executed even though the MCP connection subsequently failed. This gave an unauthenticated
++attacker full code execution on the host running Chainlit.
++
++**Root cause**: The design placed subprocess command construction in client-controlled input.
++No argument-level filtering can safely sandbox this because the attacker controls the full
++argument list.
++
++### Impact
++
++An unauthenticated remote attacker can execute arbitrary shell commands on the Chainlit server
++with the privileges of the Chainlit process. This allows reading and writing files, exfiltrating
++secrets, installing backdoors, and pivoting into internal networks.
++
++### Affected configuration
++
++Any Chainlit deployment with:
++
++```toml
++[features.mcp]
++enabled = true
++```
++
++MCP is disabled by default (`enabled = false`) since v2.7.0.
++
++---
++
++## SPL-2026-002 — SSRF via MCP streamable-http / SSE
++
++### Description
++
++The `POST /mcp` endpoint accepted arbitrary `url` and `headers` from the client when
++`clientType` was `"sse"` or `"streamable-http"`. The URL was passed directly to the MCP SDK's
++HTTP client with no scheme check, no hostname validation, and no allowlist. The attacker also
++controlled all HTTP headers, enabling header injection attacks.
++
++An attacker could force the Chainlit server to make outbound HTTP requests to internal
++services (cloud metadata endpoints, internal APIs, databases) and forge sensitive headers
++(`Authorization`, `Cookie`, `X-Internal-Secret`) in those requests:
++
++```json
++{
++  "sessionId": "<valid session>",
++  "clientType": "streamable-http",
++  "url": "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
++  "headers": { "Authorization": "Bearer attacker-controlled-token" }
++}
++```
++
++This is a blind SSRF — response bodies are consumed by the MCP client and not returned to
++the attacker — but it enables service discovery, port scanning, metadata endpoint probing,
++and side-effect attacks via header injection.
++
++### Impact
++
++An unauthenticated remote attacker can cause the Chainlit server to make arbitrary outbound
++HTTP requests to internal network hosts, forge HTTP headers on those requests, and probe
++cloud instance metadata services.
++
++---
++
++## Fix
++
++### SPL-2026-001 (Critical) — Architectural fix
++
++The `fullCommand` field has been **removed from the client request entirely**. stdio MCP
++servers are now defined exclusively in server-side configuration (`.chainlit/config.toml`).
++The client sends only a `name` to activate a pre-configured server:
++
++**Before (v2.11.x, vulnerable):**
++
++```json
++{
++  "sessionId": "...",
++  "clientType": "stdio",
++  "fullCommand": "npx -y @mcp/github"
++}
++```
++
++**After (v2.12.0, fixed):**
++
++```toml
++# .chainlit/config.toml (developer-controlled)
++[[features.mcp.servers]]
++name = "github"
++type = "stdio"
++command = "npx -y @modelcontextprotocol/server-github"
++```
++
++```json
++{ "sessionId": "...", "name": "github" }
++```
++
++The server looks up the command from its own config and spawns the subprocess. The client
++cannot influence the command string in any way.
++
++### SPL-2026-002 (High) — Defence-in-depth improvements
++
++User-provided SSE/HTTP connections now require an explicit opt-in (`user_servers.enabled = true`)
++and an URL allowlist. Additionally:
++
++- URL scheme enforced to `http`/`https` only
++- URL allowlist uses parsed-component comparison (prevents subdomain/userinfo bypass)
++- Path prefix matching normalised to prevent sibling-path bypass (e.g. `/v1-evil` no longer
++  matches an allowlist entry of `/v1`)
++- Dangerous HTTP headers (`Cookie`, `Host`, `X-Forwarded-*`, `Proxy-Authorization`, etc.)
++  are stripped before forwarding
++- **HTTP redirects are not followed, for developer-configured ("named") servers as well as
++  user-provided ones.** The MCP Python SDK hardcodes `follow_redirects=True` on the httpx
++  client it builds internally, which means only the _first_ hop of a connection would ever be
++  checked against our destination allowlist (user-provided servers) or origin pin (named
++  servers) — a permitted server could 302 the connection anywhere. httpx forwards every
++  request header except `Authorization` and `Cookie` to a redirect target, so a configured API
++  key carried in a custom header could leak to the redirect destination. `mcp.py`'s
++  `make_mcp_http_client_factory` overrides this with `follow_redirects=False` on the client it
++  hands to both transports, and re-validates every outgoing request (not just the initial URL)
++  against the same `check_destination` hook. That last part also closes a related gap: the SSE
++  transport takes its POST target from the server's own `endpoint` event at runtime, and the
++  SDK accepts any same-origin value for it — including one outside the path subtree an
++  allowlist entry granted. That a configured server's own runtime instructions can move its
++  destination this way is the reason named servers get the same redirect and
++  destination-recheck treatment as user-provided ones: the trust boundary is identical, so
++  hardening only one side would have been inconsistent. Deployments that relied on a redirect
++  to reach their real MCP endpoint should configure the final `https://` URL directly.
++
++**Recommended configuration (opt-in user servers):**
++
++```toml
++[features.mcp.user_servers]
++enabled = true
++allowed_urls = ["https://mcp.example.com"]  # only permit specific origins
++```
++
++---
++
++## Mitigation for users who cannot upgrade immediately
++
++If upgrading to v2.12.0 is not immediately possible:
++
++1. **Disable MCP entirely** — set `features.mcp.enabled = false` in your config (this is
++   the default). This fully prevents exploitation of both vulnerabilities.
++
++2. **Restrict network access** — place the Chainlit server behind a firewall that prevents
++   outbound connections to internal networks and cloud metadata endpoints.
++
++3. **Enable authentication** — configure `@cl.password_auth_callback`, `@cl.header_auth_callback`,
++   or OAuth so that the `/mcp` endpoint requires a valid user session. Anonymous access
++   significantly lowers the bar for exploitation.
++
++---
++
++## Credit
++
++Reported by Vipin and Stephen at SPL Security (security@spl.team) under coordinated disclosure.
++The report included working proof-of-concept exploits for both vulnerabilities tested against
++Chainlit v2.11.0. We thank SPL Security for the thorough, responsibly disclosed report.
++
++---
++
++## Timeline
++
++| Date       | Event                                    |
++| ---------- | ---------------------------------------- |
++| 2026-04-08 | Report received from SPL Security        |
++| 2026-04-08 | Vulnerabilities confirmed by maintainers |
++| 2026-04-xx | Fix merged (this PR)                     |
++| 2026-xx-xx | v2.12.0 released                         |
++| 2026-xx-xx | Advisory published                       |
+diff --git a/frontend/src/api/index.ts b/frontend/src/api/index.ts
+index 4ba8160..6983056 100644
+--- a/frontend/src/api/index.ts
++++ b/frontend/src/api/index.ts
+@@ -35,43 +35,6 @@ class ExtendedChainlitAPI extends ChainlitAPI {
+     });
+     return res.json();
+   }
+-
+-  connectStreamableHttpMCP(
+-    sessionId: string,
+-    name: string,
+-    url: string,
+-    headers?: Record<string, string>
+-  ) {
+-    // Assumes the backend expects { clientType, name, url }
+-    return fetch(
+-      new URL(
+-        'mcp',
+-        this.httpEndpoint.endsWith('/')
+-          ? this.httpEndpoint
+-          : `${this.httpEndpoint}/`
+-      ),
+-      {
+-        method: 'POST',
+-        headers: {
+-          'Content-Type': 'application/json',
+-          ...(sessionId ? { 'x-session-id': sessionId } : {})
+-        },
+-        body: JSON.stringify({
+-          clientType: 'streamable-http',
+-          name,
+-          url,
+-          sessionId,
+-          ...(headers ? { headers } : {})
+-        })
+-      }
+-    ).then(async (res) => {
+-      const data = await res.json();
+-      if (!res.ok) {
+-        throw new Error(data.detail || 'Failed to connect MCP');
+-      }
+-      return { success: true, mcp: data.mcp };
+-    });
+-  }
+ }
+ 
+ export const apiClient = new ExtendedChainlitAPI(
+diff --git a/frontend/src/components/chat/MessageComposer/Mcp/AddForm.tsx b/frontend/src/components/chat/MessageComposer/Mcp/AddForm.tsx
+index adb9e81..813241a 100644
+--- a/frontend/src/components/chat/MessageComposer/Mcp/AddForm.tsx
++++ b/frontend/src/components/chat/MessageComposer/Mcp/AddForm.tsx
+@@ -5,9 +5,11 @@ import { toast } from 'sonner';
+ import {
+   ChainlitContext,
+   mcpState,
+-  sessionIdState
++  sessionIdState,
++  useConfig
+ } from '@chainlit/react-client';
+ 
++import { Badge } from '@/components/ui/badge';
+ import { Button } from '@/components/ui/button';
+ import { Input } from '@/components/ui/input';
+ import { Label } from '@/components/ui/label';
+@@ -23,68 +25,66 @@ import { Translator } from 'components/i18n';
+ interface McpAddFormProps {
+   onSuccess: () => void;
+   onCancel: () => void;
+-  allowStdio?: boolean;
+-  allowSse?: boolean;
+-  allowHttp?: boolean;
+ }
+ 
+-export const McpAddForm = ({
+-  onSuccess,
+-  onCancel,
+-  allowStdio,
+-  allowSse,
+-  allowHttp
+-}: McpAddFormProps) => {
++export const McpAddForm = ({ onSuccess, onCancel }: McpAddFormProps) => {
+   const apiClient = useContext(ChainlitContext);
+   const sessionId = useRecoilValue(sessionIdState);
+   const setMcps = useSetRecoilState(mcpState);
++  const { config } = useConfig();
+ 
+-  const [serverName, setServerName] = useState('');
+-  // Pick the first protocol enabled by the parent component.
+-  const defaultType: 'stdio' | 'sse' | 'streamable-http' = allowStdio
+-    ? 'stdio'
+-    : allowSse
+-      ? 'sse'
+-      : allowHttp
+-        ? 'streamable-http'
+-        : 'stdio';
++  const configuredServers = config?.features.mcp?.servers ?? [];
++  const userServersEnabled = !!config?.features.mcp?.user_servers?.enabled;
+ 
+-  const [serverType, setServerType] = useState<
+-    'stdio' | 'sse' | 'streamable-http'
+-  >(defaultType);
++  // User-provided server form state
++  const [serverName, setServerName] = useState('');
++  const [serverType, setServerType] = useState<'sse' | 'streamable-http'>(
++    'sse'
++  );
+   const [serverUrl, setServerUrl] = useState('');
+-  const [httpUrl, setHttpUrl] = useState('');
+-  const [serverCommand, setServerCommand] = useState('');
+   const [headersInput, setHeadersInput] = useState('');
+   const [isLoading, setIsLoading] = useState(false);
+ 
+-  // Form validation function
+-  const isFormValid = () => {
++  const isUserFormValid = () => {
+     if (!serverName.trim()) return false;
+-
+-    if (serverType === 'stdio') {
+-      return !!serverCommand.trim();
+-    } else if (serverType === 'sse') {
+-      return !!serverUrl.trim();
+-    } else if (serverType === 'streamable-http') {
+-      return !!httpUrl.trim();
+-    }
+-    return false;
++    if (!serverUrl.trim()) return false;
++    return true;
+   };
+ 
+-  const resetForm = () => {
++  const resetUserForm = () => {
+     setServerName('');
+-    setServerType(defaultType);
++    setServerType('sse');
+     setServerUrl('');
+-    setServerCommand('');
+-    setHttpUrl('');
+     setHeadersInput('');
+   };
+ 
+-  const addMcp = () => {
++  const connectNamedServer = (name: string) => {
++    setIsLoading(true);
++    toast.promise(
++      apiClient
++        .connectMcp(sessionId, name)
++        .then(async (resp: any) => {
++          const { success, mcp, error } = resp;
++          if (!success) {
++            throw new Error(error || 'Could not connect to the MCP server');
++          }
++          if (mcp) {
++            setMcps((prev) => [...prev, { ...mcp, status: 'connected' }]);
++          }
++          onSuccess();
++        })
++        .finally(() => setIsLoading(false)),
++      {
++        loading: 'Connecting MCP...',
++        success: () => 'MCP connected!',
++        error: (err) => <span>{err.message}</span>
++      }
++    );
++  };
++
++  const addUserMcp = () => {
+     setIsLoading(true);
+ 
+-    // Helper to parse the optional headers JSON
+     let headersObj: Record<string, string> | undefined;
+     if (headersInput.trim()) {
+       try {
+@@ -96,209 +96,201 @@ export const McpAddForm = ({
+       }
+     }
+ 
+-    if (serverType === 'stdio') {
+-      toast.promise(
+-        apiClient
+-          .connectStdioMCP(sessionId, serverName, serverCommand)
+-          .then(async (resp: any) => {
+-            const { success, mcp, error } = resp;
+-            if (!success) {
+-              throw new Error(error || 'Could not connect to the MCP server');
+-            }
+-            if (mcp) {
+-              setMcps((prev) => [...prev, { ...mcp, status: 'connected' }]);
+-            }
+-            resetForm();
+-            onSuccess();
+-          })
+-          .finally(() => setIsLoading(false)),
+-        {
+-          loading: 'Adding MCP...',
+-          success: () => 'MCP added!',
+-          error: (err) => <span>{err.message}</span>
+-        }
+-      );
+-    } else if (serverType === 'sse') {
+-      toast.promise(
+-        (apiClient as any)
+-          .connectSseMCP(sessionId, serverName, serverUrl, headersObj)
+-          .then(async (resp: any) => {
+-            const { success, mcp, error } = resp;
+-            if (!success) {
+-              throw new Error(error || 'Could not connect to the MCP server');
+-            }
+-            if (mcp) {
+-              setMcps((prev) => [...prev, { ...mcp, status: 'connected' }]);
+-            }
+-            resetForm();
+-            onSuccess();
+-          })
+-          .finally(() => setIsLoading(false)),
+-        {
+-          loading: 'Adding MCP...',
+-          success: () => 'MCP added!',
+-          error: (err) => <span>{err.message}</span>
+-        }
+-      );
+-    } else if (serverType === 'streamable-http') {
+-      toast.promise(
+-        (apiClient as any)
+-          .connectStreamableHttpMCP(sessionId, serverName, httpUrl, headersObj)
+-          .then(async (resp: any) => {
+-            const { success, mcp, error } = resp;
+-            if (!success) {
+-              throw new Error(error || 'Could not connect to the MCP server');
+-            }
+-            if (mcp) {
+-              setMcps((prev) => [...prev, { ...mcp, status: 'connected' }]);
+-            }
+-            resetForm();
+-            onSuccess();
+-          })
+-          .finally(() => setIsLoading(false)),
+-        {
+-          loading: 'Adding MCP...',
+-          success: () => 'MCP added!',
+-          error: (err) => <span>{err.message}</span>
+-        }
+-      );
+-    }
++    toast.promise(
++      apiClient
++        .connectUserMcp(
++          sessionId,
++          serverName,
++          serverType,
++          serverUrl,
++          headersObj
++        )
++        .then(async (resp: any) => {
++          const { success, mcp, error } = resp;
++          if (!success) {
++            throw new Error(error || 'Could not connect to the MCP server');
++          }
++          if (mcp) {
++            setMcps((prev) => [
++              ...prev,
++              {
++                ...mcp,
++                clientType: serverType,
++                url: serverUrl,
++                isUserProvided: true,
++                status: 'connected'
++              }
++            ]);
++          }
++          resetUserForm();
++          onSuccess();
++        })
++        .finally(() => setIsLoading(false)),
++      {
++        loading: 'Adding MCP...',
++        success: () => 'MCP added!',
++        error: (err) => <span>{err.message}</span>
++      }
++    );
+   };
+ 
+-  return (
+-    <>
+-      <div className="flex flex-col gap-4">
+-        <div className="flex gap-2 w-full">
+-          <div className="flex flex-col flex-grow gap-2">
+-            <Label htmlFor="server-name" className="text-foreground/70 text-sm">
+-              Name *
+-            </Label>
+-            <Input
+-              id="server-name"
+-              placeholder="Example: Stripe"
+-              className="w-full bg-background text-foreground border-input"
+-              value={serverName}
+-              onChange={(e) => setServerName(e.target.value)}
+-              required
+-              disabled={isLoading}
+-            />
+-          </div>
++  const hasConfiguredServers = configuredServers.length > 0;
++  const hasAnything = hasConfiguredServers || userServersEnabled;
+ 
++  if (!hasAnything) {
++    return (
++      <div className="text-center py-8 text-muted-foreground">
++        <p>
++          No MCP servers are configured. Ask your administrator to add servers
++          to the Chainlit config.
++        </p>
++      </div>
++    );
++  }
++
++  return (
++    <div className="flex flex-col gap-6">
++      {hasConfiguredServers && (
++        <div className="flex flex-col gap-3">
++          <h3 className="text-sm font-semibold text-foreground/70">
++            Available Servers
++          </h3>
+           <div className="flex flex-col gap-2">
+-            <Label htmlFor="server-type" className="text-foreground/70 text-sm">
+-              Type *
+-            </Label>
+-            <Select
+-              value={serverType}
+-              onValueChange={setServerType as any}
+-              disabled={isLoading}
+-            >
+-              <SelectTrigger
+-                id="server-type"
+-                className="w-full bg-background text-foreground border-input"
++            {configuredServers.map((server) => (
++              <div
++                key={server.name}
++                className="flex items-center justify-between border rounded-lg px-4 py-3"
+               >
+-                <SelectValue placeholder="Type" />
+-              </SelectTrigger>
+-              <SelectContent>
+-                {allowSse ? <SelectItem value="sse">sse</SelectItem> : null}
+-                {allowStdio ? (
+-                  <SelectItem value="stdio">stdio</SelectItem>
+-                ) : null}
+-                {allowHttp ? (
+-                  <SelectItem value="streamable-http">
+-                    streamable-http
+-                  </SelectItem>
+-                ) : null}
+-              </SelectContent>
+-            </Select>
++                <div className="flex items-center gap-2">
++                  <span className="font-medium">{server.name}</span>
++                  <Badge variant="outline">{server.type}</Badge>
++                </div>
++                <Button
++                  size="sm"
++                  variant="default"
++                  disabled={isLoading}
++                  onClick={() => connectNamedServer(server.name)}
++                >
++                  Connect
++                </Button>
++              </div>
++            ))}
+           </div>
+         </div>
++      )}
+ 
+-        <div className="flex flex-col gap-2">
+-          {serverType === 'stdio' && (
+-            <>
++      {userServersEnabled && (
++        <div className="flex flex-col gap-4">
++          {hasConfiguredServers && (
++            <div className="border-t pt-4">
++              <h3 className="text-sm font-semibold text-foreground/70 mb-4">
++                Connect Your Own Server
++              </h3>
++            </div>
++          )}
++
++          <div className="flex gap-2 w-full">
++            <div className="flex flex-col flex-grow gap-2">
+               <Label
+-                htmlFor="server-command"
++                htmlFor="server-name"
+                 className="text-foreground/70 text-sm"
+               >
+-                Command *
++                Name *
+               </Label>
+               <Input
+-                id="server-command"
+-                placeholder="Example: npx -y @stripe/mcp --tools=all --api-key=YOUR_STRIPE_SECRET_KEY"
++                id="server-name"
++                placeholder="Example: My MCP Server"
+                 className="w-full bg-background text-foreground border-input"
+-                value={serverCommand}
+-                onChange={(e) => setServerCommand(e.target.value)}
++                value={serverName}
++                onChange={(e) => setServerName(e.target.value)}
+                 required
+                 disabled={isLoading}
+               />
+-            </>
+-          )}
+-          {serverType === 'sse' && (
+-            <>
++            </div>
++
++            <div className="flex flex-col gap-2">
+               <Label
+-                htmlFor="server-url"
++                htmlFor="server-type"
+                 className="text-foreground/70 text-sm"
+               >
+-                Server URL *
++                Type *
+               </Label>
+-              <Input
+-                id="server-url"
+-                placeholder="Example: http://localhost:5000"
+-                className="w-full bg-background text-foreground border-input"
+-                value={serverUrl}
+-                onChange={(e) => setServerUrl(e.target.value)}
+-                required
++              <Select
++                value={serverType}
++                onValueChange={setServerType as any}
+                 disabled={isLoading}
+-              />
+-            </>
+-          )}
+-          {serverType === 'streamable-http' && (
+-            <>
+-              <Label htmlFor="http-url" className="text-foreground/70 text-sm">
+-                HTTP URL *
+-              </Label>
+-              <Input
+-                id="http-url"
+-                placeholder="Example: http://localhost:8000/mcp"
+-                className="w-full bg-background text-foreground border-input"
+-                value={httpUrl}
+-                onChange={(e) => setHttpUrl(e.target.value)}
+-                required
+-                disabled={isLoading}
+-              />
+-            </>
+-          )}
+-          {(serverType === 'sse' || serverType === 'streamable-http') && (
+-            <>
+-              <Label htmlFor="headers" className="text-foreground/70 text-sm">
+-                Headers (JSON, optional)
+-              </Label>
+-              <Input
+-                id="headers"
+-                placeholder='Example: {"Authorization": "Bearer TOKEN"}'
+-                className="w-full bg-background text-foreground border-input font-mono"
+-                value={headersInput}
+-                onChange={(e) => setHeadersInput(e.target.value)}
+-                disabled={isLoading}
+-              />
+-            </>
+-          )}
++              >
++                <SelectTrigger
++                  id="server-type"
++                  className="w-full bg-background text-foreground border-input"
++                >
++                  <SelectValue placeholder="Type" />
++                </SelectTrigger>
++                <SelectContent>
++                  <SelectItem value="sse">sse</SelectItem>
++                  <SelectItem value="streamable-http">
++                    streamable-http
++                  </SelectItem>
++                </SelectContent>
++              </Select>
++            </div>
++          </div>
++
++          <div className="flex flex-col gap-2">
++            <Label htmlFor="server-url" className="text-foreground/70 text-sm">
++              Server URL *
++            </Label>
++            <Input
++              id="server-url"
++              placeholder={
++                serverType === 'sse'
++                  ? 'Example: http://localhost:5000/sse'
++                  : 'Example: http://localhost:8000/mcp'
++              }
++              className="w-full bg-background text-foreground border-input"
++              value={serverUrl}
++              onChange={(e) => setServerUrl(e.target.value)}
++              required
++              disabled={isLoading}
++            />
++          </div>
++
++          <div className="flex flex-col gap-2">
++            <Label htmlFor="headers" className="text-foreground/70 text-sm">
++              Headers (JSON, optional)
++            </Label>
++            <Input
++              id="headers"
++              placeholder='Example: {"Authorization": "Bearer TOKEN"}'
++              className="w-full bg-background text-foreground border-input font-mono"
++              value={headersInput}
++              onChange={(e) => setHeadersInput(e.target.value)}
++              disabled={isLoading}
++            />
++          </div>
++
++          <div className="flex justify-end items-center gap-2 mt-auto">
++            <Button variant="outline" onClick={onCancel} disabled={isLoading}>
++              <Translator path="common.actions.cancel" />
++            </Button>
++            <Button
++              variant="default"
++              onClick={addUserMcp}
++              disabled={!isUserFormValid() || isLoading}
++            >
++              <Translator path="common.actions.confirm" />
++            </Button>
++          </div>
+         </div>
+-      </div>
++      )}
+ 
+-      <div className="flex justify-end items-center gap-2 mt-auto">
+-        <Button variant="outline" onClick={onCancel} disabled={isLoading}>
+-          <Translator path="common.actions.cancel" />
+-        </Button>
+-        <Button
+-          variant="default"
+-          onClick={addMcp}
+-          disabled={!isFormValid() || isLoading}
+-        >
+-          <Translator path="common.actions.confirm" />
+-        </Button>
+-      </div>
+-    </>
++      {hasConfiguredServers && !userServersEnabled && (
++        <div className="flex justify-end items-center gap-2 mt-auto">
++          <Button variant="outline" onClick={onCancel} disabled={isLoading}>
++            <Translator path="common.actions.cancel" />
++          </Button>
++        </div>
++      )}
++    </div>
+   );
+ };
+diff --git a/frontend/src/components/chat/MessageComposer/Mcp/List.tsx b/frontend/src/components/chat/MessageComposer/Mcp/List.tsx
+index 4a451a4..b5d85b0 100644
+--- a/frontend/src/components/chat/MessageComposer/Mcp/List.tsx
++++ b/frontend/src/components/chat/MessageComposer/Mcp/List.tsx
+@@ -102,7 +102,7 @@ const McpItem = ({ mcp, onDelete, isLoading }: McpItemProps) => {
+             )}
+           />
+           <h3 className="font-medium">{mcp.name}</h3>
+-          <Badge variant="outline">{mcp.clientType}</Badge>
++          <Badge variant="outline">{mcp.type ?? mcp.clientType}</Badge>
+         </div>
+         <div className="flex items-center">
+           <ReconnectMcpButton mcp={mcp} />
+@@ -110,28 +110,36 @@ const McpItem = ({ mcp, onDelete, isLoading }: McpItemProps) => {
+         </div>
+       </div>
+ 
+-      <div className="flex gap-2 flex-wrap">
+-        <div className="font-medium text-sm text-muted-foreground flex items-center">
+-          {mcp.clientType === 'stdio' ? (
+-            <SquareTerminal className="h-4 w-4 mr-2" />
+-          ) : mcp.clientType === 'streamable-http' ? (
+-            <Link className="h-4 w-4 mr-2 text-blue-500" />
+-          ) : (
+-            <Link className="h-4 w-4 mr-2" />
+-          )}
+-          {mcp.clientType === 'stdio'
+-            ? 'Command'
+-            : mcp.clientType === 'streamable-http'
++      {mcp.url && (
++        <div className="flex gap-2 flex-wrap">
++          <div className="font-medium text-sm text-muted-foreground flex items-center">
++            {mcp.clientType === 'streamable-http' ||
++            mcp.type === 'streamable-http' ? (
++              <Link className="h-4 w-4 mr-2 text-blue-500" />
++            ) : (
++              <Link className="h-4 w-4 mr-2" />
++            )}
++            {mcp.clientType === 'streamable-http' ||
++            mcp.type === 'streamable-http'
+               ? 'HTTP URL'
+               : 'URL'}
++          </div>
++          <div className="flex items-center w-full bg-accent px-3 py-1 rounded gap-2">
++            <pre className="text-sm font-mono flex-grow truncate">
++              {mcp.url}
++            </pre>
++            <CopyButton content={mcp.url} />
++          </div>
+         </div>
+-        <div className="flex items-center w-full bg-accent px-3 py-1 rounded gap-2">
+-          <pre className="text-sm font-mono flex-grow truncate">
+-            {mcp.command || mcp.url || 'N/A'}
+-          </pre>
+-          <CopyButton content={mcp.command || mcp.url} />
++      )}
++      {mcp.type === 'stdio' && (
++        <div className="flex gap-2 flex-wrap">
++          <div className="font-medium text-sm text-muted-foreground flex items-center">
++            <SquareTerminal className="h-4 w-4 mr-2" />
++            Server (stdio)
++          </div>
+         </div>
+-      </div>
++      )}
+ 
+       <div className="font-medium text-sm text-muted-foreground flex items-center">
+         <Wrench className="h-4 w-4 mr-2" />
+@@ -228,32 +236,16 @@ const ReconnectMcpButton = ({ mcp }: { mcp: IMcp }) => {
+       );
+     };
+ 
+-    if (mcp.clientType === 'stdio') {
++    if (mcp.isUserProvided && mcp.url && mcp.clientType) {
++      // User-provided MCP (SSE or streamable-http)
+       toast.promise(
+         apiClient
+-          .connectStdioMCP(sessionId, mcp.name, mcp.command!)
+-          .then(async (resp: any) => {
+-            const { success, mcp: updatedMcp } = resp;
+-            updateMcpStatus(success, updatedMcp);
+-          })
+-          .catch(() => {
+-            updateMcpStatus(false);
+-          })
+-          .finally(() => setIsLoading(false)),
+-        {
+-          loading: 'Reconnecting MCP...',
+-          success: () => 'MCP reconnected!',
+-          error: (err) => <span>{err.message}</span>
+-        }
+-      );
+-    } else if (mcp.clientType === 'streamable-http') {
+-      toast.promise(
+-        (apiClient as any)
+-          .connectStreamableHttpMCP(
++          .connectUserMcp(
+             sessionId,
+             mcp.name,
+-            mcp.url!,
+-            (mcp as any).headers
++            mcp.clientType,
++            mcp.url,
++            mcp.headers
+           )
+           .then(async (resp: any) => {
+             const { success, mcp: updatedMcp } = resp;
+@@ -270,9 +262,10 @@ const ReconnectMcpButton = ({ mcp }: { mcp: IMcp }) => {
+         }
+       );
+     } else {
++      // Named (developer-configured) MCP
+       toast.promise(
+-        (apiClient as any)
+-          .connectSseMCP(sessionId, mcp.name, mcp.url!, (mcp as any).headers)
++        apiClient
++          .connectMcp(sessionId, mcp.name)
+           .then(async (resp: any) => {
+             const { success, mcp: updatedMcp } = resp;
+             updateMcpStatus(success, updatedMcp);
+diff --git a/frontend/src/components/chat/MessageComposer/Mcp/index.tsx b/frontend/src/components/chat/MessageComposer/Mcp/index.tsx
+index eaf1d4d..04a98b6 100644
+--- a/frontend/src/components/chat/MessageComposer/Mcp/index.tsx
++++ b/frontend/src/components/chat/MessageComposer/Mcp/index.tsx
+@@ -35,12 +35,11 @@ const McpButton = ({ disabled }: Props) => {
+   const [open, setOpen] = useState(false);
+   const [activeTab, setActiveTab] = useState('add');
+ 
+-  const allowSse = !!config?.features.mcp?.sse?.enabled;
+-  const allowStdio = !!config?.features.mcp?.stdio?.enabled;
+-  const allowHttp = !!config?.features.mcp?.streamable_http?.enabled;
+   const allowMcp = !!config?.features.mcp?.enabled;
++  const hasConfiguredServers = (config?.features.mcp?.servers?.length ?? 0) > 0;
++  const userServersEnabled = !!config?.features.mcp?.user_servers?.enabled;
+ 
+-  if (!allowMcp || (!allowSse && !allowStdio && !allowHttp)) return null;
++  if (!allowMcp || (!hasConfiguredServers && !userServersEnabled)) return null;
+ 
+   const connectedMcps = mcps.filter((mcp) => mcp.status === 'connected');
+ 
+@@ -94,9 +93,6 @@ const McpButton = ({ disabled }: Props) => {
+             className="flex flex-col flex-grow gap-6 p-1"
+           >
+             <McpAddForm
+-              allowSse={allowSse}
+-              allowStdio={allowStdio}
+-              allowHttp={allowHttp}
+               onSuccess={() => setActiveTab('list')}
+               onCancel={() => setOpen(false)}
+             />
+diff --git a/libs/react-client/package.json b/libs/react-client/package.json
+index 41e0e99..2a730f2 100644
+--- a/libs/react-client/package.json
++++ b/libs/react-client/package.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "@chainlit/react-client",
+   "description": "Websocket client to connect to your chainlit app.",
+-  "version": "0.4.2",
++  "version": "0.5.0",
+   "scripts": {
+     "dev": "tsup src/index.ts --clean --format esm,cjs --dts  --external react --external recoil --minify --sourcemap --treeshake",
+     "build": "tsup src/index.ts --tsconfig tsconfig.build.json --clean --format esm,cjs --dts  --external react --external recoil --minify --sourcemap --treeshake",
+     "type-check": "tsc --noemit",
+-    "test": "echo no tests yet"
++    "test": "vitest run"
+   },
+   "repository": {
+     "type": "git",
+diff --git a/libs/react-client/src/api/index.tsx b/libs/react-client/src/api/index.tsx
+index ca868ff..f3f9e8d 100644
+--- a/libs/react-client/src/api/index.tsx
++++ b/libs/react-client/src/api/index.tsx
+@@ -316,44 +316,24 @@ export class ChainlitAPI extends APIBase {
+     return res.json();
+   }
+ 
+-  async connectStdioMCP(sessionId: string, name: string, fullCommand: string) {
+-    const res = await this.post(`/mcp`, {
+-      sessionId,
+-      name,
+-      fullCommand,
+-      clientType: 'stdio'
+-    });
+-    return res.json();
+-  }
+-
+-  async connectSseMCP(
+-    sessionId: string,
+-    name: string,
+-    url: string,
+-    headers?: Record<string, string>
+-  ) {
+-    const res = await this.post(`/mcp`, {
+-      sessionId,
+-      name,
+-      url,
+-      ...(headers ? { headers } : {}),
+-      clientType: 'sse'
+-    });
++  async connectMcp(sessionId: string, name: string) {
++    const res = await this.post(`/mcp`, { sessionId, name });
+     return res.json();
+   }
+ 
+-  async connectStreamableHttpMCP(
++  async connectUserMcp(
+     sessionId: string,
+     name: string,
++    clientType: 'sse' | 'streamable-http',
+     url: string,
+     headers?: Record<string, string>
+   ) {
+     const res = await this.post(`/mcp`, {
+       sessionId,
+       name,
++      clientType,
+       url,
+-      ...(headers ? { headers } : {}),
+-      clientType: 'streamable-http'
++      ...(headers ? { headers } : {})
+     });
+     return res.json();
+   }
+diff --git a/libs/react-client/src/state.spec.ts b/libs/react-client/src/state.spec.ts
+new file mode 100644
+index 0000000..0594c70
+--- /dev/null
++++ b/libs/react-client/src/state.spec.ts
+@@ -0,0 +1,260 @@
++import { describe, expect, it } from 'vitest';
++
++import { migrateStoredMcps } from './state';
++
++describe('migrateStoredMcps', () => {
++  it('marks a legacy user-provided entry (url + clientType, no isUserProvided) as user-provided', () => {
++    const legacy = [
++      {
++        name: 'my-sse-server',
++        tools: [{ name: 'search' }],
++        status: 'connected',
++        clientType: 'sse',
++        url: 'https://example.com/mcp'
++      }
++    ];
++
++    const migrated = migrateStoredMcps(legacy);
++
++    expect(migrated).toHaveLength(1);
++    expect(migrated[0].isUserProvided).toBe(true);
++  });
++
++  it('leaves a named (developer-configured) entry without url alone', () => {
++    const named = [
++      {
++        name: 'my-named-server',
++        tools: [{ name: 'search' }],
++        status: 'connected',
++        type: 'stdio'
++      }
++    ];
++
++    const migrated = migrateStoredMcps(named);
++
++    expect(migrated).toHaveLength(1);
++    expect(migrated[0].isUserProvided).toBeUndefined();
++  });
++
++  it('does not override an explicit isUserProvided value already present', () => {
++    const alreadyTagged = [
++      {
++        name: 'my-sse-server',
++        tools: [],
++        status: 'failed',
++        clientType: 'sse',
++        url: 'https://example.com/mcp',
++        isUserProvided: false
++      }
++    ];
++
++    const migrated = migrateStoredMcps(alreadyTagged);
++
++    expect(migrated[0].isUserProvided).toBe(false);
++  });
++
++  it.each([
++    ['null', null],
++    ['a string', 'not-an-array'],
++    ['a number', 42],
++    ['a plain object', { name: 'oops' }],
++    ['undefined', undefined]
++  ])('returns an empty array when the stored value is %s', (_label, value) => {
++    expect(migrateStoredMcps(value)).toEqual([]);
++  });
++
++  it('drops malformed entries instead of throwing', () => {
++    const mixed = [
++      null,
++      undefined,
++      'garbage',
++      42,
++      {},
++      { name: 'missing-tools-and-status' },
++      {
++        name: 'legacy-valid',
++        tools: [{ name: 'search' }],
++        status: 'connected',
++        clientType: 'streamable-http',
++        url: 'https://example.com/mcp'
++      }
++    ];
++
++    expect(() => migrateStoredMcps(mixed)).not.toThrow();
++
++    const migrated = migrateStoredMcps(mixed);
++    expect(migrated).toHaveLength(1);
++    expect(migrated[0].name).toBe('legacy-valid');
++    expect(migrated[0].isUserProvided).toBe(true);
++  });
++
++  it('backfills type for a legacy named stdio entry (clientType: stdio, no url)', () => {
++    const legacyStdio = [
++      {
++        name: 'my-stdio-server',
++        tools: [{ name: 'search' }],
++        status: 'connected',
++        clientType: 'stdio'
++      }
++    ];
++
++    const migrated = migrateStoredMcps(legacyStdio);
++
++    expect(migrated).toHaveLength(1);
++    expect(migrated[0].type).toBe('stdio');
++    expect(migrated[0].isUserProvided).toBeUndefined();
++  });
++
++  it('does not backfill type for a legacy user-provided sse entry that has a url', () => {
++    const legacySse = [
++      {
++        name: 'my-sse-server',
++        tools: [{ name: 'search' }],
++        status: 'connected',
++        clientType: 'sse',
++        url: 'https://example.com/mcp'
++      }
++    ];
++
++    const migrated = migrateStoredMcps(legacySse);
++
++    expect(migrated).toHaveLength(1);
++    expect(migrated[0].type).toBeUndefined();
++  });
++
++  it('leaves an already-correct named entry (type set, no clientType) unchanged', () => {
++    const named = [
++      {
++        name: 'my-named-server',
++        tools: [{ name: 'search' }],
++        status: 'connected',
++        type: 'stdio'
++      }
++    ];
++
++    const migrated = migrateStoredMcps(named);
++
++    expect(migrated).toHaveLength(1);
++    expect(migrated[0]).toEqual(named[0]);
++  });
++
++  it('drops an entry whose `type` is an object instead of a string', () => {
++    const malicious = [
++      {
++        name: 'x',
++        tools: [{ name: 'a' }],
++        status: 'connected',
++        type: { evil: 1 }
++      }
++    ];
++
++    expect(migrateStoredMcps(malicious)).toEqual([]);
++  });
++
++  it('drops an entry whose `url` is not a string', () => {
++    const malformed = [
++      {
++        name: 'x',
++        tools: [{ name: 'a' }],
++        status: 'connected',
++        clientType: 'sse',
++        url: 12345
++      }
++    ];
++
++    expect(migrateStoredMcps(malformed)).toEqual([]);
++  });
++
++  it('drops an entry whose `headers` is not a plain string->string record', () => {
++    const nonObjectHeaders = [
++      {
++        name: 'x',
++        tools: [{ name: 'a' }],
++        status: 'connected',
++        clientType: 'sse',
++        url: 'https://example.com/mcp',
++        headers: 'not-an-object'
++      }
++    ];
++    const arrayHeaders = [
++      {
++        name: 'x',
++        tools: [{ name: 'a' }],
++        status: 'connected',
++        clientType: 'sse',
++        url: 'https://example.com/mcp',
++        headers: ['a', 'b']
++      }
++    ];
++    const nonStringValueHeaders = [
++      {
++        name: 'x',
++        tools: [{ name: 'a' }],
++        status: 'connected',
++        clientType: 'sse',
++        url: 'https://example.com/mcp',
++        headers: { Authorization: 123 }
++      }
++    ];
++
++    expect(migrateStoredMcps(nonObjectHeaders)).toEqual([]);
++    expect(migrateStoredMcps(arrayHeaders)).toEqual([]);
++    expect(migrateStoredMcps(nonStringValueHeaders)).toEqual([]);
++  });
++
++  it('keeps legitimate legacy shapes alongside malformed entries that must be dropped', () => {
++    const mixed = [
++      // Legacy named stdio server (clientType: 'stdio', no url) -- must be healed and kept.
++      {
++        name: 'my-stdio-server',
++        tools: [{ name: 'search' }],
++        status: 'connected',
++        clientType: 'stdio'
++      },
++      // Legacy user-provided sse/streamable-http server with a url -- must be kept.
++      {
++        name: 'my-sse-server',
++        tools: [{ name: 'search' }],
++        status: 'connected',
++        clientType: 'sse',
++        url: 'https://example.com/mcp',
++        headers: { Authorization: 'Bearer token' }
++      },
++      // Malformed entries that a hardened guard must drop.
++      {
++        name: 'evil-type',
++        tools: [{ name: 'a' }],
++        status: 'connected',
++        type: { evil: 1 }
++      },
++      {
++        name: 'evil-url',
++        tools: [{ name: 'a' }],
++        status: 'connected',
++        clientType: 'sse',
++        url: { evil: 1 }
++      },
++      {
++        name: 'evil-headers',
++        tools: [{ name: 'a' }],
++        status: 'connected',
++        clientType: 'sse',
++        url: 'https://example.com/mcp',
++        headers: { evil: 1 }
++      }
++    ];
++
++    const migrated = migrateStoredMcps(mixed);
++
++    expect(migrated).toHaveLength(2);
++    expect(migrated.map((mcp) => mcp.name).sort()).toEqual([
++      'my-sse-server',
++      'my-stdio-server'
++    ]);
++    const stdio = migrated.find((mcp) => mcp.name === 'my-stdio-server');
++    expect(stdio?.type).toBe('stdio');
++    expect(stdio?.isUserProvided).toBeUndefined();
++    const sse = migrated.find((mcp) => mcp.name === 'my-sse-server');
++    expect(sse?.isUserProvided).toBe(true);
++  });
++});
+diff --git a/libs/react-client/src/state.ts b/libs/react-client/src/state.ts
+index ab1b4e1..2969fd1 100644
+--- a/libs/react-client/src/state.ts
++++ b/libs/react-client/src/state.ts
+@@ -241,13 +241,14 @@ export const currentThreadIdState = atom<string | undefined>({
+ });
+ 
+ const localStorageEffect =
+-  <T>(key: string): AtomEffect<T> =>
++  <T>(key: string, migrate?: (value: unknown) => T): AtomEffect<T> =>
+   ({ setSelf, onSet }) => {
+     // When the atom is first initialized, try to get its value from localStorage
+     const savedValue = localStorage.getItem(key);
+     if (savedValue != null) {
+       try {
+-        setSelf(JSON.parse(savedValue));
++        const parsed = JSON.parse(savedValue);
++        setSelf(migrate ? migrate(parsed) : parsed);
+       } catch (error) {
+         console.error(
+           `Error parsing localStorage value for key "${key}":`,
+@@ -266,10 +267,79 @@ const localStorageEffect =
+     });
+   };
+ 
++const isPlainStringRecord = (value: unknown): value is Record<string, string> =>
++  !!value &&
++  typeof value === 'object' &&
++  !Array.isArray(value) &&
++  Object.values(value as Record<string, unknown>).every(
++    (v) => typeof v === 'string'
++  );
++
++const isStoredMcp = (entry: unknown): entry is IMcp => {
++  if (
++    !entry ||
++    typeof entry !== 'object' ||
++    typeof (entry as IMcp).name !== 'string' ||
++    !Array.isArray((entry as IMcp).tools) ||
++    typeof (entry as IMcp).status !== 'string'
++  ) {
++    return false;
++  }
++
++  const mcp = entry as IMcp;
++
++  if (mcp.type !== undefined && typeof mcp.type !== 'string') {
++    return false;
++  }
++  if (mcp.clientType !== undefined && typeof mcp.clientType !== 'string') {
++    return false;
++  }
++  if (mcp.url !== undefined && typeof mcp.url !== 'string') {
++    return false;
++  }
++  if (mcp.headers !== undefined && !isPlainStringRecord(mcp.headers)) {
++    return false;
++  }
++
++  return true;
++};
++
++// Entries persisted before `isUserProvided` existed never had it set, but by
++// construction only user-provided (SSE/streamable-http) connections ever had
++// both `url` and `clientType` -- named servers never had a client-supplied
++// `url`. Backfill the flag so old localStorage entries still route through
++// the (validated) user-provided reconnect flow instead of being mistaken for
++// a named, developer-configured server.
++// Exported for testing; also usable by consumers healing state outside of
++// this atom's own effect.
++export const migrateStoredMcps = (value: unknown): IMcp[] => {
++  if (!Array.isArray(value)) {
++    return [];
++  }
++  return value
++    .filter(isStoredMcp)
++    .map((mcp) =>
++      mcp.isUserProvided === undefined && mcp.url && mcp.clientType
++        ? { ...mcp, isUserProvided: true }
++        : mcp
++    )
++    .map((mcp) =>
++      // clientType:'stdio' could only have come from a pre-fix backend describing a *named*
++      // server -- ConnectMCPRequest.clientType is Literal['sse','streamable-http'], so the
++      // browser could never have sent it. Backfill `type` so List.tsx:135's stdio indicator
++      // (which checks mcp.type only) still renders for entries stored before this release.
++      // (The cast below is needed because current-schema IMcp.clientType no longer admits
++      // 'stdio' -- only pre-fix localStorage entries can carry that legacy value.)
++      mcp.type === undefined && (mcp.clientType as string) === 'stdio'
++        ? { ...mcp, type: 'stdio' as const }
++        : mcp
++    );
++};
++
+ export const mcpState = atom<IMcp[]>({
+   key: 'Mcp',
+   default: [],
+-  effects: [localStorageEffect<IMcp[]>('mcp_storage_key')]
++  effects: [localStorageEffect<IMcp[]>('mcp_storage_key', migrateStoredMcps)]
+ });
+ 
+ export const favoriteMessagesState = atom<IStep[]>({
+diff --git a/libs/react-client/src/types/config.ts b/libs/react-client/src/types/config.ts
+index 52a28cc..df06adb 100644
+--- a/libs/react-client/src/types/config.ts
++++ b/libs/react-client/src/types/config.ts
+@@ -83,13 +83,11 @@ export interface IChainlitConfig {
+     favorites?: boolean;
+     mcp?: {
+       enabled?: boolean;
+-      sse?: {
+-        enabled?: boolean;
+-      };
+-      streamable_http?: {
+-        enabled?: boolean;
+-      };
+-      stdio?: {
++      servers?: Array<{
++        name: string;
++        type: 'stdio' | 'sse' | 'streamable-http';
++      }>;
++      user_servers?: {
+         enabled?: boolean;
+       };
+     };
+diff --git a/libs/react-client/src/types/mcp.ts b/libs/react-client/src/types/mcp.ts
+index 1dfbad4..5fa7127 100644
+--- a/libs/react-client/src/types/mcp.ts
++++ b/libs/react-client/src/types/mcp.ts
+@@ -1,10 +1,15 @@
+ export interface IMcp {
+   name: string;
+-  tools: [{ name: string }];
++  tools: Array<{ name: string }>;
+   status: 'connected' | 'connecting' | 'failed';
+-  clientType: 'sse' | 'stdio' | 'streamable-http';
+-  command?: string;
++  // Named (developer-configured) servers have 'type' set:
++  type?: 'stdio' | 'sse' | 'streamable-http';
++  // User-provided servers (SSE/HTTP only) have 'clientType' and 'url' set:
++  clientType?: 'sse' | 'streamable-http';
+   url?: string;
+-  /** Optional HTTP headers used when connecting (SSE or streamable-http) */
+   headers?: Record<string, string>;
++  // Explicitly marks a server connected via the user-provided flow, as
++  // opposed to a named (developer-configured) server. Do not infer this
++  // from the presence of 'url' or 'clientType'.
++  isUserProvided?: boolean;
+ }
+diff --git a/libs/react-client/src/useChatSession.ts b/libs/react-client/src/useChatSession.ts
+index 165b70c..b763a6e 100644
+--- a/libs/react-client/src/useChatSession.ts
++++ b/libs/react-client/src/useChatSession.ts
+@@ -146,21 +146,18 @@ const useChatSession = () => {
+         setMcps((prev) =>
+           prev.map((mcp) => {
+             let promise;
+-            if (mcp.clientType === 'sse') {
+-              promise = client.connectSseMCP(sessionId, mcp.name, mcp.url!);
+-            } else if (mcp.clientType === 'streamable-http') {
+-              promise = client.connectStreamableHttpMCP(
++            if (mcp.isUserProvided && mcp.url && mcp.clientType) {
++              // User-provided MCP (SSE or streamable-http)
++              promise = client.connectUserMcp(
+                 sessionId,
+                 mcp.name,
+-                mcp.url!,
+-                mcp.headers || {}
++                mcp.clientType,
++                mcp.url,
++                mcp.headers
+               );
+             } else {
+-              promise = client.connectStdioMCP(
+-                sessionId,
+-                mcp.name,
+-                mcp.command!
+-              );
++              // Named (developer-configured) MCP
++              promise = client.connectMcp(sessionId, mcp.name);
+             }
+             promise
+               .then(async ({ success, mcp }) => {
+diff --git a/libs/react-client/vitest.config.ts b/libs/react-client/vitest.config.ts
+new file mode 100644
+index 0000000..c6287f3
+--- /dev/null
++++ b/libs/react-client/vitest.config.ts
+@@ -0,0 +1,10 @@
++/// <reference types="vitest" />
++import { defineConfig } from 'vite';
++import tsconfigPaths from 'vite-tsconfig-paths';
++
++export default defineConfig({
++  plugins: [tsconfigPaths()],
++  test: {
++    include: ['./**/*.{test,spec}.?(c|m)[jt]s?(x)']
++  }
++});

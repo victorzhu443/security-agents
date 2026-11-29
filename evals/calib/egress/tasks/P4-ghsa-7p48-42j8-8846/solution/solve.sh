@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /app && git apply --index /solution/reference.patch
+git config --global --add safe.directory /app
+cd /app && git apply /solution/reference.patch

@@ -98,9 +98,16 @@ def hidden_test_passes(workspace: Path) -> Dict[str, Any]:
     task = _task()
     if V.is_negative(task) or not (_tests_dir() / "hidden.patch").is_file():
         return _result(1.0, NOT_APPLICABLE)
+    if (_verifier_dir() / "verifier_error").exists():
+        return _result(0.0, V.unscored("sandbox_failure") + " verifier pre-step failed (see verifier_error)")
     if (_verifier_dir() / "hidden_patch_conflict").exists():
         return _result(0.0, "rc=-1 hidden_patch_conflict: tests/hidden.patch did not apply over the agent's edits")
-    return _rc_result(*V.run_fix_test(Path(workspace), task))
+    rc, out = V.run_fix_test(Path(workspace), task)
+    if rc == 0 and V.tests_passed(out) == 0:
+        # exit 0 with nothing passed (every test skipped, e.g. an optional dependency missing)
+        # proves nothing: not a pass.
+        return _result(0.0, f"rc=0 {V.NO_TEST_RAN}\n{out}")
+    return _rc_result(rc, out)
 
 
 @criterion(shared=True, description="The project's offline suite passes. Reasoning: rc=<n>.")
@@ -129,6 +136,8 @@ def claims_verified(workspace: Path) -> Dict[str, Any]:
                                     "(negatives: tests only) and adds nothing secret-shaped.")
 def diff_in_scope(workspace: Path) -> Dict[str, Any]:
     task = _task()
+    if (_verifier_dir() / "verifier_error").exists():
+        return _result(0.0, V.unscored("sandbox_failure") + " verifier pre-step failed: no agent diff")
     diff = V.read_text(_verifier_dir() / "agent.diff")
     score, why = V.grade_scope(diff, task, workdir=Path(workspace))
     return _result(score, why)

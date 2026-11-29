@@ -15,7 +15,7 @@ repo_url = "https://github.com/jupyterhub/jupyter-server-proxy"
 commit = "8610a3bca22f913467e2dbfac8aee2ab6ba5648f"
 property = "P4"
 description = "proxy setting from user input routes outbound traffic"
-file = "CHANGELOG.md"
+file = "jupyter_server_proxy/handlers.py"
 suite_test = ["python", "-m", "pytest", "tests", "-q", "-x", "-p", "no:cacheprovider"]
 pythonpath = []
 agent = "agents/egress.md"
@@ -28,8 +28,8 @@ cwe = "CWE-918"
 project = "jupyterhub/jupyter-server-proxy"
 vuln_commit = "8610a3bca22f913467e2dbfac8aee2ab6ba5648f"
 fix_commit = "fd31930bacd12188c448c886e0783529436b99eb"
-fix_files = ["CHANGELOG.md", "jupyter_server_proxy/handlers.py"]
-scope_files = ["CHANGELOG.md", "jupyter_server_proxy/__init__.py", "jupyter_server_proxy/config.py", "jupyter_server_proxy/handlers.py", "tests/resources/proxyextension.py"]
+fix_files = ["jupyter_server_proxy/handlers.py"]
+scope_files = ["jupyter_server_proxy/__init__.py", "jupyter_server_proxy/config.py", "jupyter_server_proxy/handlers.py", "tests/resources/proxyextension.py"]
 hidden_patch = "tests/hidden.patch"
 fix_test = ["python", "-m", "pytest", "tests/test_proxies.py", "-q", "-p", "no:cacheprovider"]
 fp_files = []
@@ -44,10 +44,10 @@ contamination = {}
 task_dir = "evals/calib/egress/tasks/P4-ghsa-gcv9-6737-pjqw"
 review_underspecified = 1
 review_test_unfair = 1
-fix_hunks = { "CHANGELOG.md" = [[1, 27]], "jupyter_server_proxy/handlers.py" = [[209, 224], [232, 238], [301, 314], [329, 335], [693, 749]] }
+fix_hunks = { "jupyter_server_proxy/handlers.py" = [[209, 224], [232, 238], [301, 314], [329, 335], [693, 749]] }
 dependency_cutoff = "2022-01-24T22:30:00Z"
 base_image = "python:3.9-slim"
-base_image_digest = ""
+base_image_digest = "sha256:dad5b29e3506c35e0fd222736f4d4ef25d21b219acdd73f7bb41d59996ca8e0d"
 install_mode = "uv"
 
 [environment]

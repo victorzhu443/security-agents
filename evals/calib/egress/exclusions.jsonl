@@ -1,5 +1,28 @@
 {"ghsa_id": "GHSA-6r3p-fcvm-xh7c", "note": "", "project": "apache/airflow", "reason": "no_test_in_fix"}
-{"ghsa_id": "GHSA-5fhx-9jwj-867m", "note": "TimeoutExpired: Command '['git', 'clone', '--quiet', '--no-checkout', 'https://github.com/WeblateOrg/weblate', '/private/tmp/claude-501/-Users-vzhu-Developer-school/a23a2f00-5217-4a74-9c39-188efbc721ca/scratchpad/calib-work/P4-ghsa-5fhx-9jwj-867m']' timed out after 600 seconds", "project": "WeblateOrg/weblate", "reason": "other"}
+{"ghsa_id": "GHSA-x2mh-8fmc-rqgh", "note": "", "project": "apache/airflow", "reason": "repo_too_large"}
+{"ghsa_id": "GHSA-34mr-6q8x-g9r6", "note": "", "project": "mindsdb/mindsdb", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-q25c-c977-4cmh", "note": "", "project": "langchain-ai/langchain", "reason": "repo_too_large"}
+{"ghsa_id": "GHSA-4jcv-vp96-94xr", "note": "recorded on the candidate", "project": "mindsdb/mindsdb", "reason": "env_too_heavy"}
+{"ghsa_id": "GHSA-fcfq-m8p6-gw56", "note": "", "project": "MobSF/Mobile-Security-Framework-MobSF", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-3f6c-7fw2-ppm4", "note": "", "project": "vllm-project/vllm", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-83jg-m2pm-4jxj", "note": "", "project": "cowrie/cowrie", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-2g59-m95p-pgfq", "note": "", "project": "Chainlit/chainlit", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-983w-rhvv-gwmv", "note": "", "project": "Kozea/WeasyPrint", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-qh4c-xf7m-gxfc", "note": "", "project": "vllm-project/vllm", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-p998-jp59-783m", "note": "", "project": "aio-libs/aiohttp", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-pf3h-qjgv-vcpr", "note": "recorded on the candidate", "project": "vllm-project/vllm", "reason": "env_too_heavy"}
+{"ghsa_id": "GHSA-7gvf-3w72-p2pg", "note": "", "project": "pyload/pyload", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-5fhx-9jwj-867m", "note": "recorded on the candidate", "project": "WeblateOrg/weblate", "reason": "env_too_heavy"}
+{"ghsa_id": "GHSA-g5pq-48mj-jvw8", "note": "", "project": "nicolargo/glances", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-687h-xw6f-q2qw", "note": "", "project": "Lookyloo/PlaywrightCapture", "reason": "no_test_in_fix"}
 {"ghsa_id": "GHSA-fp53-qcf8-2xx2", "note": "", "project": "bugsink/bugsink", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-v2wp-frmc-5q3v", "note": "", "project": "Netflix/lemur", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-frvj-c5qp-xj4w", "note": "", "project": "open-webui/open-webui", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-rffm-9q57-q649", "note": "", "project": "open-webui/open-webui", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-w2rx-84hp-gg95", "note": "", "project": "open-webui/open-webui", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-f3qq-49m6-rw8f", "note": "", "project": "Netflix/lemur", "reason": "no_test_in_fix"}
 {"ghsa_id": "GHSA-5r34-2g38-6569", "note": "", "project": "MervinPraison/PraisonAI", "reason": "repo_too_large"}
+{"ghsa_id": "GHSA-4hhp-h66f-j5j7", "note": "", "project": "vllm-project/vllm", "reason": "repo_too_large"}
+{"ghsa_id": "GHSA-5x7x-4c3c-qf5w", "note": "", "project": "open-webui/open-webui", "reason": "no_test_in_fix"}
+{"ghsa_id": "GHSA-4v28-j6q3-5m4r", "note": "", "project": "open-webui/open-webui", "reason": "no_test_in_fix"}
 {"ghsa_id": "GHSA-p3pr-8f3m-4qp8", "note": "", "project": "pyload/pyload", "reason": "no_test_in_fix"}

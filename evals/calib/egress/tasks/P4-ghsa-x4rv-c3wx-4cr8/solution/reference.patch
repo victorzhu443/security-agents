@@ -1,5 +1,5 @@
 diff --git a/authlib/integrations/base_client/async_openid.py b/authlib/integrations/base_client/async_openid.py
-index cf1b0733..d6684587 100644
+index cf1b073..d668458 100644
 --- a/authlib/integrations/base_client/async_openid.py
 +++ b/authlib/integrations/base_client/async_openid.py
 @@ -83,9 +83,6 @@ class AsyncOpenIDMixin:
@@ -13,7 +13,7 @@ index cf1b0733..d6684587 100644
          return UserInfo(claims)
  
 diff --git a/authlib/integrations/base_client/sync_openid.py b/authlib/integrations/base_client/sync_openid.py
-index 675e0d6c..60535a0c 100644
+index 675e0d6..60535a0 100644
 --- a/authlib/integrations/base_client/sync_openid.py
 +++ b/authlib/integrations/base_client/sync_openid.py
 @@ -40,7 +40,11 @@ class OpenIDMixin:
@@ -41,7 +41,7 @@ index 675e0d6c..60535a0c 100644
          return UserInfo(claims)
  
 diff --git a/authlib/oauth2/rfc9101/authorization_server.py b/authlib/oauth2/rfc9101/authorization_server.py
-index 09c4f8c4..c294b45c 100644
+index 09c4f8c..c294b45 100644
 --- a/authlib/oauth2/rfc9101/authorization_server.py
 +++ b/authlib/oauth2/rfc9101/authorization_server.py
 @@ -31,11 +31,12 @@ class JWTAuthenticationRequest:
@@ -188,7 +188,7 @@ index 09c4f8c4..c294b45c 100644
          raise NotImplementedError()
  
 diff --git a/authlib/oidc/core/__init__.py b/authlib/oidc/core/__init__.py
-index 62649e02..c9c36147 100644
+index 62649e0..c9c3614 100644
 --- a/authlib/oidc/core/__init__.py
 +++ b/authlib/oidc/core/__init__.py
 @@ -6,6 +6,7 @@ OpenID Connect Core 1.0 Implementation.
@@ -209,7 +209,7 @@ index 62649e02..c9c36147 100644
      "CodeIDToken",
 diff --git a/authlib/oidc/core/authorization_request.py b/authlib/oidc/core/authorization_request.py
 new file mode 100644
-index 00000000..85aab0b1
+index 0000000..85aab0b
 --- /dev/null
 +++ b/authlib/oidc/core/authorization_request.py
 @@ -0,0 +1,39 @@
@@ -253,7 +253,7 @@ index 00000000..85aab0b1
 +        """
 +        return []
 diff --git a/docs/oauth2/client/web/django.rst b/docs/oauth2/client/web/django.rst
-index d10c861b..a0d7b9df 100644
+index d10c861..a0d7b9d 100644
 --- a/docs/oauth2/client/web/django.rst
 +++ b/docs/oauth2/client/web/django.rst
 @@ -112,6 +112,14 @@ automatically, we can get ``userinfo`` in the ``token``::
@@ -272,7 +272,7 @@ index d10c861b..a0d7b9df 100644
  -------------------
  
 diff --git a/docs/oauth2/client/web/flask.rst b/docs/oauth2/client/web/flask.rst
-index 837de053..ff8c402e 100644
+index 837de05..ff8c402 100644
 --- a/docs/oauth2/client/web/flask.rst
 +++ b/docs/oauth2/client/web/flask.rst
 @@ -187,6 +187,14 @@ automatically, we can get ``userinfo`` in the ``token``::
@@ -291,7 +291,7 @@ index 837de053..ff8c402e 100644
  -------------------
  
 diff --git a/docs/oauth2/client/web/starlette.rst b/docs/oauth2/client/web/starlette.rst
-index 356ef48a..304064fb 100644
+index 356ef48..304064f 100644
 --- a/docs/oauth2/client/web/starlette.rst
 +++ b/docs/oauth2/client/web/starlette.rst
 @@ -91,6 +91,14 @@ automatically, we can get ``userinfo`` in the ``token``::
@@ -310,7 +310,7 @@ index 356ef48a..304064fb 100644
  -------------------
  
 diff --git a/docs/oauth2/specs/oidc.rst b/docs/oauth2/specs/oidc.rst
-index dcaf9fa6..9d6ecd25 100644
+index dcaf9fa..9d6ecd2 100644
 --- a/docs/oauth2/specs/oidc.rst
 +++ b/docs/oauth2/specs/oidc.rst
 @@ -40,6 +40,58 @@ OpenID Endpoints
@@ -378,7 +378,7 @@ index dcaf9fa6..9d6ecd25 100644
      :members:
 -
 diff --git a/docs/oauth2/specs/rfc9101.rst b/docs/oauth2/specs/rfc9101.rst
-index a6db00b5..c0fcc3fe 100644
+index a6db00b..c0fcc3f 100644
 --- a/docs/oauth2/specs/rfc9101.rst
 +++ b/docs/oauth2/specs/rfc9101.rst
 @@ -19,6 +19,52 @@ Request objects are optional, unless it is enforced by clients with the
@@ -435,7 +435,7 @@ index a6db00b5..c0fcc3fe 100644
  -------------
  
 diff --git a/docs/upgrades/changelog.rst b/docs/upgrades/changelog.rst
-index d450a289..ea03b5a9 100644
+index d450a28..ea03b5a 100644
 --- a/docs/upgrades/changelog.rst
 +++ b/docs/upgrades/changelog.rst
 @@ -11,6 +11,23 @@ Version 1.x.x

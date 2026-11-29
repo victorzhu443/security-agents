@@ -1,0 +1,1302 @@
+diff --git a/backend/tests/test_config.py b/backend/tests/test_config.py
+index e2c19391..010bf6a4 100644
+--- a/backend/tests/test_config.py
++++ b/backend/tests/test_config.py
+@@ -111,6 +111,29 @@ class TestProcrastinateConninfo:
+         assert "sslrootcert=/path/to/ca.pem" in conninfo
+         assert "sslmode=verify-full" in conninfo
+ 
++    def test_override_includes_search_path(self):
++        # BUG-002: the override branch previously dropped the search_path
++        # option, so procrastinate could not resolve its unqualified objects on
++        # managed Postgres (DATABASE_URL_OVERRIDE) and the job queue broke. The
++        # override branch must mirror the default branch and pin the catalog
++        # schema. (Fails on main — the override conninfo had no search_path.)
++        s = _make_settings(database_url_override="postgresql://u:p@host:5432/db")
++        conninfo = s.procrastinate_conninfo
++        assert "options='-c search_path=catalog,public'" in conninfo
++
++    def test_override_preserves_caller_options(self):
++        # An operator can still pass extra libpq options via ?options=; our
++        # search_path is appended (and applied last so procrastinate's schema
++        # always wins) rather than discarding the caller's value.
++        s = _make_settings(
++            database_url_override=(
++                "postgresql://u:p@host/db?options=-c%20statement_timeout%3D5000"
++            )
++        )
++        conninfo = s.procrastinate_conninfo
++        assert "statement_timeout=5000" in conninfo
++        assert "search_path=catalog,public" in conninfo
++
+ 
+ class TestOgrConnectionString:
+     """Test ogr_connection_string property."""
+diff --git a/backend/tests/test_csp_sec020.py b/backend/tests/test_csp_sec020.py
+new file mode 100644
+index 00000000..35851919
+--- /dev/null
++++ b/backend/tests/test_csp_sec020.py
+@@ -0,0 +1,56 @@
++"""Regression tests for SEC-020: a real Content-Security-Policy backstops the
++JWT-in-localStorage exfil risk if a future XSS lands.
++
++On main the only CSP was `frame-ancestors 'self'` (no script-src/default-src), so
++an injected or inline script could run unrestricted and exfiltrate the access +
++refresh tokens from the geolens-auth localStorage key. These assert the SPA HTML
++now ships a script-src/default-src CSP and that the FOUC script is externalized
++(so no inline <script> exists for script-src 'self' to block). Fail on main.
++
++The CSP was verified live against the production build: the app, login, and the
++MapLibre map builder (external basemap tiles, web workers, inline styles) all
++render with zero CSP violations.
++"""
++
++import re
++
++from tests.repo_paths import repo_root
++
++ROOT = repo_root(__file__)
++NGINX_CONF = ROOT / "frontend" / "nginx.conf"
++INDEX_HTML = ROOT / "frontend" / "index.html"
++THEME_INIT = ROOT / "frontend" / "public" / "theme-init.js"
++
++_CSP_RE = re.compile(r'Content-Security-Policy\s+"([^"]+)"')
++
++
++def test_csp_has_script_and_default_src():
++    csps = _CSP_RE.findall(NGINX_CONF.read_text())
++    assert csps, (
++        "nginx.conf must set a Content-Security-Policy on HTML responses (SEC-020)"
++    )
++    for csp in csps:
++        assert "default-src 'self'" in csp, f"CSP missing default-src 'self': {csp}"
++        assert "script-src 'self'" in csp, f"CSP missing script-src 'self': {csp}"
++        assert "object-src 'none'" in csp, f"CSP missing object-src 'none': {csp}"
++        assert "base-uri 'self'" in csp, f"CSP missing base-uri 'self': {csp}"
++
++
++def test_main_app_csp_has_frame_ancestors():
++    # The main `location /` CSP must include frame-ancestors 'self'; the /m/ embed
++    # variant intentionally omits it so per-token cross-origin framing still works.
++    csps = _CSP_RE.findall(NGINX_CONF.read_text())
++    assert any("frame-ancestors 'self'" in c for c in csps), (
++        "the main-app CSP must include frame-ancestors 'self' (SEC-020)"
++    )
++
++
++def test_fouc_script_externalized():
++    html = INDEX_HTML.read_text()
++    # The FOUC logic must be referenced as an external file (script-src 'self'),
++    # and there must be no inline <script> body for the CSP to block.
++    assert "/theme-init.js" in html, "index.html must load /theme-init.js (SEC-020)"
++    assert not re.search(r"<script>\s*\S", html), (
++        "index.html must not contain an inline <script> block (SEC-020 / script-src 'self')"
++    )
++    assert THEME_INIT.exists(), "frontend/public/theme-init.js must exist"
+diff --git a/backend/tests/test_environment_posture_sec005.py b/backend/tests/test_environment_posture_sec005.py
+new file mode 100644
+index 00000000..795b585f
+--- /dev/null
++++ b/backend/tests/test_environment_posture_sec005.py
+@@ -0,0 +1,84 @@
++"""SEC-005: the deployment security posture (API docs exposure + Secure session
++cookie) is driven by the explicit ENVIRONMENT setting, decoupled from the
++LOG_JSON log-format flag.
++
++On main these behaviors were keyed directly off settings.log_json, so a
++production deploy that left LOG_JSON at its default served /docs publicly and
++emitted the OAuth session cookie without Secure, while a dev shipping JSON logs
++over HTTP had its cookie silently stripped.
++
++Settings() re-reads the environment at instantiation, so monkeypatching env vars
++and constructing a fresh cfg.Settings() exercises the property without reloading
++app.core.config (which would replace the singleton conftest points at the test
++DB). See test_phase_273_session_https_only.py for the same pattern.
++
++Every test here fails on main: Settings had no `is_production` property
++(AttributeError), and the decoupling assertions contradict the old log_json
++coupling.
++"""
++
++import pytest
++
++
++def _settings(monkeypatch, *, environment=None, log_json=None):
++    if environment is None:
++        monkeypatch.delenv("ENVIRONMENT", raising=False)
++    else:
++        monkeypatch.setenv("ENVIRONMENT", environment)
++    if log_json is None:
++        monkeypatch.delenv("LOG_JSON", raising=False)
++    else:
++        monkeypatch.setenv("LOG_JSON", "true" if log_json else "false")
++    from app.core import config as cfg
++
++    return cfg.Settings()
++
++
++def test_explicit_production_sets_posture_even_without_log_json(monkeypatch):
++    """ENVIRONMENT=production hardens the posture even when LOG_JSON is false —
++    the exact case that left /docs open and the cookie insecure on main."""
++    s = _settings(monkeypatch, environment="production", log_json=False)
++    assert s.log_json is False
++    assert s.is_production is True
++
++
++def test_explicit_development_overrides_log_json(monkeypatch):
++    """The decoupling: a dev/CI cluster shipping JSON logs no longer inherits
++    the production posture (https_only=True over HTTP would strip the cookie)."""
++    s = _settings(monkeypatch, environment="development", log_json=True)
++    assert s.log_json is True
++    assert s.is_production is False
++
++
++def test_backward_compat_log_json_without_environment(monkeypatch):
++    """Unset ENVIRONMENT + LOG_JSON=true keeps the hardened posture existing
++    deployments relied on — no silent downgrade."""
++    s = _settings(monkeypatch, environment=None, log_json=True)
++    assert s.environment is None
++    assert s.is_production is True
++
++
++def test_default_dev_posture(monkeypatch):
++    s = _settings(monkeypatch, environment=None, log_json=False)
++    assert s.is_production is False
++
++
++def test_docs_gating_follows_is_production(monkeypatch):
++    """The FastAPI docs_url expression in main.py keys off is_production."""
++    prod = _settings(monkeypatch, environment="production", log_json=False)
++    dev = _settings(monkeypatch, environment="development", log_json=True)
++    assert (None if prod.is_production else "/docs") is None
++    assert (None if dev.is_production else "/docs") == "/docs"
++
++
++def test_invalid_environment_rejected(monkeypatch):
++    """ENVIRONMENT is a Literal — typos fail fast instead of silently mapping to
++    a posture."""
++    from pydantic import ValidationError
++
++    from app.core import config as cfg
++
++    monkeypatch.setenv("ENVIRONMENT", "staging")
++    monkeypatch.delenv("LOG_JSON", raising=False)
++    with pytest.raises(ValidationError):
++        cfg.Settings()
+diff --git a/backend/tests/test_maps_visibility_check_authz_sec007.py b/backend/tests/test_maps_visibility_check_authz_sec007.py
+new file mode 100644
+index 00000000..8fb768d2
+--- /dev/null
++++ b/backend/tests/test_maps_visibility_check_authz_sec007.py
+@@ -0,0 +1,82 @@
++"""Regression tests for SEC-007: /maps/{id}/visibility-check/ authorization.
++
++The endpoint loaded the map and checked existence but never called
++`_check_map_read_access`, so any editor (the `edit_metadata` permission) could
++enumerate the non-public dataset names of ANY map by UUID — including PRIVATE
++maps owned by other users they cannot read. The fix gates on read access to the
++map before disclosing its non-public datasets.
++
++The ATTACK test fails on main (a non-owner editor gets 200); the owner/admin
++GUARD tests pass before and after.
++
++Requirements:
++  - Docker database must be running (docker compose up db)
++  - Alembic migrations must be applied
++"""
++
++import pytest
++from httpx import AsyncClient
++
++from .conftest import _create_test_user
++
++
++async def _create_private_map(
++    client: AsyncClient, headers: dict, name: str = "Owner private map"
++) -> str:
++    resp = await client.post("/maps/", json={"name": name}, headers=headers)
++    assert resp.status_code == 201, f"create map failed: {resp.text}"
++    body = resp.json()
++    assert body["visibility"] == "private"
++    return body["id"]
++
++
++@pytest.mark.anyio
++async def test_visibility_check_rejects_non_owner_editor(
++    client: AsyncClient, admin_auth_header: dict
++):
++    """ATTACK: a non-owner editor cannot read another user's private map's
++    visibility-check. Fails on main (200)."""
++    owner_headers, _ = await _create_test_user(client, admin_auth_header, "editor")
++    attacker_headers, _ = await _create_test_user(client, admin_auth_header, "editor")
++    map_id = await _create_private_map(client, owner_headers)
++
++    resp = await client.get(
++        f"/maps/{map_id}/visibility-check/", headers=attacker_headers
++    )
++
++    assert resp.status_code == 404, (
++        f"a non-owner editor read another user's PRIVATE map visibility-check, "
++        f"got {resp.status_code}: {resp.text}"
++    )
++
++
++@pytest.mark.anyio
++async def test_visibility_check_allows_owner(
++    client: AsyncClient, admin_auth_header: dict
++):
++    """GUARD: the owner reads their OWN map's visibility-check (200)."""
++    owner_headers, _ = await _create_test_user(client, admin_auth_header, "editor")
++    map_id = await _create_private_map(client, owner_headers)
++
++    resp = await client.get(f"/maps/{map_id}/visibility-check/", headers=owner_headers)
++
++    assert resp.status_code == 200, (
++        f"owner blocked from their OWN map visibility-check, got "
++        f"{resp.status_code}: {resp.text}"
++    )
++    assert "has_non_public" in resp.json()
++
++
++@pytest.mark.anyio
++async def test_visibility_check_allows_admin(
++    client: AsyncClient, admin_auth_header: dict
++):
++    """GUARD: admin reads any map's visibility-check (200)."""
++    owner_headers, _ = await _create_test_user(client, admin_auth_header, "editor")
++    map_id = await _create_private_map(client, owner_headers)
++
++    resp = await client.get(
++        f"/maps/{map_id}/visibility-check/", headers=admin_auth_header
++    )
++
++    assert resp.status_code == 200
+diff --git a/backend/tests/test_migration_discovery.py b/backend/tests/test_migration_discovery.py
+index fef983ca..6534aaf6 100644
+--- a/backend/tests/test_migration_discovery.py
++++ b/backend/tests/test_migration_discovery.py
+@@ -8,9 +8,12 @@ the algorithm independently.
+ from __future__ import annotations
+ 
+ import pathlib
++import re
+ from importlib.metadata import entry_points as iter_entry_points
+ from unittest.mock import MagicMock, patch
+ 
++import pytest
++
+ 
+ def _discover_migration_paths() -> list[str]:
+     """Mirror of alembic/env.py _discover_migration_paths for testing."""
+@@ -81,3 +84,45 @@ def test_discover_migration_paths_handles_failure():
+         result = _discover_migration_paths()
+ 
+     assert result == []
++
++
++# Repo root: backend/tests/test_migration_discovery.py -> parents[2] == repo root.
++_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
++
++# Files that invoke `alembic upgrade`. With the enterprise overlay installed the
++# revision graph forks into two heads (core 0003 + enterprise e002), so a bare
++# `alembic upgrade head` raises "Multiple head revisions are present" and the
++# stack never boots. Every invocation must use `heads` (plural). See BUG-001.
++_MIGRATION_INVOCATION_FILES = (
++    "docker-compose.yml",
++    "docker-compose.prod.yml",
++    "Makefile",
++    "backend/scripts/api-entrypoint.sh",
++)
++
++# Matches `alembic upgrade head` NOT followed by `s` — i.e. the buggy singular.
++_BARE_HEAD_RE = re.compile(r"alembic upgrade head(?!s)")
++
++
++def test_migration_invocations_use_heads_plural():
++    """Every `alembic upgrade` site uses `heads`, never bare `head` (BUG-001).
++
++    Bare `head` is ambiguous once the enterprise overlay adds a second head and
++    aborts the migrate one-shot, so api/worker never start. Robust in-container:
++    skips files that aren't present rather than failing on the missing tree.
++    """
++    checked = []
++    for rel in _MIGRATION_INVOCATION_FILES:
++        path = _REPO_ROOT / rel
++        if not path.is_file():
++            continue
++        text = path.read_text()
++        offenders = _BARE_HEAD_RE.findall(text)
++        assert not offenders, (
++            f"{rel} invokes `alembic upgrade head` (singular); use `heads` so the "
++            f"enterprise two-head graph upgrades both branches (BUG-001)."
++        )
++        checked.append(rel)
++
++    if not checked:
++        pytest.skip("migration invocation files not present (e.g. in-container run)")
+diff --git a/backend/tests/test_nginx_apikey_log_scrub_sec006.py b/backend/tests/test_nginx_apikey_log_scrub_sec006.py
+new file mode 100644
+index 00000000..bacc8704
+--- /dev/null
++++ b/backend/tests/test_nginx_apikey_log_scrub_sec006.py
+@@ -0,0 +1,41 @@
++"""Regression test for SEC-006: nginx must scrub the api_key query-param
++credential from its access log.
++
++The ?api_key=<secret> fallback is a documented auth path (header > query > JWT >
++anon). nginx logs the full request line ($request) by default, so on main —
++where frontend/nginx.conf defined no scrubbing log_format — these long-lived,
++non-expiring keys were persisted verbatim in the access log and any downstream
++aggregation. These tests fail on main (no scrubbing map / no custom log_format).
++"""
++
++import re
++
++from tests.repo_paths import repo_root
++
++NGINX_CONF = repo_root(__file__) / "frontend" / "nginx.conf"
++
++
++def test_nginx_defines_api_key_scrubbing_map():
++    text = NGINX_CONF.read_text()
++    # A `map $request $... { }` block redacts the api_key value from the logged
++    # request line. Verified behaviorally to emit `api_key=REDACTED`.
++    assert re.search(r"map\s+\$request\s+\$\w+\s*\{", text), (
++        "expected a `map $request $... {` block scrubbing api_key (SEC-006)"
++    )
++    assert "api_key=REDACTED" in text, (
++        "frontend/nginx.conf must redact the api_key value from the access log "
++        "(SEC-006)"
++    )
++
++
++def test_nginx_wires_scrubbed_log_format_to_access_log():
++    text = NGINX_CONF.read_text()
++    # The scrubbed log_format must actually be referenced by an access_log
++    # directive, otherwise the default $request (carrying the secret) is logged.
++    m = re.search(r"log_format\s+(\w+)\s", text)
++    assert m, "expected a custom log_format for api_key scrubbing (SEC-006)"
++    fmt_name = m.group(1)
++    assert re.search(rf"access_log\s+\S+\s+{re.escape(fmt_name)}\s*;", text), (
++        f"the scrubbed log_format '{fmt_name}' must be wired to an access_log "
++        f"directive (SEC-006)"
++    )
+diff --git a/backend/tests/test_persistent_config.py b/backend/tests/test_persistent_config.py
+index bbed2f84..bab272a0 100644
+--- a/backend/tests/test_persistent_config.py
++++ b/backend/tests/test_persistent_config.py
+@@ -34,6 +34,13 @@ async def _clean_settings(client: AsyncClient):
+     except RuntimeError:
+         pass
+ 
++    # BUG-008: the per-process sync rate-limit cache is now warmed on
++    # set()/reset(); clear it between tests so a warmed value never leaks into
++    # an unrelated case.
++    from app.core.persistent_config import _sync_rate_limit_cache
++
++    _sync_rate_limit_cache.clear()
++
+ 
+ # ---------------------------------------------------------------------------
+ # Unit / Integration tests for PersistentConfig class
+@@ -275,6 +282,41 @@ async def test_sync_rate_limit_accessor(client: AsyncClient):
+         assert sync_val == val
+ 
+ 
++@pytest.mark.anyio
++async def test_set_warms_sync_cache_with_new_value(client: AsyncClient):
++    """BUG-008: set() must warm the sync rate-limit cache with the NEW value.
++
++    On main, set() warmed the sync cache only with the OLD value (via the
++    get(db) at the top of set()) and never the new one, so slowapi kept
++    enforcing the previous limit until the 30s TTL expired — and because no
++    request-path code ever calls .get() for these keys, the admin's new value
++    was effectively never applied in this process. This test fails on main (the
++    accessor still returns the old default right after set()).
++    """
++    from app.core.persistent_config import (
++        _DEFAULT_LOGIN_RATE_LIMIT,
++        _sync_rate_limit_cache,
++        LOGIN_RATE_LIMIT,
++        get_cached_login_rate_limit,
++    )
++
++    from app.api.main import app
++    from app.core.dependencies import get_db
++
++    _sync_rate_limit_cache.pop("login_rate_limit", None)
++    new_value = _DEFAULT_LOGIN_RATE_LIMIT + 7
++
++    async for db in app.dependency_overrides[get_db]():
++        await LOGIN_RATE_LIMIT.set(db, new_value)
++        # Immediately (well within the TTL) the slowapi accessor must observe
++        # the value just set, not the old default.
++        assert get_cached_login_rate_limit() == new_value
++
++        # reset() must warm the sync cache back to env_default.
++        await LOGIN_RATE_LIMIT.reset(db)
++        assert get_cached_login_rate_limit() == _DEFAULT_LOGIN_RATE_LIMIT
++
++
+ # ---------------------------------------------------------------------------
+ # Unified settings API endpoint tests
+ # ---------------------------------------------------------------------------
+diff --git a/backend/tests/test_phase_273_startup_warnings.py b/backend/tests/test_phase_273_startup_warnings.py
+index 5b63949c..d868900c 100644
+--- a/backend/tests/test_phase_273_startup_warnings.py
++++ b/backend/tests/test_phase_273_startup_warnings.py
+@@ -17,10 +17,10 @@ from unittest.mock import MagicMock
+ 
+ 
+ def test_cors_warning_fires_in_production_with_empty_cors():
+-    """log_json=True + cors_allowed_origins='' → cors_allowed_origins_unset warning."""
++    """is_production=True + cors_allowed_origins='' → cors_allowed_origins_unset warning."""
+     from app.api import main as main_module
+ 
+-    fake_settings = SimpleNamespace(log_json=True, cors_allowed_origins="")
++    fake_settings = SimpleNamespace(is_production=True, cors_allowed_origins="")
+     fake_logger = MagicMock()
+ 
+     main_module._warn_if_cors_unset(fake_settings, fake_logger)
+@@ -31,7 +31,7 @@ def test_cors_warning_fires_in_production_with_empty_cors():
+     fake_logger.warning.assert_called_once_with(
+         "cors_allowed_origins_unset",
+         message=(
+-            "CORS_ALLOWED_ORIGINS is empty in production (LOG_JSON=true). "
++            "CORS_ALLOWED_ORIGINS is empty in production. "
+             "All origins will pass the request-origin check; this is "
+             "likely a misconfiguration. Set "
+             "CORS_ALLOWED_ORIGINS=<comma-separated origins> to restrict."
+@@ -40,10 +40,10 @@ def test_cors_warning_fires_in_production_with_empty_cors():
+ 
+ 
+ def test_cors_warning_silent_in_dev():
+-    """log_json=False (dev) → no CORS warning fires regardless of value."""
++    """is_production=False (dev) → no CORS warning fires regardless of value."""
+     from app.api import main as main_module
+ 
+-    fake_settings = SimpleNamespace(log_json=False, cors_allowed_origins="")
++    fake_settings = SimpleNamespace(is_production=False, cors_allowed_origins="")
+     fake_logger = MagicMock()
+ 
+     main_module._warn_if_cors_unset(fake_settings, fake_logger)
+@@ -54,11 +54,11 @@ def test_cors_warning_silent_in_dev():
+ 
+ 
+ def test_cors_warning_silent_with_origins_configured():
+-    """log_json=True + cors_allowed_origins='https://app.example.com' → no warning."""
++    """is_production=True + cors_allowed_origins='https://app.example.com' → no warning."""
+     from app.api import main as main_module
+ 
+     fake_settings = SimpleNamespace(
+-        log_json=True, cors_allowed_origins="https://app.example.com"
++        is_production=True, cors_allowed_origins="https://app.example.com"
+     )
+     fake_logger = MagicMock()
+ 
+diff --git a/backend/tests/test_preview_token_sec021.py b/backend/tests/test_preview_token_sec021.py
+new file mode 100644
+index 00000000..9a5ae473
+--- /dev/null
++++ b/backend/tests/test_preview_token_sec021.py
+@@ -0,0 +1,113 @@
++"""Regression tests for SEC-021: service-preview GDAL bearer-token handling.
++
++run_service_preview passed the auth token verbatim into GDAL_HTTP_HEADERS (the
++subprocess env), leaking the bearer via /proc/<pid>/environ and allowing CRLF
++header injection through the libcurl pipeline — the exact issue the ogr2ogr
++commit path already fixed (SEC-FU-04 / IA-P1-06). This mirrors that fix: a
++base64url-sanitized token written to a 0600 GDAL_HTTP_HEADER_FILE, plus an
++API-boundary field validator that rejects control/whitespace tokens.
++"""
++
++import json
++import os
++import stat
++
++import pytest
++from pydantic import ValidationError
++
++from app.modules.catalog.sources.schemas import ProbeRequest, ServicePreviewRequest
++
++
++def _base_kwargs(model) -> dict:
++    """Minimal VALID fields per model (everything except the token under test),
++    so a ValidationError can only originate from the token validator."""
++    if model is ServicePreviewRequest:
++        return {
++            "url": "https://example.com/wfs",
++            "service_type": "WFS 2.0.0",
++            "layer_name": "layer",
++        }
++    return {"url": "https://example.com/wfs"}
++
++
++@pytest.mark.parametrize("model", [ProbeRequest, ServicePreviewRequest])
++def test_token_with_crlf_rejected(model):
++    """A CRLF-bearing token (the header-injection payload) is rejected at the
++    schema boundary. Fails on main — no token validator existed, so a valid
++    request with a CRLF token was accepted."""
++    with pytest.raises(ValidationError):
++        model(**_base_kwargs(model), token="abc\r\nX-Injected: evil")
++
++
++@pytest.mark.parametrize("model", [ProbeRequest, ServicePreviewRequest])
++def test_token_with_control_char_rejected(model):
++    with pytest.raises(ValidationError):
++        model(**_base_kwargs(model), token="abc\x00def")
++
++
++@pytest.mark.parametrize("model", [ProbeRequest, ServicePreviewRequest])
++def test_normal_token_accepted(model):
++    m = model(**_base_kwargs(model), token="eyJhbGciOi.JIUzI1NiIs.in9-_=")
++    assert m.token == "eyJhbGciOi.JIUzI1NiIs.in9-_="
++
++
++@pytest.mark.parametrize("model", [ProbeRequest, ServicePreviewRequest])
++def test_none_token_accepted(model):
++    m = model(**_base_kwargs(model), token=None)
++    assert m.token is None
++
++
++@pytest.mark.anyio
++async def test_preview_passes_bearer_via_header_file_not_env(monkeypatch, client):
++    """The WFS/OAPIF bearer must travel through a 0600 GDAL_HTTP_HEADER_FILE,
++    never GDAL_HTTP_HEADERS (env). Fails on main (token placed in env)."""
++    import asyncio as aio
++
++    from app.modules.catalog.sources import preview as preview_mod
++
++    captured: dict = {}
++
++    class _FakeProc:
++        returncode = 0
++
++        async def communicate(self):
++            return (
++                json.dumps(
++                    {
++                        "layers": [
++                            {
++                                "name": "l",
++                                "fields": [],
++                                "features": [],
++                                "geometryFields": [],
++                            }
++                        ]
++                    }
++                ).encode(),
++                b"",
++            )
++
++    async def _fake_exec(*cmd, **kwargs):
++        env = kwargs.get("env") or {}
++        captured["env"] = dict(env)
++        hf = env.get("GDAL_HTTP_HEADER_FILE")
++        if hf and os.path.exists(hf):
++            captured["mode"] = stat.S_IMODE(os.stat(hf).st_mode)
++            with open(hf) as f:
++                captured["content"] = f.read()
++        return _FakeProc()
++
++    monkeypatch.setattr(aio, "create_subprocess_exec", _fake_exec)
++
++    token = "averylongbearertoken1234567890"
++    await preview_mod.run_service_preview(
++        "WFS:https://example.com/wfs", "layer", token=token
++    )
++
++    env = captured["env"]
++    assert "GDAL_HTTP_HEADERS" not in env, (
++        "SEC-021: bearer token must not be passed via the GDAL_HTTP_HEADERS env var"
++    )
++    assert "GDAL_HTTP_HEADER_FILE" in env, "expected the 0600 header-file pattern"
++    assert captured.get("mode") == 0o600
++    assert f"Authorization: Bearer {token}" in captured.get("content", "")
+diff --git a/backend/tests/test_records_authz_sec001.py b/backend/tests/test_records_authz_sec001.py
+new file mode 100644
+index 00000000..cc5421f6
+--- /dev/null
++++ b/backend/tests/test_records_authz_sec001.py
+@@ -0,0 +1,179 @@
++"""DB-backed regression tests for record sub-resource read authorization (SEC-001).
++
++SEC-001 (HIGH; public-repo Critical): the three `GET /records/{id}/{contacts,
++keywords,distributions}` endpoints gated read access only on `user is None`, so
++ANY authenticated user — including the lowest-privilege viewer — could read any
++PRIVATE record's contact PII (name/email/phone/organization), keywords, and
++distribution URLs by record UUID. The fix delegates to the dataset's per-dataset
++RBAC (`check_dataset_access_or_anonymous`), mirroring the dataset read endpoints.
++
++The ATTACK tests fail on main (a non-owner viewer gets 200 + the seeded PII); the
++anonymous CONTROL and the owner/admin/public GUARD tests pass before and after.
++
++Requirements:
++  - Docker database must be running (docker compose up db)
++  - Alembic migrations must be applied
++"""
++
++import uuid
++
++import pytest
++from httpx import AsyncClient
++
++from app.modules.catalog.datasets.domain.models import RecordContact
++from tests.factories import create_dataset
++
++from .conftest import _create_test_user
++
++_SUBRESOURCES = ["contacts", "keywords", "distributions"]
++_LEAK_EMAIL = "jane.private@internal.example"
++
++
++async def _seed_contact(session, record_id: uuid.UUID) -> None:
++    session.add(
++        RecordContact(
++            record_id=record_id,
++            role="owner",
++            name="Jane Confidential",
++            email=_LEAK_EMAIL,
++            phone="+1-555-0100",
++            organization="Internal Only Org",
++        )
++    )
++    await session.flush()
++
++
++async def _private_record(test_db_session, owner_id: str) -> uuid.UUID:
++    ds = await create_dataset(
++        test_db_session,
++        created_by=uuid.UUID(owner_id),
++        name="Owner private dataset",
++        visibility="private",
++        record_status="draft",
++    )
++    return ds.record_id
++
++
++# ---------------------------------------------------------------------------
++# ATTACK — a non-owner authenticated user cannot read a private record
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.anyio
++@pytest.mark.parametrize("sub", _SUBRESOURCES)
++async def test_private_record_subresource_rejects_non_owner(
++    client: AsyncClient, admin_auth_header: dict, test_db_session, sub: str
++):
++    """A `viewer` who is not the owner is denied (404). Fails on main (200)."""
++    _owner_headers, owner_id = await _create_test_user(
++        client, admin_auth_header, "editor"
++    )
++    attacker_headers, _ = await _create_test_user(client, admin_auth_header, "viewer")
++    record_id = await _private_record(test_db_session, owner_id)
++    await _seed_contact(test_db_session, record_id)
++
++    resp = await client.get(f"/records/{record_id}/{sub}/", headers=attacker_headers)
++
++    assert resp.status_code == 404, (
++        f"{sub}: a non-owner viewer read another user's PRIVATE record, got "
++        f"{resp.status_code}: {resp.text}"
++    )
++    assert _LEAK_EMAIL not in resp.text
++
++
++@pytest.mark.anyio
++async def test_private_record_contacts_does_not_leak_pii(
++    client: AsyncClient, admin_auth_header: dict, test_db_session
++):
++    """Concrete PII-leak guard: the seeded contact email never reaches a
++    non-owner. Mirrors the live SEC-001 reproduction."""
++    _owner_headers, owner_id = await _create_test_user(
++        client, admin_auth_header, "editor"
++    )
++    attacker_headers, _ = await _create_test_user(client, admin_auth_header, "viewer")
++    record_id = await _private_record(test_db_session, owner_id)
++    await _seed_contact(test_db_session, record_id)
++
++    resp = await client.get(f"/records/{record_id}/contacts/", headers=attacker_headers)
++
++    assert resp.status_code == 404
++    assert _LEAK_EMAIL not in resp.text
++    assert "Internal Only Org" not in resp.text
++
++
++# ---------------------------------------------------------------------------
++# CONTROL + GUARDs — anon stays denied; owner/admin/public stay allowed
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.anyio
++@pytest.mark.parametrize("sub", _SUBRESOURCES)
++async def test_private_record_subresource_rejects_anonymous(
++    client: AsyncClient, admin_auth_header: dict, test_db_session, sub: str
++):
++    """CONTROL: anonymous remains denied on a private record (404)."""
++    _owner_headers, owner_id = await _create_test_user(
++        client, admin_auth_header, "editor"
++    )
++    record_id = await _private_record(test_db_session, owner_id)
++
++    resp = await client.get(f"/records/{record_id}/{sub}/")
++
++    assert resp.status_code == 404
++
++
++@pytest.mark.anyio
++@pytest.mark.parametrize("sub", _SUBRESOURCES)
++async def test_private_record_subresource_allows_owner(
++    client: AsyncClient, admin_auth_header: dict, test_db_session, sub: str
++):
++    """GUARD: the owner reads their OWN private record's sub-resources (200)."""
++    owner_headers, owner_id = await _create_test_user(
++        client, admin_auth_header, "editor"
++    )
++    record_id = await _private_record(test_db_session, owner_id)
++
++    resp = await client.get(f"/records/{record_id}/{sub}/", headers=owner_headers)
++
++    assert resp.status_code == 200, (
++        f"{sub}: owner blocked from their OWN record, got "
++        f"{resp.status_code}: {resp.text}"
++    )
++
++
++@pytest.mark.anyio
++@pytest.mark.parametrize("sub", _SUBRESOURCES)
++async def test_private_record_subresource_allows_admin(
++    client: AsyncClient, admin_auth_header: dict, test_db_session, sub: str
++):
++    """GUARD: admin reads any private record's sub-resources (200)."""
++    _owner_headers, owner_id = await _create_test_user(
++        client, admin_auth_header, "editor"
++    )
++    record_id = await _private_record(test_db_session, owner_id)
++
++    resp = await client.get(f"/records/{record_id}/{sub}/", headers=admin_auth_header)
++
++    assert resp.status_code == 200
++
++
++@pytest.mark.anyio
++@pytest.mark.parametrize("sub", _SUBRESOURCES)
++async def test_public_record_subresource_allows_anonymous(
++    client: AsyncClient, admin_auth_header: dict, test_db_session, sub: str
++):
++    """GUARD: a public+published record's sub-resources stay world-readable."""
++    _owner_headers, owner_id = await _create_test_user(
++        client, admin_auth_header, "editor"
++    )
++    ds = await create_dataset(
++        test_db_session,
++        created_by=uuid.UUID(owner_id),
++        name="Public dataset",
++        visibility="public",
++        record_status="published",
++    )
++
++    resp = await client.get(f"/records/{ds.record_id}/{sub}/")
++
++    assert resp.status_code == 200
+diff --git a/backend/tests/test_ssrf_ip_pinning_sec008.py b/backend/tests/test_ssrf_ip_pinning_sec008.py
+new file mode 100644
+index 00000000..70b2587a
+--- /dev/null
++++ b/backend/tests/test_ssrf_ip_pinning_sec008.py
+@@ -0,0 +1,92 @@
++"""Regression tests for SEC-008: SSRF DNS-rebinding via resolve-then-fetch.
++
++validate_url_for_ssrf resolved DNS once at submission time, but make_safe_client
++returned a plain client that performed its OWN DNS lookup at connect time. A
++low-TTL attacker domain could answer with a public IP at validation and a
++private IP (169.254.169.254 / 127.x / 10.x) at connect. make_safe_client now
++uses _SSRFGuardTransport, which re-resolves + re-validates + pins the validated
++IP at the moment of connection.
++
++These tests drive the transport directly with a mocked socket.getaddrinfo, so no
++real network is touched.
++"""
++
++import socket
++
++import httpx
++import pytest
++
++from app.modules.catalog.sources import security as sec
++
++
++def _addrinfo(ip: str, port: int | None):
++    fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
++    return [(fam, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port or 0))]
++
++
++@pytest.mark.anyio
++async def test_transport_blocks_private_resolved_ip(monkeypatch):
++    """A host that resolves to a private IP at connect time is blocked by the
++    transport (the connection is never made). Fails on main — make_safe_client
++    had no transport guard, so the client would connect to the private IP."""
++    monkeypatch.setattr(
++        socket, "getaddrinfo", lambda h, p, *a, **k: _addrinfo("169.254.169.254", p)
++    )
++    transport = sec._SSRFGuardTransport()
++    req = httpx.Request("GET", "http://rebind.attacker.test/data")
++    with pytest.raises(sec.SSRFError):
++        await transport.handle_async_request(req)
++
++
++@pytest.mark.anyio
++async def test_transport_pins_validated_public_ip(monkeypatch):
++    """A valid public host is pinned: the connection target becomes the resolved
++    IP while the Host header and TLS SNI keep the original hostname."""
++    captured: dict = {}
++
++    async def _fake_super(self, request):
++        captured["host"] = request.url.host
++        captured["sni"] = request.extensions.get("sni_hostname")
++        captured["host_header"] = request.headers.get("host")
++        return httpx.Response(200)
++
++    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _fake_super)
++    monkeypatch.setattr(
++        socket, "getaddrinfo", lambda h, p, *a, **k: _addrinfo("93.184.216.34", p)
++    )
++
++    transport = sec._SSRFGuardTransport()
++    req = httpx.Request("GET", "https://example.com/x")
++    resp = await transport.handle_async_request(req)
++
++    assert resp.status_code == 200
++    assert captured["host"] == "93.184.216.34", "connection must be pinned to the IP"
++    assert captured["sni"] == "example.com", "TLS SNI must keep the hostname"
++    assert captured["host_header"] == "example.com", (
++        "Host header must keep the hostname"
++    )
++
++
++@pytest.mark.anyio
++async def test_dns_rebinding_blocked_at_connect(monkeypatch):
++    """End-to-end TOCTOU: validation resolves a public IP and passes, but the
++    connect-time resolution returns a private IP — the transport blocks it.
++    Fails on main (no connect-time re-validation)."""
++    calls = {"n": 0}
++
++    def _rebinding(host, port, *a, **k):
++        calls["n"] += 1
++        ip = "93.184.216.34" if calls["n"] == 1 else "169.254.169.254"
++        return _addrinfo(ip, port)
++
++    monkeypatch.setattr(socket, "getaddrinfo", _rebinding)
++
++    url = "https://rebind.attacker.test/data"
++    # Submission-time validation sees the public answer and passes.
++    await sec.validate_url_for_ssrf(url)
++    # Connect-time resolution returns the rebind target -> transport blocks.
++    transport = sec._SSRFGuardTransport()
++    req = httpx.Request("GET", url)
++    with pytest.raises(sec.SSRFError):
++        await transport.handle_async_request(req)
++    assert calls["n"] == 2, "expected one validation lookup + one connect-time lookup"
+diff --git a/backend/tests/test_stac_search_dos_sec023.py b/backend/tests/test_stac_search_dos_sec023.py
+new file mode 100644
+index 00000000..2624f2a1
+--- /dev/null
++++ b/backend/tests/test_stac_search_dos_sec023.py
+@@ -0,0 +1,42 @@
++"""Regression test for SEC-023: STAC POST /search intersects GeoJSON DoS cap.
++
++The GET `intersects` query param is capped at max_length=10000 (SEC-FU-05), but
++`StacSearchBody.intersects` (the POST body dict) had no bound and reached the
++same anonymous ST_GeomFromGeoJSON / ST_Intersects predicate — a multi-megabyte
++GeoJSON polygon could pin CPU/memory and a DB connection. The fix caps the
++serialized size on the model, matching the GET handler.
++
++Pure-model tests (no DB): instantiating StacSearchBody runs the validator.
++"""
++
++import json
++
++import pytest
++from pydantic import ValidationError
++
++from app.standards.stac.router import StacSearchBody
++
++
++def _polygon(n_vertices: int) -> dict:
++    coords = [[i * 1e-6, i * 1e-6] for i in range(n_vertices)]
++    return {"type": "Polygon", "coordinates": [coords]}
++
++
++def test_oversized_intersects_is_rejected():
++    """A huge GeoJSON polygon is rejected at validation (422 at the API)."""
++    big = _polygon(5000)
++    assert len(json.dumps(big)) > 10000, "test fixture should exceed the cap"
++    with pytest.raises(ValidationError):
++        StacSearchBody(intersects=big)
++
++
++def test_normal_intersects_is_allowed():
++    """GUARD: an ordinary polygon passes unchanged."""
++    small = {"type": "Polygon", "coordinates": [[[0, 0], [0, 1], [1, 1], [0, 0]]]}
++    body = StacSearchBody(intersects=small)
++    assert body.intersects == small
++
++
++def test_absent_intersects_is_allowed():
++    """GUARD: omitting intersects is still valid."""
++    assert StacSearchBody().intersects is None
+diff --git a/backend/tests/test_stac_search_validation.py b/backend/tests/test_stac_search_validation.py
+index 222fadf4..c77a477d 100644
+--- a/backend/tests/test_stac_search_validation.py
++++ b/backend/tests/test_stac_search_validation.py
+@@ -106,14 +106,15 @@ class TestSecFu05StacIntersectsMaxLength:
+             f"9000-char intersects rejected with 422 (should not hit max_length cap): {resp.text}"
+         )
+ 
+-    async def test_sec_fu_05_post_body_unaffected(self, client: AsyncClient):
+-        """POST /stac/search body.intersects dict is NOT capped by max_length.
+-
+-        The POST handler accepts StacSearchBody.intersects: dict — bounded by
+-        the application-wide RequestBodyLimitMiddleware (default 500 MB) and
+-        the nginx proxy (client_max_body_size 500m), NOT by a 1MB uvicorn limit
+-        (uvicorn has no built-in body size cap). The Query max_length constraint
+-        applies only to GET query-string parameters, not to POST body fields.
++    async def test_sec_fu_05_post_body_is_capped(self, client: AsyncClient):
++        """POST /stac/search body.intersects dict IS now capped (SEC-023).
++
++        SEC-FU-05 capped only the GET `intersects` query param (max_length=10000);
++        the POST body dict bypassed any bound and reached the same anonymous
++        ST_GeomFromGeoJSON predicate (a multi-megabyte GeoJSON DoS amplifier).
++        SEC-023 adds a matching serialized-size cap on StacSearchBody.intersects,
++        so an oversized body now returns 422 before any spatial query runs. This
++        test previously asserted the body was *unaffected* — that was the bug.
+         """
+         # Build a large polygon dict whose JSON representation exceeds 10000 chars
+         coords = [[i * 0.01, j * 0.01] for i in range(50) for j in range(50)]
+@@ -131,10 +132,10 @@ class TestSecFu05StacIntersectsMaxLength:
+             "/stac/search",
+             json={"intersects": intersects_dict},
+         )
+-        # Must not 422 — the body path has no max_length constraint
+-        assert resp.status_code != 422, (
+-            f"POST with large intersects dict returned 422 — "
+-            f"body path must not apply max_length: {resp.text}"
++        # Must 422 — the body cap rejects the oversized GeoJSON before PostGIS.
++        assert resp.status_code == 422, (
++            f"POST with oversized intersects dict must be capped (422), "
++            f"got {resp.status_code}: {resp.text}"
+         )
+ 
+ 
+diff --git a/backend/tests/test_tile_cache_scope_sec009.py b/backend/tests/test_tile_cache_scope_sec009.py
+new file mode 100644
+index 00000000..17fb8fc7
+--- /dev/null
++++ b/backend/tests/test_tile_cache_scope_sec009.py
+@@ -0,0 +1,168 @@
++"""Regression tests for SEC-009: non-public vector tiles get a private cache scope.
++
++`_authorize_vector_tile_request` returned "public" for a valid NON-public signed
++request (it fell through past the signature check), so `_tile_headers` emitted
++`Cache-Control: public` + `Access-Control-Allow-Origin: *` and a shared cache
++could retain private vector-tile bytes under an auth-less key. The fix returns
++"private" for the non-public signed path.
++
++These are pure-function tests (no DB / pool / Titiler): they call the authorizer
++directly with a valid signature mocked and assert the resolved cache scope.
++"""
++
++import types
++import uuid
++
++import pytest
++
++import app.processing.tiles.router as tile_router
++from app.processing.tiles.router import (
++    _DatasetMeta,
++    _authorize_vector_tile_request,
++    _is_publicly_cacheable,
++    _tile_headers,
++)
++
++
++class _FakeRequest:
++    def __init__(self, headers: dict | None = None):
++        self.headers = headers or {}
++
++
++def _meta(visibility: str, record_status: str = "published") -> _DatasetMeta:
++    return _DatasetMeta(
++        dataset_id=uuid.uuid4(),
++        record_id=uuid.uuid4(),
++        table_name="vt_test",
++        visibility=visibility,
++        record_status=record_status,
++        created_by=uuid.uuid4(),
++        record_type="vector_dataset",
++        geometry_type="Point",
++        column_info=[],
++        tile_cache_ttl=None,
++        tile_columns=None,
++    )
++
++
++@pytest.mark.anyio
++@pytest.mark.parametrize("visibility", ["private", "restricted", "internal"])
++async def test_non_public_signed_tile_is_private_scope(monkeypatch, visibility: str):
++    """A valid signature on a non-public dataset resolves to cache scope 'private'.
++
++    Fails on main, which returned 'public' (-> Cache-Control: public).
++    """
++    monkeypatch.setattr(
++        tile_router, "verify_tile_signature", lambda scope, exp, sig: True
++    )
++    scope = await _authorize_vector_tile_request(
++        _FakeRequest(),
++        _meta(visibility),
++        db=None,
++        sig="validsig",
++        exp=9999999999,
++        scope="vt_test",
++        user=None,
++    )
++    assert scope == "private", (
++        f"{visibility} tile resolved to non-private scope: {scope}"
++    )
++    cache_control = _tile_headers(scope, 300)["Cache-Control"]
++    assert cache_control.startswith("private")
++    assert "public" not in cache_control
++
++
++@pytest.mark.anyio
++async def test_public_published_tile_stays_public_scope():
++    """GUARD: public + published tiles stay shared-cacheable (scope 'public')."""
++    scope = await _authorize_vector_tile_request(
++        _FakeRequest(),
++        _meta("public", "published"),
++        db=None,
++        sig=None,
++        exp=None,
++        scope=None,
++        user=None,
++    )
++    assert scope == "public"
++    assert _tile_headers(scope, 300)["Cache-Control"].startswith("public")
++
++
++@pytest.mark.anyio
++async def test_non_public_without_signature_is_rejected(monkeypatch):
++    """GUARD: a non-public dataset with no signature is still 403 (not cached)."""
++    from fastapi import HTTPException
++
++    with pytest.raises(HTTPException) as exc:
++        await _authorize_vector_tile_request(
++            _FakeRequest(),
++            _meta("private"),
++            db=None,
++            sig=None,
++            exp=None,
++            scope=None,
++            user=None,
++        )
++    assert exc.value.status_code == 403
++
++
++# ---------------------------------------------------------------------------
++# SEC-002 follow-up (Codex P1 on PR #243): public BUT unpublished previews are
++# owner/admin-only and must NOT be shared-cached.
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "visibility,record_status,expected",
++    [
++        ("public", "published", True),
++        ("public", "draft", False),  # owner/admin preview — not shared-cacheable
++        ("public", "internal", False),
++        ("private", "published", False),
++        ("restricted", "published", False),
++        ("internal", "published", False),
++    ],
++)
++def test_is_publicly_cacheable(visibility, record_status, expected):
++    """Raster cache scope: publicly cacheable only when public AND published."""
++    assert _is_publicly_cacheable(visibility, record_status) is expected
++
++
++@pytest.mark.anyio
++async def test_public_unpublished_owner_preview_is_private_scope(monkeypatch):
++    """Vector: an owner previewing an UNPUBLISHED public dataset is authorized
++    but its tiles must not be shared-cached (scope 'private')."""
++    meta = _meta("public", "draft")
++    owner = types.SimpleNamespace(id=meta.created_by)
++
++    async def _roles(_db, _user):
++        return set()
++
++    monkeypatch.setattr(
++        tile_router,
++        "get_processing_port",
++        lambda: types.SimpleNamespace(get_user_roles=_roles),
++    )
++    scope = await _authorize_vector_tile_request(
++        _FakeRequest(), meta, db=None, sig=None, exp=None, scope=None, user=owner
++    )
++    assert scope == "private"
++    assert _tile_headers(scope, 300)["Cache-Control"].startswith("private")
++
++
++@pytest.mark.anyio
++async def test_public_unpublished_anonymous_is_rejected():
++    """GUARD: anon still cannot reach an unpublished public dataset (404)."""
++    from fastapi import HTTPException
++
++    with pytest.raises(HTTPException) as exc:
++        await _authorize_vector_tile_request(
++            _FakeRequest(),
++            _meta("public", "draft"),
++            db=None,
++            sig=None,
++            exp=None,
++            scope=None,
++            user=None,
++        )
++    assert exc.value.status_code == 404
+diff --git a/scripts/tests/test-backup-s3-signature.sh b/scripts/tests/test-backup-s3-signature.sh
+new file mode 100755
+index 00000000..e9641f03
+--- /dev/null
++++ b/scripts/tests/test-backup-s3-signature.sh
+@@ -0,0 +1,82 @@
++#!/bin/sh
++# Regression test for BUG-004: the backup S3 SigV2 signature must be computed
++# over a string-to-sign containing REAL newlines, not the literal two-character
++# sequence backslash-n.
++#
++# On main the string was built with bash double-quoted "PUT\n\n..." (which does
++# NOT expand \n) and signed via `printf '%s'` (verbatim), so every PUT was
++# rejected with SignatureDoesNotMatch — offsite backups silently never happened
++# while a non-fatal log warning masked the failure.
++set -eu
++
++SCRIPT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/backup-entrypoint.sh"
++[ -f "$SCRIPT" ] || { echo "FAIL: cannot find backup-entrypoint.sh at $SCRIPT"; exit 1; }
++
++# The fixed construction uses bash ANSI-C quoting ($'\n'); evaluate it in bash.
++command -v bash >/dev/null 2>&1 || { echo "SKIP: bash not available"; exit 0; }
++command -v openssl >/dev/null 2>&1 || { echo "SKIP: openssl not available"; exit 0; }
++
++content_type="application/octet-stream"
++date_value="Thu, 01 Jan 1970 00:00:00 GMT"
++resource="/test-bucket/backups/db.dump"
++secret="test-secret-key"
++
++# --- behavioral: extract the real string_to_sign + signature construction -----
++# Pull the two assignment lines (string_to_sign=..., signature=...) straight
++# from the shipped script, strip the function-local `local ` prefix, and run
++# them so we exercise the ACTUAL signing code, not a copy.
++snippet="$(mktemp)"
++awk '
++  /string_to_sign=/ { f = 1 }
++  f && /=/ { line = $0; sub(/^[[:space:]]*local /, "", line); print line }
++  /openssl dgst/ { f = 0 }
++' "$SCRIPT" >"$snippet"
++grep -q 'string_to_sign=' "$snippet" || { echo "FAIL: could not extract signing snippet"; rm -f "$snippet"; exit 1; }
++
++result="$(bash -c '
++  set -eu
++  content_type="'"$content_type"'"
++  date_value="'"$date_value"'"
++  resource="'"$resource"'"
++  S3_SECRET_ACCESS_KEY="'"$secret"'"
++  . "'"$snippet"'"
++  printf "%s\n" "$(printf "%s" "$string_to_sign" | wc -l | tr -d " ")"
++  printf "%s\n" "$signature"
++')"
++rm -f "$snippet"
++
++nl_count="$(printf '%s\n' "$result" | sed -n 1p)"
++got_sig="$(printf '%s\n' "$result" | sed -n 2p)"
++
++# The canonical AWS SigV2 string-to-sign (PUT\n\n<ct>\n<date>\n<resource>) has
++# exactly 4 real newline separators. The buggy literal-\n form has 0.
++[ "${nl_count:-0}" -ge 4 ] || {
++  echo "FAIL: string_to_sign has ${nl_count:-0} real newlines (expected >=4) — signed over literal \\n (BUG-004)"
++  exit 1
++}
++
++# Reference signature, computed independently with REAL newlines (printf format
++# string interprets \n). The shipped code must produce exactly this.
++expected="$(printf 'PUT\n\n%s\n%s\n%s' "$content_type" "$date_value" "$resource" \
++  | openssl dgst -sha1 -hmac "$secret" -binary | base64)"
++[ "$got_sig" = "$expected" ] || {
++  echo "FAIL: signature mismatch — got '$got_sig', expected '$expected' (BUG-004)"
++  exit 1
++}
++
++# Sanity: the broken literal-\n signature MUST differ, proving the test detects
++# the regression rather than passing trivially.
++broken="$(printf '%s' "PUT\\n\\n${content_type}\\n${date_value}\\n${resource}" \
++  | openssl dgst -sha1 -hmac "$secret" -binary | base64)"
++[ "$got_sig" != "$broken" ] || {
++  echo "FAIL: signature equals the broken literal-\\n form (BUG-004 not fixed)"
++  exit 1
++}
++
++# --- structural: the buggy literal-\n string_to_sign must be gone -------------
++if grep -qE 'string_to_sign="PUT\\n' "$SCRIPT"; then
++  echo "FAIL: backup-entrypoint.sh still builds string_to_sign with literal \\n (BUG-004)"
++  exit 1
++fi
++
++echo "PASS: backup S3 SigV2 signature over real newlines (BUG-004)"
+diff --git a/scripts/tests/test-install-secret-generation.sh b/scripts/tests/test-install-secret-generation.sh
+new file mode 100755
+index 00000000..8a15c2ee
+--- /dev/null
++++ b/scripts/tests/test-install-secret-generation.sh
+@@ -0,0 +1,44 @@
++#!/bin/sh
++# Regression test for SEC-010 / SEC-011: the installer must not ship or default
++# to weak credentials. Verifies that generate_password() produces a strong,
++# class-diverse value and that install.sh generates POSTGRES_PASSWORD and the
++# admin password instead of keeping the public defaults `geolens` / `admin`.
++set -eu
++
++INSTALL_SH="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/install.sh"
++[ -f "$INSTALL_SH" ] || { echo "FAIL: cannot find install.sh at $INSTALL_SH"; exit 1; }
++
++# --- behavioral: extract and exercise generate_password() in isolation ---------
++fns="$(mktemp)"
++# Extract from generate_jwt_secret() up to (but not including) check_port().
++awk '/^generate_jwt_secret\(\) \{/{f=1} /^check_port\(\) \{/{f=0} f{print}' \
++  "$INSTALL_SH" >"$fns"
++fail() { echo "$*" >&2; exit 1; }  # stub the helper the functions may call
++# shellcheck disable=SC1090
++. "$fns"
++rm -f "$fns"
++
++pw="$(generate_password)"
++[ "${#pw}" -ge 16 ] || { echo "FAIL: generated password too short (${#pw})"; exit 1; }
++[ "$pw" != "admin" ] || { echo "FAIL: generated password is 'admin'"; exit 1; }
++[ "$pw" != "geolens" ] || { echo "FAIL: generated password is 'geolens'"; exit 1; }
++printf '%s' "$pw" | grep -q '[a-z]' || { echo "FAIL: no lowercase in password"; exit 1; }
++printf '%s' "$pw" | grep -q '[A-Z]' || { echo "FAIL: no uppercase in password"; exit 1; }
++printf '%s' "$pw" | grep -q '[0-9]' || { echo "FAIL: no digit in password"; exit 1; }
++printf '%s' "$pw" | grep -q '[^A-Za-z0-9]' || { echo "FAIL: no symbol in password"; exit 1; }
++# .env / connection-string safety: must not contain = $ " ' @ : / or whitespace.
++case "$pw" in
++  *=* | *'$'* | *'"'* | *"'"* | *@* | *:* | */* | *' '*)
++    echo "FAIL: generated password contains an unsafe character"; exit 1 ;;
++esac
++
++# --- structural: install.sh no longer defaults to weak credentials -------------
++if grep -q "prompt_value 'Admin password' 'admin'" "$INSTALL_SH"; then
++  echo "FAIL: install.sh still defaults the admin password to 'admin' (SEC-011)"; exit 1
++fi
++grep -q 'Generated POSTGRES_PASSWORD' "$INSTALL_SH" \
++  || { echo "FAIL: install.sh does not generate POSTGRES_PASSWORD (SEC-010)"; exit 1; }
++grep -q 'generated_admin_pw=true' "$INSTALL_SH" \
++  || { echo "FAIL: install.sh does not generate an admin password (SEC-011)"; exit 1; }
++
++echo "PASS: install.sh secret generation (SEC-010 / SEC-011)"

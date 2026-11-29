@@ -1,0 +1,157 @@
+diff --git a/tests/utils/test_validation.py b/tests/utils/test_validation.py
+index 61631b793..3047bf912 100644
+--- a/tests/utils/test_validation.py
++++ b/tests/utils/test_validation.py
+@@ -1,4 +1,6 @@
+ import copy
++import socket
++from unittest.mock import patch
+ 
+ import pytest
+ 
+@@ -23,6 +25,7 @@ from mlflow.utils.validation import (
+     _validate_param_name,
+     _validate_run_id,
+     _validate_tag_name,
++    _validate_webhook_url,
+     path_not_unique,
+ )
+ 
+@@ -416,3 +419,87 @@ def test_validate_list_param_with_invalid_type(param_name, param_value, expected
+         _validate_list_param(param_name, param_value)
+     assert f"Did you mean to use {param_name}=[{param_value!r}]?" in str(exc_info.value)
+     assert exc_info.value.error_code == "INVALID_PARAMETER_VALUE"
++
++
++# -- _validate_webhook_url tests --
++
++
++def _mock_getaddrinfo(ip_str):
++    return lambda host, port, *a, **kw: [(None, None, None, None, (ip_str, 0))]
++
++
++@pytest.mark.parametrize(
++    ("url", "expected_match"),
++    [
++        (123, "Webhook URL must be a string"),
++        ("", "Webhook URL cannot be empty"),
++        ("   ", "Webhook URL cannot be empty"),
++        ("ftp://example.com", "Invalid webhook URL scheme"),
++        ("http://example.com", "Invalid webhook URL scheme"),
++        ("https://", "must include a hostname"),
++    ],
++)
++def test_validate_webhook_url_rejects_invalid_input(url, expected_match):
++    with pytest.raises(MlflowException, match=expected_match):
++        _validate_webhook_url(url)
++
++
++@pytest.mark.parametrize(
++    ("url", "resolved_ip"),
++    [
++        ("https://127.0.0.1/callback", "127.0.0.1"),
++        ("https://localhost/callback", "127.0.0.1"),
++        ("https://internal.corp/hook", "10.0.0.1"),
++        ("https://internal.corp/hook", "172.16.0.1"),
++        ("https://internal.corp/hook", "192.168.1.1"),
++        ("https://metadata.internal/hook", "169.254.169.254"),
++        ("https://cgnat.internal/hook", "100.64.0.1"),
++        ("https://ipv6-loopback.internal/hook", "::1"),
++        ("https://ipv6-private.internal/hook", "fc00::1"),
++    ],
++)
++def test_validate_webhook_url_rejects_private_ips(url, resolved_ip):
++    with patch(
++        "mlflow.utils.validation.socket.getaddrinfo",
++        side_effect=_mock_getaddrinfo(resolved_ip),
++    ):
++        with pytest.raises(MlflowException, match="must not resolve to a non-public"):
++            _validate_webhook_url(url)
++
++
++def test_validate_webhook_url_rejects_unresolvable_hostname():
++    with patch(
++        "mlflow.utils.validation.socket.getaddrinfo",
++        side_effect=socket.gaierror("Name or service not known"),
++    ):
++        with pytest.raises(MlflowException, match="Cannot resolve webhook URL hostname"):
++            _validate_webhook_url("https://does-not-exist.invalid/hook")
++
++
++def test_validate_webhook_url_rejects_if_any_resolved_address_is_private():
++    def multi_resolve(host, port, *a, **kw):
++        return [
++            (None, None, None, None, ("8.8.8.8", 0)),
++            (None, None, None, None, ("10.0.0.1", 0)),
++        ]
++
++    with patch("mlflow.utils.validation.socket.getaddrinfo", side_effect=multi_resolve):
++        with pytest.raises(MlflowException, match="must not resolve to a non-public"):
++            _validate_webhook_url("https://dual-homed.example.com/hook")
++
++
++def test_validate_webhook_url_accepts_public_ip():
++    with patch(
++        "mlflow.utils.validation.socket.getaddrinfo",
++        side_effect=_mock_getaddrinfo("8.8.8.8"),
++    ):
++        _validate_webhook_url("https://example.com/webhook")
++
++
++def test_validate_webhook_url_allow_private_ips_env_var(monkeypatch):
++    monkeypatch.setenv("MLFLOW_WEBHOOK_ALLOW_PRIVATE_IPS", "true")
++    with patch(
++        "mlflow.utils.validation.socket.getaddrinfo",
++        side_effect=_mock_getaddrinfo("127.0.0.1"),
++    ):
++        _validate_webhook_url("https://localhost/callback")
+diff --git a/tests/webhooks/test_delivery.py b/tests/webhooks/test_delivery.py
+index 3b69a1074..2ed7853b1 100644
+--- a/tests/webhooks/test_delivery.py
++++ b/tests/webhooks/test_delivery.py
+@@ -3,10 +3,11 @@ from unittest.mock import patch
+ 
+ import pytest
+ 
+-from mlflow.entities.webhook import WebhookAction, WebhookEntity, WebhookEvent
++from mlflow.entities.webhook import Webhook, WebhookAction, WebhookEntity, WebhookEvent
+ from mlflow.store.model_registry.file_store import FileStore
+ from mlflow.store.model_registry.sqlalchemy_store import SqlAlchemyStore
+ from mlflow.webhooks.delivery import deliver_webhook
++from mlflow.webhooks.delivery import test_webhook as send_test_webhook
+ 
+ 
+ @pytest.fixture
+@@ -101,3 +102,20 @@ def test_deliver_webhook_no_exception_for_file_store(
+         # _deliver_webhook_impl should not be called, so no error should be logged
+         mock_impl.assert_not_called()
+         mock_logger.error.assert_not_called()
++
++
++def test_test_webhook_rejects_private_ip():
++    event = WebhookEvent(WebhookEntity.MODEL_VERSION, WebhookAction.CREATED)
++    webhook = Webhook(
++        webhook_id="wh-1",
++        name="test",
++        url="https://localhost/hook",
++        events=[event],
++        creation_timestamp=0,
++        last_updated_timestamp=0,
++    )
++
++    result = send_test_webhook(webhook)
++
++    assert result.success is False
++    assert "must not resolve to a non-public" in result.error_message
+diff --git a/tests/webhooks/test_e2e.py b/tests/webhooks/test_e2e.py
+index 0dc8a2b21..0a0c21da8 100644
+--- a/tests/webhooks/test_e2e.py
++++ b/tests/webhooks/test_e2e.py
+@@ -64,6 +64,7 @@ def _run_mlflow_server(tmp_path: Path) -> Generator[str, None, None]:
+                 "MLFLOW_WEBHOOK_REQUEST_MAX_RETRIES": "3",
+                 "MLFLOW_WEBHOOK_REQUEST_TIMEOUT": "10",
+                 "MLFLOW_WEBHOOK_CACHE_TTL": "0",  # Disable caching for tests
++                "MLFLOW_WEBHOOK_ALLOW_PRIVATE_IPS": "true",  # Allow localhost in e2e tests
+             }
+         ),
+     ) as prc:

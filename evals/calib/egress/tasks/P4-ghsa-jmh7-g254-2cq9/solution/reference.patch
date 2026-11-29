@@ -1,0 +1,96 @@
+diff --git a/.changeset/kind-planes-tickle.md b/.changeset/kind-planes-tickle.md
+new file mode 100644
+index 000000000..610d7c9c8
+--- /dev/null
++++ b/.changeset/kind-planes-tickle.md
+@@ -0,0 +1,6 @@
++---
++"gradio": patch
++"gradio_client": patch
++---
++
++fix:Validate proxy url host
+diff --git a/client/python/gradio_client/documentation.py b/client/python/gradio_client/documentation.py
+index 97264d3a8..34f4049bb 100644
+--- a/client/python/gradio_client/documentation.py
++++ b/client/python/gradio_client/documentation.py
+@@ -215,7 +215,10 @@ def document_fn(fn: Callable, cls) -> tuple[str, list[dict], dict, str | None]:
+         return_docs = {}
+     else:
+         return_doc_text = "\n".join(returns)
+-        return_docs = {"annotation": signature.return_annotation, "doc": return_doc_text}
++        return_docs = {
++            "annotation": signature.return_annotation,
++            "doc": return_doc_text,
++        }
+     examples_doc = "\n".join(examples) if len(examples) > 0 else None
+     return description_doc, parameter_docs, return_docs, examples_doc
+ 
+diff --git a/gradio/blocks.py b/gradio/blocks.py
+index 4b5437938..7ebd85127 100644
+--- a/gradio/blocks.py
++++ b/gradio/blocks.py
+@@ -1206,7 +1206,9 @@ class Blocks(BlockContext, BlocksEvents, metaclass=BlocksMeta):
+         config = copy.deepcopy(config)
+         components_config = config["components"]
+         original_mapping: dict[int, Block] = {}
+-        proxy_urls = {proxy_url}
++        proxy_urls: set[str] = set()
++        if httpx.URL(proxy_url).host.endswith(".hf.space"):
++            proxy_urls.add(proxy_url)
+ 
+         def get_block_instance(id: int) -> Block:
+             for block_config in components_config:
+@@ -1230,7 +1232,10 @@ class Blocks(BlockContext, BlocksEvents, metaclass=BlocksMeta):
+ 
+             block_proxy_url = block_config["props"]["proxy_url"]
+             block.proxy_url = block_proxy_url
+-            proxy_urls.add(block_proxy_url)
++            # Only add proxy URLs that point to known Hugging Face Space
++            # hosts to prevent SSRF via malicious configs.
++            if httpx.URL(block_proxy_url).host.endswith(".hf.space"):
++                proxy_urls.add(block_proxy_url)
+             if (
+                 _selectable := block_config["props"].pop("_selectable", None)
+             ) is not None:
+diff --git a/gradio/components/annotated_image.py b/gradio/components/annotated_image.py
+index 8ca9471ea..15456e112 100644
+--- a/gradio/components/annotated_image.py
++++ b/gradio/components/annotated_image.py
+@@ -132,7 +132,7 @@ class AnnotatedImage(Component):
+         Parameters:
+             payload: Dict of base image and list of annotations.
+         Returns:
+-            Passes its value as a `tuple` consisting of: 
++            Passes its value as a `tuple` consisting of:
+             - `str` filepath to a base image
+             - `list` of annotations.
+             -- Each annotation itself is a `tuple` of a mask (as a `str` filepath to image) and a `str` label.
+@@ -155,7 +155,7 @@ class AnnotatedImage(Component):
+     ) -> AnnotatedImageData | None:
+         """
+         Parameters:
+-            value: Expects a tuple consisting of a base image and list of annotations: a `tuple[Image, list[Annotation]]`. 
++            value: Expects a tuple consisting of a base image and list of annotations: a `tuple[Image, list[Annotation]]`.
+                 - The `Image` itself can be `str` filepath, `numpy.ndarray`, or `PIL.Image`.
+                 - Each `Annotation` is a `tuple[Mask, str]`.
+                 -- The `Mask` can be either a `tuple` of 4 `int`'s representing the bounding box coordinates (x1, y1, x2, y2), or 0-1 confidence mask in the form of a `numpy.ndarray` of the same shape as the image.
+diff --git a/gradio/routes.py b/gradio/routes.py
+index 382908db2..20e599167 100644
+--- a/gradio/routes.py
++++ b/gradio/routes.py
+@@ -367,9 +367,12 @@ class App(FastAPI):
+         )
+         if not is_safe_url:
+             raise PermissionError("This URL cannot be proxied.")
+-        is_hf_url = url.host.endswith(".hf.space")
++        # Only allow proxying to Hugging Face Space URLs to prevent SSRF
++        # via malicious proxy_url values in untrusted configs.
++        if not url.host.endswith(".hf.space"):
++            raise PermissionError("This URL cannot be proxied.")
+         headers = {}
+-        if Context.token is not None and is_hf_url:
++        if Context.token is not None:
+             headers["Authorization"] = f"Bearer {Context.token}"
+         rp_req = client.build_request("GET", url, headers=headers)
+         return rp_req

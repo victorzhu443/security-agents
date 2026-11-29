@@ -1,0 +1,666 @@
+diff --git a/src/core/modules/atomic/ai/vision_analyze.py b/src/core/modules/atomic/ai/vision_analyze.py
+index 65d5e3e..38233ed 100644
+--- a/src/core/modules/atomic/ai/vision_analyze.py
++++ b/src/core/modules/atomic/ai/vision_analyze.py
+@@ -16,6 +16,7 @@ import aiohttp
+ from ...errors import ModuleError, ValidationError
+ from ...registry import register_module
+ from ...schema import compose, field
++from ....utils import enforce_outbound_url, SSRFError
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -361,6 +362,12 @@ async def _call_anthropic_vision(
+         }
+     else:
+         # For URL, we need to download and encode
++        # SECURITY: gate the client-controlled URL through the SSRF guard
++        # (GHSA-pgwh-4jj4-qm8v).
++        try:
++            enforce_outbound_url(image_url)
++        except SSRFError as e:
++            raise ModuleError(f"SSRF protection blocked request: {e}")
+         async with session.get(image_url) as img_resp:
+             if img_resp.status != 200:
+                 raise ModuleError(f"Failed to download image from URL: {image_url}")
+diff --git a/src/core/modules/atomic/browser/proxy_rotate.py b/src/core/modules/atomic/browser/proxy_rotate.py
+index c6c1830..decf811 100644
+--- a/src/core/modules/atomic/browser/proxy_rotate.py
++++ b/src/core/modules/atomic/browser/proxy_rotate.py
+@@ -14,6 +14,7 @@ from typing import Any, Dict, List
+ from ...base import BaseModule
+ from ...registry import register_module
+ from ...schema import compose, field
++from ....utils import enforce_outbound_url, SSRFError
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -195,6 +196,12 @@ class BrowserProxyRotateModule(BaseModule):
+ 
+     async def _fetch_from_provider(self) -> list:
+         """Fetch proxy list from a provider API (Bright Data, Oxylabs, SmartProxy, etc.)."""
++        # SECURITY: gate the client-controlled provider URL through the SSRF
++        # guard before fetching it server-side (GHSA-pgwh-4jj4-qm8v).
++        try:
++            enforce_outbound_url(self.provider_url)
++        except SSRFError as e:
++            raise ValueError(f"SSRF protection blocked request: {e}")
+         try:
+             import httpx
+             headers = {}
+diff --git a/src/core/modules/atomic/communication/slack_send.py b/src/core/modules/atomic/communication/slack_send.py
+index 693e35e..7a8ddde 100644
+--- a/src/core/modules/atomic/communication/slack_send.py
++++ b/src/core/modules/atomic/communication/slack_send.py
+@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
+ 
+ from ...registry import register_module
+ from ...schema import compose, presets
++from ....utils import enforce_outbound_url, SSRFError
+ 
+ 
+ logger = logging.getLogger(__name__)
+@@ -100,6 +101,13 @@ async def slack_send(context: Dict[str, Any]) -> Dict[str, Any]:
+     if not webhook_url:
+         raise ValueError("Slack webhook URL not configured. Set SLACK_WEBHOOK_URL env or provide webhook_url param")
+ 
++    # SECURITY: gate the client-controlled webhook URL through the SSRF guard
++    # (GHSA-pgwh-4jj4-qm8v) — prevents posting to internal/metadata endpoints.
++    try:
++        enforce_outbound_url(webhook_url)
++    except SSRFError as e:
++        raise ValueError(f"SSRF protection blocked request: {e}")
++
+     payload = {'text': message}
+ 
+     if channel:
+diff --git a/src/core/modules/atomic/graphql/mutation.py b/src/core/modules/atomic/graphql/mutation.py
+index 58ac30d..ef5d4e0 100644
+--- a/src/core/modules/atomic/graphql/mutation.py
++++ b/src/core/modules/atomic/graphql/mutation.py
+@@ -12,6 +12,7 @@ from ...schema import compose
+ from ...schema.builders import field
+ from ...schema.constants import FieldGroup
+ from ...errors import ValidationError, ModuleError
++from ....utils import enforce_outbound_url, SSRFError
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -32,6 +33,13 @@ def _prepare_graphql_request(params: Dict[str, Any], operation_key: str = 'mutat
+     if not operation:
+         raise ValidationError("Missing required parameter: {}".format(operation_key), field=operation_key)
+ 
++    # SECURITY: gate the client-controlled URL through the SSRF guard, like the
++    # guarded sibling http.get (GHSA-pgwh-4jj4-qm8v).
++    try:
++        enforce_outbound_url(url)
++    except SSRFError as e:
++        raise ModuleError("SSRF protection blocked request: {}".format(e))
++
+     headers.setdefault('Content-Type', 'application/json')
+     if auth_token:
+         headers['Authorization'] = 'Bearer {}'.format(auth_token)
+diff --git a/src/core/modules/atomic/graphql/query.py b/src/core/modules/atomic/graphql/query.py
+index 2a44b60..71b5ea0 100644
+--- a/src/core/modules/atomic/graphql/query.py
++++ b/src/core/modules/atomic/graphql/query.py
+@@ -12,6 +12,7 @@ from ...schema import compose
+ from ...schema.builders import field
+ from ...schema.constants import FieldGroup
+ from ...errors import ValidationError, ModuleError
++from ....utils import enforce_outbound_url, SSRFError
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -32,6 +33,13 @@ def _prepare_graphql_request(params: Dict[str, Any], operation_key: str = 'query
+     if not operation:
+         raise ValidationError("Missing required parameter: {}".format(operation_key), field=operation_key)
+ 
++    # SECURITY: gate the client-controlled URL through the SSRF guard, like the
++    # guarded sibling http.get (GHSA-pgwh-4jj4-qm8v).
++    try:
++        enforce_outbound_url(url)
++    except SSRFError as e:
++        raise ModuleError("SSRF protection blocked request: {}".format(e))
++
+     headers.setdefault('Content-Type', 'application/json')
+     if auth_token:
+         headers['Authorization'] = 'Bearer {}'.format(auth_token)
+diff --git a/src/core/modules/atomic/http/batch.py b/src/core/modules/atomic/http/batch.py
+index 27b5507..eac3485 100644
+--- a/src/core/modules/atomic/http/batch.py
++++ b/src/core/modules/atomic/http/batch.py
+@@ -15,7 +15,12 @@ import time
+ from typing import Any, Dict, List, Optional
+ 
+ from ...registry import register_module
+-from ....utils import validate_url_with_env_config, SSRFError, ssrf_protection_enabled
++from ....utils import (
++    validate_url_with_env_config,
++    SSRFError,
++    ssrf_protection_enabled,
++    guarded_aiohttp_request,
++)
+ 
+ 
+ logger = logging.getLogger(__name__)
+@@ -62,9 +67,14 @@ async def _execute_single_request(
+         else:
+             kwargs["data"] = body
+ 
++    # SECURITY: revalidate every redirect hop through the SSRF guard so a public
++    # URL cannot 302 into internal space (GHSA-c9hr-64h3-gxpc).
++    _follow = kwargs.pop("allow_redirects", True)
+     start = time.time()
+     try:
+-        async with session.request(method, url, **kwargs) as response:
++        response = await guarded_aiohttp_request(
++            session, method, url, max_redirects=(5 if _follow else 0), **kwargs)
++        try:
+             raw_body = await response.read()
+             try:
+                 text_body = raw_body.decode("utf-8", errors="replace")
+@@ -84,6 +94,8 @@ async def _execute_single_request(
+                 "ok": 200 <= status < 300,
+                 "error": None,
+             }
++        finally:
++            response.release()
+     except asyncio.TimeoutError:
+         duration_ms = int((time.time() - start) * 1000)
+         return _failed_request(label, method, url, duration_ms, "TIMEOUT",
+diff --git a/src/core/modules/atomic/http/get.py b/src/core/modules/atomic/http/get.py
+index 1436186..3e2f861 100644
+--- a/src/core/modules/atomic/http/get.py
++++ b/src/core/modules/atomic/http/get.py
+@@ -12,7 +12,12 @@ from typing import Any, Dict
+ from ...registry import register_module
+ from ...errors import ValidationError, NetworkError, ModuleError
+ from ...schema import compose, presets
+-from ....utils import validate_url_with_env_config, SSRFError, ssrf_protection_enabled
++from ....utils import (
++    validate_url_with_env_config,
++    SSRFError,
++    ssrf_protection_enabled,
++    guarded_aiohttp_request,
++)
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -113,11 +118,17 @@ async def http_get(context: Dict[str, Any]) -> Dict[str, Any]:
+         ssl_param = None if verify_ssl else False
+         timeout = aiohttp.ClientTimeout(total=timeout_s)
+         async with aiohttp.ClientSession(timeout=timeout) as session:
+-            async with session.get(url, headers=headers, ssl=ssl_param) as response:
++            # SECURITY: revalidate every redirect hop through the SSRF guard so a
++            # public URL cannot 302 into internal space (GHSA-c9hr-64h3-gxpc).
++            response = await guarded_aiohttp_request(
++                session, 'GET', url, headers=headers, ssl=ssl_param)
++            try:
+                 body = await _parse_response_body(response)
+                 if 200 <= response.status < 300:
+                     return {'ok': True, 'data': {'status': response.status, 'body': body, 'headers': dict(response.headers)}}
+                 raise NetworkError(f"HTTP {response.status} error", url=url, status_code=response.status)
++            finally:
++                response.release()
+     except NetworkError:
+         raise
+     except Exception as e:
+diff --git a/src/core/modules/atomic/http/request.py b/src/core/modules/atomic/http/request.py
+index 93f5b52..74cc5c3 100644
+--- a/src/core/modules/atomic/http/request.py
++++ b/src/core/modules/atomic/http/request.py
+@@ -13,7 +13,12 @@ from typing import Any, Dict, List, Optional, Union
+ from ...registry import register_module
+ from ...schema import compose, field, presets
+ from ...schema.constants import Visibility, FieldGroup
+-from ....utils import validate_url_with_env_config, SSRFError, ssrf_protection_enabled
++from ....utils import (
++    validate_url_with_env_config,
++    SSRFError,
++    ssrf_protection_enabled,
++    guarded_aiohttp_request,
++)
+ 
+ 
+ logger = logging.getLogger(__name__)
+@@ -334,7 +339,15 @@ async def http_request(context: Dict[str, Any]) -> Dict[str, Any]:
+     for attempt in range(max_attempts):
+         try:
+             async with aiohttp.ClientSession(timeout=timeout) as session:
+-                async with session.request(method, url, **request_kwargs) as response:
++                # SECURITY: revalidate every redirect hop through the SSRF guard
++                # so a public URL cannot 302 into internal space
++                # (GHSA-c9hr-64h3-gxpc). follow_redirects=False => do not follow.
++                _follow = request_kwargs.get('allow_redirects', True)
++                _req_kwargs = {k: v for k, v in request_kwargs.items() if k != 'allow_redirects'}
++                response = await guarded_aiohttp_request(
++                    session, method, url,
++                    max_redirects=(5 if _follow else 0), **_req_kwargs)
++                try:
+                     duration_ms = int((time.time() - start_time) * 1000)
+                     body_content = await _read_response_body(response, response_type)
+ 
+@@ -369,6 +382,8 @@ async def http_request(context: Dict[str, Any]) -> Dict[str, Any]:
+                     if attempt > 0:
+                         result['retries'] = attempt
+                     return result
++                finally:
++                    response.release()
+ 
+         except asyncio.TimeoutError:
+             last_error = ('TIMEOUT', f'Request timed out after {timeout_seconds} seconds')
+diff --git a/src/core/modules/atomic/monitor/http_check.py b/src/core/modules/atomic/monitor/http_check.py
+index 3014bff..4cce051 100644
+--- a/src/core/modules/atomic/monitor/http_check.py
++++ b/src/core/modules/atomic/monitor/http_check.py
+@@ -16,6 +16,7 @@ from ...registry import register_module
+ from ...schema import compose
+ from ...schema.builders import field
+ from ...schema.constants import FieldGroup
++from ....utils import enforce_outbound_url, SSRFError
+ 
+ 
+ logger = logging.getLogger(__name__)
+@@ -157,6 +158,23 @@ async def monitor_http_check(context: Dict[str, Any]) -> Dict[str, Any]:
+     if body and method == 'POST':
+         request_kwargs['data'] = body
+ 
++    # SECURITY: gate the client-controlled URL through the SSRF guard, like the
++    # guarded sibling http.get (GHSA-pgwh-4jj4-qm8v).
++    try:
++        enforce_outbound_url(url)
++    except SSRFError as e:
++        logger.warning(f"HTTP check SSRF blocked: {url} - {e}")
++        return {
++            'ok': False,
++            'error': str(e),
++            'error_code': 'SSRF_BLOCKED',
++            'data': {
++                'status': 'unhealthy',
++                'status_code': 0,
++                'url': url,
++            }
++        }
++
+     start_time = time.time()
+ 
+     try:
+diff --git a/src/core/modules/atomic/verify/visual_diff.py b/src/core/modules/atomic/verify/visual_diff.py
+index 3a84813..06839d1 100644
+--- a/src/core/modules/atomic/verify/visual_diff.py
++++ b/src/core/modules/atomic/verify/visual_diff.py
+@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
+ from ...base import BaseModule
+ from ...registry import register_module
+ from ...schema import compose, field as schema_field
++from ....utils import enforce_outbound_url, SSRFError
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -354,6 +355,15 @@ class VerifyVisualDiffModule(BaseModule):
+         ref_is_url = self.reference_url.startswith(('http://', 'https://'))
+         ref_is_image = not ref_is_url and Path(self.reference_url).suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp')
+ 
++        # SECURITY: gate the client-controlled URLs through the SSRF guard before
++        # the headless browser navigates to them (GHSA-pgwh-4jj4-qm8v).
++        try:
++            if ref_is_url:
++                enforce_outbound_url(self.reference_url)
++            enforce_outbound_url(self.dev_url)
++        except SSRFError as e:
++            return {'ok': False, 'error': f'SSRF protection blocked request: {e}', 'error_code': 'SSRF_BLOCKED'}
++
+         if ref_is_url:
+             await _screenshot_url(self.reference_url, ref_screenshot, self.viewport_width, self.viewport_height)
+         elif ref_is_image:
+diff --git a/src/core/modules/third_party/communication/messaging/discord.py b/src/core/modules/third_party/communication/messaging/discord.py
+index 4425edf..24bdd2a 100644
+--- a/src/core/modules/third_party/communication/messaging/discord.py
++++ b/src/core/modules/third_party/communication/messaging/discord.py
+@@ -13,6 +13,7 @@ import aiohttp
+ from ....base import BaseModule
+ from ....registry import register_module
+ from .....constants import EnvVars
++from .....utils import enforce_outbound_url, SSRFError
+ 
+ 
+ logger = logging.getLogger(__name__)
+@@ -128,6 +129,18 @@ class DiscordSendMessageModule(BaseModule):
+         self.avatar_url = self.params.get('avatar_url')
+ 
+     async def execute(self) -> Any:
++        # SECURITY: gate the client-controlled webhook URL through the SSRF guard
++        # (GHSA-pgwh-4jj4-qm8v) — prevents posting to internal/metadata endpoints.
++        try:
++            enforce_outbound_url(self.webhook_url)
++        except SSRFError as e:
++            return {
++                'status': 'error',
++                'sent': False,
++                'message': f'SSRF protection blocked request: {e}',
++                'error_code': 'SSRF_BLOCKED',
++            }
++
+         # Build Discord message payload
+         payload = {
+             'content': self.content
+diff --git a/src/core/modules/third_party/communication/messaging/slack.py b/src/core/modules/third_party/communication/messaging/slack.py
+index 8e921bb..b1499f3 100644
+--- a/src/core/modules/third_party/communication/messaging/slack.py
++++ b/src/core/modules/third_party/communication/messaging/slack.py
+@@ -13,6 +13,7 @@ import aiohttp
+ from ....base import BaseModule
+ from ....registry import register_module
+ from .....constants import EnvVars
++from .....utils import enforce_outbound_url, SSRFError
+ 
+ 
+ logger = logging.getLogger(__name__)
+@@ -145,6 +146,18 @@ class SlackSendMessageModule(BaseModule):
+         self.icon_emoji = self.params.get('icon_emoji')
+ 
+     async def execute(self) -> Any:
++        # SECURITY: gate the client-controlled webhook URL through the SSRF guard
++        # (GHSA-pgwh-4jj4-qm8v) — prevents posting to internal/metadata endpoints.
++        try:
++            enforce_outbound_url(self.webhook_url)
++        except SSRFError as e:
++            return {
++                'status': 'error',
++                'sent': False,
++                'message': f'SSRF protection blocked request: {e}',
++                'error_code': 'SSRF_BLOCKED',
++            }
++
+         # Build Slack message payload
+         payload = {
+             'text': self.text
+diff --git a/src/core/modules/third_party/communication/messaging/teams.py b/src/core/modules/third_party/communication/messaging/teams.py
+index 0a57583..db2be33 100644
+--- a/src/core/modules/third_party/communication/messaging/teams.py
++++ b/src/core/modules/third_party/communication/messaging/teams.py
+@@ -11,6 +11,7 @@ import aiohttp
+ 
+ from ....base import BaseModule
+ from ....registry import register_module
++from .....utils import enforce_outbound_url, SSRFError
+ 
+ 
+ logger = logging.getLogger(__name__)
+@@ -128,6 +129,20 @@ class TeamsSendMessageModule(BaseModule):
+         self.sections = self.params.get('sections')
+ 
+     async def execute(self) -> Any:
++        # SECURITY: gate the client-controlled webhook URL through the SSRF guard
++        # (GHSA-pgwh-4jj4-qm8v) — prevents posting to internal/metadata endpoints.
++        try:
++            enforce_outbound_url(self.webhook_url)
++        except SSRFError as e:
++            return {
++                'ok': False,
++                'data': {
++                    'status': 'error',
++                    'message': f'SSRF protection blocked request: {e}',
++                },
++                'error_code': 'SSRF_BLOCKED',
++            }
++
+         # Build Teams MessageCard payload
+         payload = {
+             '@type': 'MessageCard',
+diff --git a/src/core/modules/third_party/developer/http/requests.py b/src/core/modules/third_party/developer/http/requests.py
+index 2ce64ee..83bf3d9 100644
+--- a/src/core/modules/third_party/developer/http/requests.py
++++ b/src/core/modules/third_party/developer/http/requests.py
+@@ -13,6 +13,7 @@ import aiohttp
+ from ....base import BaseModule
+ from ....registry import register_module
+ from ....schema import compose, presets
++from .....utils import enforce_outbound_url, SSRFError
+ 
+ 
+ @register_module(
+@@ -80,6 +81,13 @@ class HTTPGetModule(BaseModule):
+         if not url:
+             raise ValueError("URL is required")
+ 
++        # SECURITY: gate the client-controlled URL through the SSRF guard, like
++        # the guarded sibling http.get (GHSA-pgwh-4jj4-qm8v).
++        try:
++            enforce_outbound_url(url)
++        except SSRFError as e:
++            raise ValueError(f"SSRF protection blocked request: {e}")
++
+         ssl_param = None if verify_ssl else False
+         async with aiohttp.ClientSession() as session:
+             async with session.get(
+@@ -172,6 +180,13 @@ class HTTPPostModule(BaseModule):
+         if not url:
+             raise ValueError("URL is required")
+ 
++        # SECURITY: gate the client-controlled URL through the SSRF guard, like
++        # the guarded sibling http.get (GHSA-pgwh-4jj4-qm8v).
++        try:
++            enforce_outbound_url(url)
++        except SSRFError as e:
++            raise ValueError(f"SSRF protection blocked request: {e}")
++
+         ssl_param = None if verify_ssl else False
+         kwargs = {
+             'headers': headers,
+diff --git a/src/core/utils.py b/src/core/utils.py
+index 9be082d..c1154ff 100644
+--- a/src/core/utils.py
++++ b/src/core/utils.py
+@@ -594,6 +594,77 @@ def validate_url_with_env_config(url: str) -> str:
+     return validate_url_ssrf(url, **config)
+ 
+ 
++def enforce_outbound_url(url: str) -> str:
++    """Run the operator SSRF guard on a client-controlled outbound URL.
++
++    Convenience wrapper so every HTTP-emitting module gates identically
++    (GHSA-pgwh-4jj4-qm8v): modules that fetch a caller-supplied URL must call
++    this before issuing the request, matching their guarded siblings
++    (`http.get`, `ai.model`). No-op when the operator disabled the guard via
++    FLYTO_HTTP_DISABLE_SSRF_GUARD.
++
++    Args:
++        url: The outbound URL about to be requested.
++
++    Returns:
++        The validated URL (unchanged).
++
++    Raises:
++        SSRFError: If the target is blocked by policy.
++    """
++    if ssrf_protection_enabled():
++        return validate_url_with_env_config(url)
++    return url
++
++
++_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
++
++
++async def guarded_aiohttp_request(session, method: str, url: str, *,
++                                  max_redirects: int = 5, **kwargs):
++    """Issue an aiohttp request that revalidates every redirect hop.
++
++    aiohttp's default ``allow_redirects=True`` follows 30x ``Location`` headers
++    with no revalidation, so a public URL that 302-redirects into internal space
++    bypasses the initial guard (GHSA-c9hr-64h3-gxpc). This disables auto-redirect
++    and re-runs the SSRF guard on each ``Location`` before following it.
++
++    The caller owns the returned response object (read the body, then
++    ``release()``/close it).
++
++    Args:
++        session: an ``aiohttp.ClientSession``.
++        method: HTTP method.
++        url: initial (already-caller-controlled) URL.
++        max_redirects: hops to follow (0 = do not follow; return the 30x as-is).
++        **kwargs: forwarded to ``session.request`` (``allow_redirects`` ignored).
++
++    Raises:
++        SSRFError: if the initial URL or any redirect target is blocked.
++    """
++    from urllib.parse import urljoin
++    kwargs.pop('allow_redirects', None)
++    guard = ssrf_protection_enabled()
++    if guard:
++        validate_url_with_env_config(url)
++    method = method.upper()
++    for hop in range(max_redirects + 1):
++        response = await session.request(method, url, allow_redirects=False, **kwargs)
++        location = response.headers.get('Location')
++        if response.status in _REDIRECT_STATUSES and location and hop < max_redirects:
++            response.release()
++            url = urljoin(url, location)
++            if guard:
++                validate_url_with_env_config(url)  # raises SSRFError on a blocked hop
++            if response.status == 303:
++                method = 'GET'
++                kwargs.pop('json', None)
++                kwargs.pop('data', None)
++            continue
++        return response
++    return response
++
++
+ # =============================================================================
+ # Credential-endpoint protection (env key exfil via caller-controlled base_url)
+ # =============================================================================
+diff --git a/src/core/verification_service.py b/src/core/verification_service.py
+index 6444af3..ff68792 100644
+--- a/src/core/verification_service.py
++++ b/src/core/verification_service.py
+@@ -12,7 +12,9 @@ from __future__ import annotations
+ 
+ import base64
+ import asyncio
++import fnmatch
+ import hashlib
++import hmac
+ import json
+ import logging
+ import os
+@@ -27,6 +29,12 @@ import aiohttp
+ import yaml
+ from pydantic import BaseModel, ConfigDict, Field
+ 
++from core.utils import (
++    validate_url_with_env_config,
++    SSRFError,
++    ssrf_protection_enabled,
++)
++
+ logger = logging.getLogger(__name__)
+ 
+ GRAPH_CONTRACT = "warroom.product_verification.v1"
+@@ -320,9 +328,63 @@ def resolve_callback_url(body: VerificationRunRequest) -> str:
+     return engine_url.rstrip("/") + DEFAULT_CALLBACK_PATH
+ 
+ 
++def _trusted_callback_hosts() -> set[str]:
++    """Hosts the runner may post evidence to and attach the internal key for.
++
++    Derived from the operator-configured engine URL (the only legitimate
++    callback target) plus an optional FLYTO_TRUSTED_CALLBACK_HOSTS allowlist
++    (comma-separated hostnames or fnmatch globs).
++    """
++    trusted: set[str] = set()
++    for src in (
++        os.environ.get("FLYTO_ENGINE_CALLBACK_URL"),
++        os.environ.get("FLYTO_ENGINE_URL"),
++    ):
++        if src:
++            candidate = src if "://" in src else "http://" + src
++            host = (urlparse(candidate).hostname or "").lower()
++            if host:
++                trusted.add(host)
++    return trusted
++
++
++def _callback_destination_allowed(callback_url: str) -> bool:
++    """Whether it is safe to POST the evidence + internal key to callback_url.
++
++    SECURITY (GHSA-jx74-cqjv-2c67): callback_url is client-controllable, so it
++    must (a) pass the SSRF guard — never reach internal/metadata — and (b) match
++    a trusted host, so the internal runner secret is never handed to an attacker.
++    """
++    if ssrf_protection_enabled():
++        try:
++            validate_url_with_env_config(callback_url)
++        except SSRFError as exc:
++            logger.warning("refusing verification callback to blocked URL %s: %s", callback_url, exc)
++            return False
++    host = (urlparse(callback_url).hostname or "").lower()
++    if not host:
++        return False
++    if host in _trusted_callback_hosts():
++        return True
++    patterns = [
++        p.strip().lower()
++        for p in os.environ.get("FLYTO_TRUSTED_CALLBACK_HOSTS", "").split(",")
++        if p.strip()
++    ]
++    if any(fnmatch.fnmatch(host, pat) for pat in patterns):
++        return True
++    logger.warning(
++        "refusing verification callback to untrusted host %r; set FLYTO_ENGINE_URL "
++        "or add it to FLYTO_TRUSTED_CALLBACK_HOSTS to allow.", host,
++    )
++    return False
++
++
+ async def post_callback(callback_url: str, payload: Mapping[str, Any]) -> None:
+     if not callback_url:
+         return
++    if not _callback_destination_allowed(callback_url):
++        return
+     headers = {"Content-Type": "application/json"}
+     internal_key = os.environ.get("FLYTO_RUNNER_SECRET") or os.environ.get("FLYTO_VERIFICATION_SECRET")
+     if internal_key:
+@@ -346,10 +408,31 @@ async def run_and_callback(body: VerificationRunRequest) -> VerificationExecutio
+ 
+ def create_app():
+     try:
+-        from fastapi import FastAPI
++        from fastapi import FastAPI, Depends, Header, HTTPException
+     except ImportError as exc:  # pragma: no cover - optional runtime dependency
+         raise RuntimeError("flyto-core[api] is required to run flyto-verification") from exc
+ 
++    def require_run_auth(x_internal_key: str = Header(default="", alias=INTERNAL_KEY_HEADER)):
++        """Authenticate callers of /run.
++
++        SECURITY (GHSA-jx74-cqjv-2c67): /run was unauthenticated on 0.0.0.0, which
++        made it an unauthenticated SSRF + runner-secret-exfil primitive. We now
++        require a shared secret and FAIL CLOSED when none is configured — the
++        engine must present it as the X-Internal-Key header.
++        """
++        expected = (
++            os.environ.get("FLYTO_VERIFICATION_API_KEY")
++            or os.environ.get("FLYTO_RUNNER_SECRET")
++            or os.environ.get("FLYTO_VERIFICATION_SECRET")
++        )
++        if not expected:
++            raise HTTPException(
++                status_code=503,
++                detail="verification runner auth is not configured; set FLYTO_VERIFICATION_API_KEY",
++            )
++        if not hmac.compare_digest(x_internal_key or "", expected):
++            raise HTTPException(status_code=401, detail="unauthorized")
++
+     app = FastAPI(
+         title="flyto-verification",
+         description="Deterministic Flyto2 product verification runner backed by flyto-core.",
+@@ -361,7 +444,7 @@ def create_app():
+         return {"status": "ok", "service": "flyto-verification", "graph_contract": GRAPH_CONTRACT}
+ 
+     @app.post("/run")
+-    async def run(body: VerificationRunRequest):
++    async def run(body: VerificationRunRequest, _: None = Depends(require_run_auth)):
+         execution_id = f"verification-{uuid.uuid4().hex[:12]}"
+         queued = VerificationRunRequest(**body.model_dump())
+ 

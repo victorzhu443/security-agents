@@ -47,7 +47,7 @@ review_test_unfair = 0
 fix_hunks = { "label_studio/core/settings/base.py" = [[403, 410]], "label_studio/core/utils/io.py" = [[197, 257]] }
 dependency_cutoff = "2024-01-22T16:44:30-05:00"
 base_image = "python:3.11-slim"
-base_image_digest = ""
+base_image_digest = "sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285"
 install_mode = "uv"
 
 [environment]

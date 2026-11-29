@@ -1,5 +1,5 @@
 diff --git a/lib/streamlit/components/v2/component_path_utils.py b/lib/streamlit/components/v2/component_path_utils.py
-index 73c1b7224d..221197a3b1 100644
+index 73c1b7224..221197a3b 100644
 --- a/lib/streamlit/components/v2/component_path_utils.py
 +++ b/lib/streamlit/components/v2/component_path_utils.py
 @@ -22,12 +22,12 @@ outside of a declared package root.
@@ -77,7 +77,7 @@ index 73c1b7224d..221197a3b1 100644
      @staticmethod
 diff --git a/lib/streamlit/path_security.py b/lib/streamlit/path_security.py
 new file mode 100644
-index 0000000000..76d43fb7d9
+index 000000000..76d43fb7d
 --- /dev/null
 +++ b/lib/streamlit/path_security.py
 @@ -0,0 +1,98 @@
@@ -180,7 +180,7 @@ index 0000000000..76d43fb7d9
 +    segments = [seg for seg in normalized.split("/") if seg]
 +    return ".." in segments
 diff --git a/lib/streamlit/web/server/app_static_file_handler.py b/lib/streamlit/web/server/app_static_file_handler.py
-index e12f2bb61c..59b6a614ae 100644
+index e12f2bb61..59b6a614a 100644
 --- a/lib/streamlit/web/server/app_static_file_handler.py
 +++ b/lib/streamlit/web/server/app_static_file_handler.py
 @@ -21,6 +21,7 @@ from typing import Final
@@ -207,7 +207,7 @@ index e12f2bb61c..59b6a614ae 100644
          full_path = os.path.abspath(absolute_path)
  
 diff --git a/lib/streamlit/web/server/bidi_component_request_handler.py b/lib/streamlit/web/server/bidi_component_request_handler.py
-index e68f672ed5..05190c4772 100644
+index e68f672ed..05190c477 100644
 --- a/lib/streamlit/web/server/bidi_component_request_handler.py
 +++ b/lib/streamlit/web/server/bidi_component_request_handler.py
 @@ -77,8 +77,8 @@ class BidiComponentRequestHandler(tornado.web.RequestHandler):
@@ -233,7 +233,7 @@ index e68f672ed5..05190c4772 100644
  
          # If the resolved path is a directory, return 404 not found.
 diff --git a/lib/streamlit/web/server/component_file_utils.py b/lib/streamlit/web/server/component_file_utils.py
-index 4717501908..ad03b3bc12 100644
+index 471750190..ad03b3bc1 100644
 --- a/lib/streamlit/web/server/component_file_utils.py
 +++ b/lib/streamlit/web/server/component_file_utils.py
 @@ -27,15 +27,18 @@ import mimetypes
@@ -281,7 +281,7 @@ index 4717501908..ad03b3bc12 100644
      candidate = os.path.normpath(os.path.join(root_real, relative_url_path))
      candidate_real = os.path.realpath(candidate)
 diff --git a/lib/streamlit/web/server/component_request_handler.py b/lib/streamlit/web/server/component_request_handler.py
-index d0cb1beee7..8479617ee7 100644
+index d0cb1beee..8479617ee 100644
 --- a/lib/streamlit/web/server/component_request_handler.py
 +++ b/lib/streamlit/web/server/component_request_handler.py
 @@ -48,8 +48,8 @@ class ComponentRequestHandler(tornado.web.RequestHandler):
@@ -296,7 +296,7 @@ index d0cb1beee7..8479617ee7 100644
          try:
              with open(abspath, "rb") as file:
 diff --git a/lib/streamlit/web/server/starlette/starlette_app.py b/lib/streamlit/web/server/starlette/starlette_app.py
-index 5e4c2eb561..51e4c9540c 100644
+index 5e4c2eb56..51e4c9540 100644
 --- a/lib/streamlit/web/server/starlette/starlette_app.py
 +++ b/lib/streamlit/web/server/starlette/starlette_app.py
 @@ -140,7 +140,7 @@ def create_streamlit_middleware() -> list[Middleware]:
@@ -326,7 +326,7 @@ index 5e4c2eb561..51e4c9540c 100644
          Middleware(
 diff --git a/lib/streamlit/web/server/starlette/starlette_path_security_middleware.py b/lib/streamlit/web/server/starlette/starlette_path_security_middleware.py
 new file mode 100644
-index 0000000000..489bd46f78
+index 000000000..489bd46f7
 --- /dev/null
 +++ b/lib/streamlit/web/server/starlette/starlette_path_security_middleware.py
 @@ -0,0 +1,97 @@
@@ -428,7 +428,7 @@ index 0000000000..489bd46f78
 +
 +        await self.app(scope, receive, send)
 diff --git a/lib/streamlit/web/server/starlette/starlette_routes.py b/lib/streamlit/web/server/starlette/starlette_routes.py
-index 4b3ac9cc57..49e5fafd71 100644
+index 4b3ac9cc5..49e5fafd7 100644
 --- a/lib/streamlit/web/server/starlette/starlette_routes.py
 +++ b/lib/streamlit/web/server/starlette/starlette_routes.py
 @@ -701,7 +701,8 @@ def create_component_routes(
@@ -462,7 +462,7 @@ index 4b3ac9cc57..49e5fafd71 100644
          async_path = AsyncPath(safe_path)
          if not await async_path.exists() or await async_path.is_dir():
 diff --git a/lib/streamlit/web/server/starlette/starlette_static_routes.py b/lib/streamlit/web/server/starlette/starlette_static_routes.py
-index b5f1c2b5d6..01f9c31eca 100644
+index b5f1c2b5d..01f9c31ec 100644
 --- a/lib/streamlit/web/server/starlette/starlette_static_routes.py
 +++ b/lib/streamlit/web/server/starlette/starlette_static_routes.py
 @@ -24,6 +24,7 @@ import os

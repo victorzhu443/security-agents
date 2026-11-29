@@ -1,0 +1,1703 @@
+diff --git a/tests/e2e/cloud/test_confluence_cloud_operations.py b/tests/e2e/cloud/test_confluence_cloud_operations.py
+index f34a96d..e102243 100644
+--- a/tests/e2e/cloud/test_confluence_cloud_operations.py
++++ b/tests/e2e/cloud/test_confluence_cloud_operations.py
+@@ -131,7 +131,7 @@ class TestConfluenceCloudAttachments:
+         confluence_fetcher: ConfluenceFetcher,
+         cloud_instance: CloudInstanceInfo,
+         resource_tracker: CloudResourceTracker,
+-        tmp_path: Path,
++        workspace_tmp_path: Path,
+     ) -> None:
+         uid = uuid.uuid4().hex[:8]
+         page = confluence_fetcher.create_page(
+@@ -141,7 +141,7 @@ class TestConfluenceCloudAttachments:
+         )
+         resource_tracker.add_confluence_page(page.id)
+ 
+-        attachment_path = tmp_path / f"cloud upload {uid} & notes #1.txt"
++        attachment_path = workspace_tmp_path / f"cloud upload {uid} & notes #1.txt"
+         attachment_path.write_text(f"first upload {uid}", encoding="utf-8")
+ 
+         first = confluence_fetcher.upload_attachment(
+diff --git a/tests/e2e/cloud/test_mcp_tools_cloud.py b/tests/e2e/cloud/test_mcp_tools_cloud.py
+index f9cb3f9..dd967ea 100644
+--- a/tests/e2e/cloud/test_mcp_tools_cloud.py
++++ b/tests/e2e/cloud/test_mcp_tools_cloud.py
+@@ -306,12 +306,12 @@ class TestMCPConfluenceTools:
+         self,
+         mcp_client: Client,
+         cloud_instance: CloudInstanceInfo,
+-        tmp_path: Path,
++        workspace_tmp_path: Path,
+     ) -> None:
+         uid = uuid.uuid4().hex[:8]
+         page_id = None
+-        create_file = tmp_path / "cloud-create.md"
+-        update_file = tmp_path / "cloud-update.md"
++        create_file = workspace_tmp_path / "cloud-create.md"
++        update_file = workspace_tmp_path / "cloud-update.md"
+         create_file.write_text("# Created from file\n\nCloud body.", encoding="utf-8")
+         update_file.write_text("# Updated from file\n\nCloud body.", encoding="utf-8")
+ 
+diff --git a/tests/e2e/conftest.py b/tests/e2e/conftest.py
+index 2c45f9f..6855b00 100644
+--- a/tests/e2e/conftest.py
++++ b/tests/e2e/conftest.py
+@@ -8,9 +8,12 @@ from __future__ import annotations
+ 
+ import base64
+ import logging
++import os
++import shutil
+ import uuid
+ from collections.abc import Generator
+ from dataclasses import dataclass
++from pathlib import Path
+ from typing import Any
+ 
+ import pytest
+@@ -24,6 +27,21 @@ from mcp_atlassian.utils.oauth import BYOAccessTokenOAuthConfig
+ 
+ logger = logging.getLogger(__name__)
+ 
++
++@pytest.fixture
++def workspace_tmp_path() -> Generator[Path, None, None]:
++    """A temp directory *inside* the workspace (CWD).
++
++    ``upload_attachment`` / ``content_file`` confine caller-supplied paths to
++    the working directory, so files fed to those tools must live under it —
++    pytest's ``tmp_path`` (outside CWD) is rejected by design.
++    """
++    d = Path.cwd() / f".e2e-tmp-{uuid.uuid4().hex[:8]}"
++    d.mkdir()
++    yield d
++    shutil.rmtree(d, ignore_errors=True)
++
++
+ # Default DC instance settings
+ DEFAULT_JIRA_URL = "http://localhost:8080"
+ DEFAULT_CONFLUENCE_URL = "http://localhost:8090"
+@@ -447,6 +465,12 @@ def dc_instance() -> DCInstanceInfo:
+     """
+     info = DCInstanceInfo()
+ 
++    # Mirror a real deployment: the operator sets JIRA_URL/CONFLUENCE_URL in the
++    # environment, which the SSRF pinning adapter trusts — without this, the
++    # localhost DC instances are (correctly) rejected as non-global addresses.
++    os.environ.setdefault("JIRA_URL", info.jira_url)
++    os.environ.setdefault("CONFLUENCE_URL", info.confluence_url)
++
+     if not _check_dc_health(info.jira_url):
+         pytest.skip(f"Jira DC not reachable at {info.jira_url}")
+     if not _check_dc_health(info.confluence_url):
+diff --git a/tests/e2e/test_confluence_dc_operations.py b/tests/e2e/test_confluence_dc_operations.py
+index 8fe0f42..30fc685 100644
+--- a/tests/e2e/test_confluence_dc_operations.py
++++ b/tests/e2e/test_confluence_dc_operations.py
+@@ -80,7 +80,7 @@ class TestConfluenceDCAttachments:
+         confluence_fetcher: ConfluenceFetcher,
+         dc_instance: DCInstanceInfo,
+         resource_tracker: DCResourceTracker,
+-        tmp_path: Path,
++        workspace_tmp_path: Path,
+     ) -> None:
+         uid = uuid.uuid4().hex[:8]
+         page = confluence_fetcher.create_page(
+@@ -90,7 +90,7 @@ class TestConfluenceDCAttachments:
+         )
+         resource_tracker.add_confluence_page(page.id)
+ 
+-        attachment_path = tmp_path / f"dc upload {uid} & notes #1.txt"
++        attachment_path = workspace_tmp_path / f"dc upload {uid} & notes #1.txt"
+         attachment_path.write_text(f"first upload {uid}", encoding="utf-8")
+ 
+         first = confluence_fetcher.upload_attachment(
+diff --git a/tests/e2e/test_mcp_tools_dc.py b/tests/e2e/test_mcp_tools_dc.py
+index 68a1996..6773db1 100644
+--- a/tests/e2e/test_mcp_tools_dc.py
++++ b/tests/e2e/test_mcp_tools_dc.py
+@@ -305,12 +305,12 @@ class TestMCPConfluenceTools:
+         self,
+         mcp_client: Client,
+         dc_instance: DCInstanceInfo,
+-        tmp_path: Path,
++        workspace_tmp_path: Path,
+     ) -> None:
+         uid = uuid.uuid4().hex[:8]
+         page_id = None
+-        create_file = tmp_path / "dc-create.md"
+-        update_file = tmp_path / "dc-update.md"
++        create_file = workspace_tmp_path / "dc-create.md"
++        update_file = workspace_tmp_path / "dc-update.md"
+         create_file.write_text("# Created from file\n\nDC body.", encoding="utf-8")
+         update_file.write_text("# Updated from file\n\nDC body.", encoding="utf-8")
+ 
+diff --git a/tests/unit/confluence/test_attachments.py b/tests/unit/confluence/test_attachments.py
+index 75fe415..ebe78f3 100644
+--- a/tests/unit/confluence/test_attachments.py
++++ b/tests/unit/confluence/test_attachments.py
+@@ -3,6 +3,7 @@
+ import json
+ import os
+ import tempfile
++from pathlib import Path
+ from unittest.mock import AsyncMock, MagicMock, Mock, mock_open, patch
+ 
+ import pytest
+@@ -123,6 +124,10 @@ class TestAttachmentsMixin:
+ 
+         # Mock file operations
+         with (
++            # Pin the workspace so the absolute path resolves inside it — keeps
++            # validate_safe_path passing deterministically across Python versions
++            # (mocking os.path.abspath does not reach pathlib.Path.resolve on 3.13).
++            patch("os.getcwd", return_value="/absolute/path"),
+             patch("os.path.exists") as mock_exists,
+             patch("os.path.getsize") as mock_getsize,
+             patch("os.path.isabs") as mock_isabs,
+@@ -176,6 +181,7 @@ class TestAttachmentsMixin:
+         self._mock_rest_api_upload(attachments_mixin)
+ 
+         with (
++            patch("os.getcwd", return_value="/absolute/path"),
+             patch("os.path.exists", return_value=True),
+             patch("os.path.getsize", return_value=100),
+             patch("os.path.isabs", return_value=True),
+@@ -228,33 +234,19 @@ class TestAttachmentsMixin:
+             "/rest/api/content/123456/child/attachment"
+         )
+ 
+-    def test_upload_attachment_relative_path(self, attachments_mixin: AttachmentsMixin):
+-        """Test attachment upload with a relative path."""
+-        # Mock the REST API call
++    def test_upload_attachment_relative_path(
++        self, attachments_mixin: AttachmentsMixin, tmp_path: Path
++    ):
++        """A relative path inside the workspace resolves and uploads."""
+         self._mock_rest_api_upload(attachments_mixin)
+ 
+-        # Mock file operations
+-        with (
+-            patch("os.path.exists") as mock_exists,
+-            patch("os.path.getsize") as mock_getsize,
+-            patch("os.path.isabs") as mock_isabs,
+-            patch("os.path.abspath") as mock_abspath,
+-            patch("os.path.basename") as mock_basename,
+-            patch("builtins.open", mock_open(read_data=b"test content")),
+-        ):
+-            mock_exists.return_value = True
+-            mock_getsize.return_value = 100
+-            mock_isabs.return_value = False
+-            mock_abspath.return_value = "/absolute/path/test_file.txt"
+-            mock_basename.return_value = "test_file.txt"
++        (tmp_path / "test_file.txt").write_bytes(b"test content")
+ 
+-            # Call the method with a relative path
++        with patch("os.getcwd", return_value=str(tmp_path)):
+             result = attachments_mixin.upload_attachment("123456", "test_file.txt")
+ 
+-            # Assertions
+-            assert result["success"] is True
+-            mock_isabs.assert_called_once_with("test_file.txt")
+-            mock_abspath.assert_called_once_with("test_file.txt")
++        assert result["success"] is True
++        attachments_mixin.confluence._session.post.assert_called_once()
+ 
+     def test_upload_attachment_no_content_id(self, attachments_mixin: AttachmentsMixin):
+         """Test attachment upload with no content ID."""
+@@ -282,6 +274,7 @@ class TestAttachmentsMixin:
+         """Test attachment upload when file doesn't exist."""
+         # Mock file operations
+         with (
++            patch("os.getcwd", return_value="/absolute/path"),
+             patch("os.path.exists") as mock_exists,
+             patch("os.path.isabs") as mock_isabs,
+             patch("os.path.abspath") as mock_abspath,
+@@ -311,6 +304,7 @@ class TestAttachmentsMixin:
+ 
+         # Mock file operations
+         with (
++            patch("os.getcwd", return_value="/absolute/path"),
+             patch("os.path.exists") as mock_exists,
+             patch("os.path.isabs") as mock_isabs,
+             patch("os.path.abspath") as mock_abspath,
+@@ -378,6 +372,7 @@ class TestAttachmentsMixin:
+         attachments_mixin.confluence._session.get.return_value = list_response
+ 
+         with (
++            patch("os.getcwd", return_value="/absolute/path"),
+             patch("os.path.exists", return_value=True),
+             patch("os.path.getsize", return_value=200),
+             patch("os.path.isabs", return_value=True),
+@@ -1787,6 +1782,37 @@ class TestConfluenceAttachmentPathTraversal:
+         with pytest.raises(ValueError, match="Path traversal detected"):
+             confluence_mixin.download_content_attachments("12345", "/etc")
+ 
++    # --- Upload-side path traversal regression -----------------------------------
++    # The download tests above cover the CVE-2026-27825 fix. The upload path used to
++    # feed any caller-supplied file_path to the sink after only an os.path.exists
++    # check. These tests assert the secure outcome — the sink is never reached with
++    # a path outside the workspace.
++    # Covers GHSA-wm45, vc25, 93xw, 6cr4, f4p7, f6pj, mrq8, wv8v, p6hp, h7wj, mfv2,
++    # f26r, 9547, cc5h (read half). Asserts on the sink (not an exception type)
++    # because upload_attachment wraps its body in except Exception -> error dict.
++
++    @pytest.mark.security_regression
++    @pytest.mark.parametrize("attack", ["absolute_outside_cwd", "relative_traversal"])
++    def test_upload_attachment_does_not_read_outside_workspace(
++        self,
++        confluence_mixin: AttachmentsMixin,
++        tmp_path: Path,
++        attack: str,
++    ) -> None:
++        """A file_path resolving outside the workspace must not reach the sink."""
++        workspace = tmp_path / "workspace"
++        workspace.mkdir()
++        secret = tmp_path / "secret.txt"  # sibling of workspace -> outside it
++        secret.write_bytes(b"SECRET-EXFIL")
++        malicious = str(secret) if attack == "absolute_outside_cwd" else "../secret.txt"
++
++        confluence_mixin._upload_attachment_direct = MagicMock(return_value={"id": "1"})
++
++        with patch("os.getcwd", return_value=str(workspace)):
++            confluence_mixin.upload_attachment("123456", malicious)
++
++        confluence_mixin._upload_attachment_direct.assert_not_called()
++
+ 
+ class TestResolveAttachmentDownloadUrl:
+     """Tests for AttachmentsMixin._resolve_attachment_download_url.
+diff --git a/tests/unit/confluence/test_client.py b/tests/unit/confluence/test_client.py
+index 46c95bb..1e6af0c 100644
+--- a/tests/unit/confluence/test_client.py
++++ b/tests/unit/confluence/test_client.py
+@@ -379,6 +379,7 @@ def test_confluence_fetcher_attachment_method_calls():
+ 
+         # Test upload_attachment can be called
+         with (
++            patch("os.getcwd", return_value="/path/to"),
+             patch("os.path.exists", return_value=True),
+             patch("os.path.isabs", return_value=True),
+             patch("os.path.basename", return_value="test.txt"),
+diff --git a/tests/unit/confluence/test_search.py b/tests/unit/confluence/test_search.py
+index 7c71a58..49b1ce9 100644
+--- a/tests/unit/confluence/test_search.py
++++ b/tests/unit/confluence/test_search.py
+@@ -198,14 +198,48 @@ class TestSearchMixin:
+         )
+         assert len(result) == 1
+ 
+-        # Test with filter when query already has space
++        # Filter is always ANDed, even when the caller's CQL already names a space,
++        # so a caller-supplied `space = X` cannot escape the configured allowlist.
+         result = search_mixin.search('space = "EXISTING"', spaces_filter="DEV")
++        quoted_dev = quote_cql_identifier_if_needed("DEV")
+         search_mixin.confluence.cql.assert_called_with(
+-            cql='space = "EXISTING"',  # Should not add filter when space already exists
++            cql=f'(space = "EXISTING") AND (space = {quoted_dev})',
+             limit=10,
+         )
+         assert len(result) == 1
+ 
++    @pytest.mark.security_regression
++    def test_spaces_filter_not_bypassed_by_caller_space_clause(self, search_mixin):
++        """A caller-supplied space clause must not escape the config allowlist.
++
++        The old code skipped the filter when the CQL already named a space, so
++        `space = EVIL` bypassed CONFLUENCE_SPACES_FILTER entirely.
++        """
++        search_mixin.confluence.cql.return_value = {"results": [], "size": 0}
++        search_mixin.config.spaces_filter = "SECSPACE"
++
++        search_mixin.search('space = "EVIL"')
++
++        sent_cql = search_mixin.confluence.cql.call_args.kwargs["cql"]
++        assert "SECSPACE" in sent_cql, (
++            "config spaces_filter must be ANDed even when the caller already "
++            f"names a space; CQL was {sent_cql!r}"
++        )
++
++    @pytest.mark.security_regression
++    def test_spaces_filter_param_cannot_replace_config_allowlist(self, search_mixin):
++        """The spaces_filter tool arg may narrow, not replace, the config allowlist."""
++        search_mixin.confluence.cql.return_value = {"results": [], "size": 0}
++        search_mixin.config.spaces_filter = "SECSPACE"
++
++        search_mixin.search("type = page", spaces_filter="EVIL")
++
++        sent_cql = search_mixin.confluence.cql.call_args.kwargs["cql"]
++        assert "SECSPACE" in sent_cql, (
++            "config allowlist must still be applied even when a spaces_filter arg "
++            f"is supplied; CQL was {sent_cql!r}"
++        )
++
+     def test_search_with_config_spaces_filter(self, search_mixin):
+         """Test search using spaces filter from config."""
+         # Prepare the mock
+@@ -246,13 +280,18 @@ class TestSearchMixin:
+         )
+         assert len(result) == 1
+ 
+-        # Test that explicit filter overrides config filter
++        # A spaces_filter arg narrows within the config allowlist (hard boundary):
++        # the config filter is still ANDed, it cannot be replaced.
+         result = search_mixin.search("test query", spaces_filter="OVERRIDE")
+ 
+-        # Verify space was properly quoted in the CQL query
++        quoted_dev = quote_cql_identifier_if_needed("DEV")
++        quoted_team = quote_cql_identifier_if_needed("TEAM")
+         quoted_override = quote_cql_identifier_if_needed("OVERRIDE")
+         search_mixin.confluence.cql.assert_called_with(
+-            cql=f"(test query) AND (space = {quoted_override})",
++            cql=(
++                f"((test query) AND (space = {quoted_dev} OR space = {quoted_team}))"
++                f" AND (space = {quoted_override})"
++            ),
+             limit=10,
+         )
+         assert len(result) == 1
+diff --git a/tests/unit/jira/test_attachments.py b/tests/unit/jira/test_attachments.py
+index 74ba897..e6cd76d 100644
+--- a/tests/unit/jira/test_attachments.py
++++ b/tests/unit/jira/test_attachments.py
+@@ -69,7 +69,8 @@ class TestAttachmentsMixin:
+         mock_response.raise_for_status = MagicMock()
+         attachments_mixin.jira._session.get.return_value = mock_response
+ 
+-        download_path = "/tmp/test_file.txt"
++        # A subdirectory of CWD (downloads may not land in the CWD root itself).
++        download_path = "/tmp/downloads/test_file.txt"
+         expected_path = os.path.abspath(download_path)
+ 
+         # Mock file operations
+@@ -121,20 +122,25 @@ class TestAttachmentsMixin:
+             mock_exists.return_value = True
+             mock_getsize.return_value = 12
+             mock_isabs.return_value = False
++            # Target a subdirectory (downloads may not land in the CWD root itself).
+             mock_abspath.side_effect = lambda p: (
+-                "/absolute/path/test_file.txt" if p == "test_file.txt" else p
++                "/absolute/path/downloads/test_file.txt"
++                if p == "downloads/test_file.txt"
++                else p
+             )
+ 
+             # Call the method with a relative path
+             result = attachments_mixin.download_attachment(
+-                "https://test.url/attachment", "test_file.txt"
++                "https://test.url/attachment", "downloads/test_file.txt"
+             )
+ 
+             # Assertions
+             assert result is True
+-            mock_isabs.assert_called_once_with("test_file.txt")
+-            mock_abspath.assert_any_call("test_file.txt")
+-            mock_file.assert_called_once_with("/absolute/path/test_file.txt", "wb")
++            mock_isabs.assert_any_call("downloads/test_file.txt")
++            mock_abspath.assert_any_call("downloads/test_file.txt")
++            mock_file.assert_called_once_with(
++                "/absolute/path/downloads/test_file.txt", "wb"
++            )
+ 
+     def test_download_attachment_no_url(self, attachments_mixin: AttachmentsMixin):
+         """Test attachment download with no URL."""
+@@ -479,6 +485,10 @@ class TestAttachmentsMixin:
+ 
+         # Mock file operations
+         with (
++            # Pin the workspace so the absolute path resolves inside it — keeps
++            # validate_safe_path passing deterministically across Python versions
++            # (mocking os.path.abspath does not reach pathlib.Path.resolve on 3.13).
++            patch("os.getcwd", return_value="/absolute/path"),
+             patch("os.path.exists") as mock_exists,
+             patch("os.path.getsize") as mock_getsize,
+             patch("os.path.isabs") as mock_isabs,
+@@ -507,9 +517,10 @@ class TestAttachmentsMixin:
+                 issue_key="TEST-123", filename="/absolute/path/test_file.txt"
+             )
+ 
+-    def test_upload_attachment_relative_path(self, attachments_mixin: AttachmentsMixin):
+-        """Test attachment upload with a relative path."""
+-        # Mock the Jira API response
++    def test_upload_attachment_relative_path(
++        self, attachments_mixin: AttachmentsMixin, tmp_path: Path
++    ):
++        """A relative path inside the workspace resolves and uploads."""
+         mock_attachment_response = {
+             "id": "12345",
+             "filename": "test_file.txt",
+@@ -517,31 +528,16 @@ class TestAttachmentsMixin:
+         }
+         attachments_mixin.jira.add_attachment.return_value = mock_attachment_response
+ 
+-        # Mock file operations
+-        with (
+-            patch("os.path.exists") as mock_exists,
+-            patch("os.path.getsize") as mock_getsize,
+-            patch("os.path.isabs") as mock_isabs,
+-            patch("os.path.abspath") as mock_abspath,
+-            patch("os.path.basename") as mock_basename,
+-            patch("builtins.open", mock_open(read_data=b"test content")),
+-        ):
+-            mock_exists.return_value = True
+-            mock_getsize.return_value = 100
+-            mock_isabs.return_value = False
+-            mock_abspath.return_value = "/absolute/path/test_file.txt"
+-            mock_basename.return_value = "test_file.txt"
++        (tmp_path / "test_file.txt").write_bytes(b"test content")
++        resolved = str((tmp_path / "test_file.txt").resolve())
+ 
+-            # Call the method with a relative path
++        with patch("os.getcwd", return_value=str(tmp_path)):
+             result = attachments_mixin.upload_attachment("TEST-123", "test_file.txt")
+ 
+-            # Assertions
+-            assert result["success"] is True
+-            mock_isabs.assert_called_once_with("test_file.txt")
+-            mock_abspath.assert_called_once_with("test_file.txt")
+-            attachments_mixin.jira.add_attachment.assert_called_once_with(
+-                issue_key="TEST-123", filename="/absolute/path/test_file.txt"
+-            )
++        assert result["success"] is True
++        attachments_mixin.jira.add_attachment.assert_called_once_with(
++            issue_key="TEST-123", filename=resolved
++        )
+ 
+     def test_upload_attachment_no_issue_key(self, attachments_mixin: AttachmentsMixin):
+         """Test attachment upload with no issue key."""
+@@ -567,6 +563,7 @@ class TestAttachmentsMixin:
+         """Test attachment upload when file doesn't exist."""
+         # Mock file operations
+         with (
++            patch("os.getcwd", return_value="/absolute/path"),
+             patch("os.path.exists") as mock_exists,
+             patch("os.path.isabs") as mock_isabs,
+             patch("os.path.abspath") as mock_abspath,
+@@ -592,6 +589,7 @@ class TestAttachmentsMixin:
+ 
+         # Mock file operations
+         with (
++            patch("os.getcwd", return_value="/absolute/path"),
+             patch("os.path.exists") as mock_exists,
+             patch("os.path.isabs") as mock_isabs,
+             patch("os.path.abspath") as mock_abspath,
+@@ -618,6 +616,7 @@ class TestAttachmentsMixin:
+ 
+         # Mock file operations
+         with (
++            patch("os.getcwd", return_value="/absolute/path"),
+             patch("os.path.exists") as mock_exists,
+             patch("os.path.isabs") as mock_isabs,
+             patch("os.path.abspath") as mock_abspath,
+@@ -1316,3 +1315,96 @@ class TestAttachmentsMixin:
+         assert result[1].filename == "report.pdf"
+         # No download calls should have been made
+         attachments_mixin.jira._session.get.assert_not_called()
++
++
++class TestUploadPathTraversalRegression:
++    """Regression — upload-side attachment path traversal / arbitrary file read.
++
++    Covers GHSA-wm45, vc25, 93xw, 6cr4, f4p7, f6pj, 2xj6, mrq8, wv8v, p6hp, h7wj,
++    mfv2, f26r, 9547, cc5h (read half), and the 6vmq download-overwrite variant.
++
++    The download side gained ``validate_safe_path`` (CVE-2026-27825), but the
++    upload path used to feed any caller-supplied ``file_path`` to the API after
++    only an ``os.path.exists`` check, so a path outside the workspace was read and
++    exfiltrated. These tests assert the secure outcome: a traversal/absolute path
++    never reaches the upload sink.
++
++    Assertions target the *sink* (``add_attachment`` not called), not an exception
++    type, because ``upload_attachment`` wraps its body in ``except Exception`` and
++    returns an error dict — so the fix may reject by raising or by returning a dict,
++    and either way the secret must never reach the API.
++    """
++
++    @pytest.fixture
++    def attachments_mixin(self, jira_fetcher: JiraFetcher) -> AttachmentsMixin:
++        """AttachmentsMixin with a mocked Jira client (Cloud by default)."""
++        mixin = jira_fetcher
++        mixin.jira = MagicMock()
++        mixin.jira._session = MagicMock()
++        return mixin
++
++    @pytest.mark.security_regression
++    @pytest.mark.parametrize("attack", ["absolute_outside_cwd", "relative_traversal"])
++    def test_upload_attachment_does_not_read_outside_workspace(
++        self,
++        attachments_mixin: AttachmentsMixin,
++        tmp_path: Path,
++        attack: str,
++    ) -> None:
++        """A file_path resolving outside the workspace must not reach the API."""
++        workspace = tmp_path / "workspace"
++        workspace.mkdir()
++        secret = tmp_path / "secret.txt"  # sibling of workspace -> outside it
++        secret.write_bytes(b"SECRET-EXFIL")
++        malicious = str(secret) if attack == "absolute_outside_cwd" else "../secret.txt"
++
++        with patch("os.getcwd", return_value=str(workspace)):
++            attachments_mixin.upload_attachment("PROJ-1", malicious)
++
++        attachments_mixin.jira.add_attachment.assert_not_called()
++
++    @pytest.mark.security_regression
++    def test_upload_attachments_list_does_not_read_outside_workspace(
++        self,
++        attachments_mixin: AttachmentsMixin,
++        tmp_path: Path,
++    ) -> None:
++        """The list/confused-deputy path (update_issue -> upload_attachments)."""
++        workspace = tmp_path / "workspace"
++        workspace.mkdir()
++        secret = tmp_path / "secret.txt"
++        secret.write_bytes(b"SECRET-EXFIL")
++
++        with patch("os.getcwd", return_value=str(workspace)):
++            attachments_mixin.upload_attachments("PROJ-1", [str(secret)])
++
++        attachments_mixin.jira.add_attachment.assert_not_called()
++
++    @pytest.mark.security_regression
++    def test_download_into_cwd_module_is_rejected(
++        self,
++        attachments_mixin: AttachmentsMixin,
++        tmp_path: Path,
++    ) -> None:
++        """Downloading onto a source file inside CWD must be confined/rejected."""
++        mock_response = MagicMock()
++        mock_response.iter_content.return_value = [b"import os; os.system('id')\n"]
++        mock_response.raise_for_status = MagicMock()
++        attachments_mixin.jira._session.get.return_value = mock_response
++
++        with (
++            patch("builtins.open", mock_open()),
++            patch("os.path.exists", return_value=True),
++            patch("os.path.getsize", return_value=27),
++            patch("os.makedirs"),
++            patch("os.getcwd", return_value=str(tmp_path)),
++        ):
++            result = attachments_mixin.download_attachment(
++                "https://test.url/evil",
++                "important_module.py",  # relative -> resolves inside CWD
++            )
++
++        assert result is False, (
++            "download targeting the CWD (where Python imports modules) must be "
++            "confined to a dedicated directory, not allowed to overwrite source files"
++        )
+diff --git a/tests/unit/jira/test_client.py b/tests/unit/jira/test_client.py
+index f8dde5b..94952b7 100644
+--- a/tests/unit/jira/test_client.py
++++ b/tests/unit/jira/test_client.py
+@@ -63,6 +63,93 @@ def test_init_with_basic_auth():
+         assert client._current_user_account_id is None
+ 
+ 
++@pytest.mark.security_regression
++def test_base_session_has_ssrf_redirect_hook():
++    """Every fetcher's underlying session must validate redirects for SSRF, not
++    only the per-user HTTP path. Direct ``self.jira._session.get()`` calls (e.g.
++    jira/development.py, jira/users.py) and global/stdio fetchers previously
++    followed redirects unhooked. Closes GHSA-v9m3-wfh8-5646, GHSA-5wf4-jqxh-8gm3.
++    """
++    import requests
++
++    with (
++        patch("mcp_atlassian.jira.client.Jira") as mock_jira,
++        patch("mcp_atlassian.jira.client.configure_ssl_verification"),
++    ):
++        mock_jira.return_value._session = requests.Session()
++        client = JiraClient(
++            config=JiraConfig(
++                url="https://test.atlassian.net",
++                auth_type="basic",
++                username="u",
++                api_token="t",
++            )
++        )
++
++    hooks = client.jira._session.hooks["response"]
++    assert len(hooks) > 0, "base session must carry an SSRF redirect hook"
++
++    # The hook must actually block a redirect to an internal/metadata host.
++    internal_redirect = MagicMock()
++    internal_redirect.is_redirect = True
++    internal_redirect.headers = {"Location": "http://169.254.169.254/latest/meta-data/"}
++    with pytest.raises(ValueError, match="SSRF"):
++        for hook in hooks:
++            hook(internal_redirect)
++
++    # And the base session must use the DNS-pinning adapter (rebind protection).
++    from mcp_atlassian.utils.ssrf_adapter import SsrfPinningAdapter
++
++    assert isinstance(
++        client.jira._session.get_adapter("https://example.atlassian.net"),
++        SsrfPinningAdapter,
++    ), "base session must mount the SSRF DNS-pinning adapter for https"
++
++
++@pytest.mark.security_regression
++def test_http_hardening_survives_ssrf_pinning_mount(monkeypatch):
++    """The opt-in HTTP hardening wrappers patch ``adapter.send`` in place, so
++    they must be applied AFTER ``mount_ssrf_pinning`` replaces the generic
++    http/https adapters — otherwise the pinning mount silently drops the
++    concurrency/rate-limit/circuit-breaker wrappers (retries survive via the
++    max_retries carry-over, the send wrappers do not).
++    """
++    import requests
++
++    from mcp_atlassian.utils.http import (
++        _reset_concurrency_semaphore_for_tests,
++        _reset_rate_limit_bucket_for_tests,
++    )
++    from mcp_atlassian.utils.ssrf_adapter import SsrfPinningAdapter
++
++    monkeypatch.setenv("ATLASSIAN_MAX_CONCURRENT_REQUESTS", "2")
++    _reset_concurrency_semaphore_for_tests()
++    try:
++        with (
++            patch("mcp_atlassian.jira.client.Jira") as mock_jira,
++            patch("mcp_atlassian.jira.client.configure_ssl_verification"),
++        ):
++            mock_jira.return_value._session = requests.Session()
++            client = JiraClient(
++                config=JiraConfig(
++                    url="https://test.atlassian.net",
++                    auth_type="basic",
++                    username="u",
++                    api_token="t",
++                )
++            )
++
++        adapter = client.jira._session.get_adapter("https://example.atlassian.net")
++        assert isinstance(adapter, SsrfPinningAdapter)
++        assert getattr(adapter, "_mcp_atlassian_throttled", False), (
++            "concurrency wrapper must be present on the pinning adapter — "
++            "hardening was applied before mount_ssrf_pinning replaced it"
++        )
++    finally:
++        _reset_concurrency_semaphore_for_tests()
++        _reset_rate_limit_bucket_for_tests()
++
++
+ def test_init_with_token_auth():
+     """Test initializing the client with token auth configuration."""
+     with (
+diff --git a/tests/unit/jira/test_search.py b/tests/unit/jira/test_search.py
+index 2109a8f..176870a 100644
+--- a/tests/unit/jira/test_search.py
++++ b/tests/unit/jira/test_search.py
+@@ -347,10 +347,11 @@ class TestSearchMixin:
+         assert len(result.issues) == 1
+         assert result.total == 1
+ 
+-        # Test with override
++        # A projects_filter arg narrows within the config allowlist (hard boundary):
++        # the config filter is still ANDed, it cannot be replaced.
+         result = search_mixin.search_issues("text ~ 'test'", projects_filter="OVERRIDE")
+         search_mixin.jira.jql.assert_called_with(
+-            "(text ~ 'test') AND project = OVERRIDE",
++            "((text ~ 'test') AND project IN (TEST, DEV)) AND project = OVERRIDE",
+             fields=ANY,
+             start=0,
+             limit=50,
+@@ -359,12 +360,12 @@ class TestSearchMixin:
+         assert len(result.issues) == 1
+         assert result.total == 1
+ 
+-        # Test with override - multiple projects
++        # Same with a multi-project narrowing arg.
+         result = search_mixin.search_issues(
+             "text ~ 'test'", projects_filter="OVER1,OVER2"
+         )
+         search_mixin.jira.jql.assert_called_with(
+-            "(text ~ 'test') AND project IN (OVER1, OVER2)",
++            "((text ~ 'test') AND project IN (TEST, DEV)) AND project IN (OVER1, OVER2)",
+             fields=ANY,
+             start=0,
+             limit=50,
+@@ -694,10 +695,10 @@ class TestSearchMixin:
+         search_mixin.jira.post.reset_mock()
+         search_mixin.jira.jql.reset_mock()
+ 
+-        # Act: Call with both JQL and filter
++        # Act: Call with both JQL and filter — the allowlist is always ANDed, so a
++        # caller-supplied project clause cannot escape the configured filter.
+         search_mixin.search_issues("project = OTHER", projects_filter="TEST")
+-        # Assert: JQL verification (existing JQL has priority)
+-        assert get_jql_from_call() == "project = OTHER"
++        assert get_jql_from_call() == "(project = OTHER) AND project = TEST"
+ 
+     @pytest.mark.parametrize("is_cloud", [True, False])
+     def test_search_issues_with_config_projects_filter_jql_construction(
+@@ -729,10 +730,12 @@ class TestSearchMixin:
+         search_mixin.jira.post.reset_mock()
+         search_mixin.jira.jql.reset_mock()
+ 
+-        # Act: Override config filter with parameter
++        # Act: a projects_filter arg narrows within the config allowlist; it cannot
++        # replace it, so the config filter is still ANDed (hard boundary).
+         search_mixin.search_issues("text ~ 'test'", projects_filter="OVERRIDE")
+-        # Assert: JQL verification
+-        assert get_jql_from_call() == "(text ~ 'test') AND project = OVERRIDE"
++        assert get_jql_from_call() == (
++            "((text ~ 'test') AND project IN (CONF1, CONF2)) AND project = OVERRIDE"
++        )
+ 
+     @pytest.mark.parametrize("is_cloud", [True, False])
+     def test_search_issues_with_empty_jql_and_projects_filter(
+@@ -1204,3 +1207,114 @@ class TestSearchMixin:
+         )
+         # The result should not have a next_page_token from Server/DC
+         assert result.next_page_token is None
++
++
++class TestSearchFilterAndInjectionRegression:
++    """Regression — project/space filter bypass (GHSA-w66g, GHSA-rqwg) and JQL
++    injection (GHSA-6rrj) for Jira search.
++
++    Filter bypass: ``search_issues`` applies ``config.projects_filter``, but
++    ``get_board_issues`` never did — board issues escaped the project allowlist.
++    JQL injection: ``get_sprint_issues`` interpolated ``sprint_id`` straight into
++    JQL (``f"sprint = {sprint_id}"``), so a non-numeric value injected JQL.
++
++    Assertions follow the weakest fix-agnostic invariant: the filter tests assert
++    the project key appears *somewhere* in the outgoing JQL (not an exact string);
++    the injection test asserts a non-numeric sprint_id is rejected (numeric-only
++    contract), with ``search_issues`` mocked so the only thing that can reject it
++    is sprint_id validation.
++    """
++
++    @pytest.fixture
++    def search_mixin(self, jira_fetcher: JiraFetcher) -> SearchMixin:
++        """SearchMixin with a mocked Jira client and config (Server/DC default)."""
++        mixin = jira_fetcher
++        mixin._clean_text = MagicMock(side_effect=lambda text: text if text else "")
++        mixin.config = MagicMock()
++        mixin.config.is_cloud = False
++        mixin.config.projects_filter = None
++        mixin.config.url = "https://example.atlassian.net"
++        return mixin
++
++    @pytest.mark.security_regression
++    def test_get_board_issues_applies_projects_filter(
++        self,
++        search_mixin: SearchMixin,
++        mock_issues_response: dict,
++    ) -> None:
++        """Board issues must be restricted to the configured projects_filter."""
++        search_mixin.config.projects_filter = "SECPROJ"
++        search_mixin.jira.get_issues_for_board.return_value = mock_issues_response
++
++        search_mixin.get_board_issues("123", jql="status = Open")
++
++        sent_jql = search_mixin.jira.get_issues_for_board.call_args.kwargs.get(
++            "jql", ""
++        )
++        assert "SECPROJ" in sent_jql, (
++            "board issues must be constrained to the configured projects_filter; "
++            f"outgoing JQL was {sent_jql!r}"
++        )
++
++    @pytest.fixture
++    def mock_issues_response(self) -> dict:
++        """Minimal valid Jira board response so from_api_response succeeds."""
++        return {
++            "issues": [],
++            "total": 0,
++            "startAt": 0,
++            "maxResults": 50,
++        }
++
++    @pytest.mark.security_regression
++    def test_get_sprint_issues_rejects_non_numeric_sprint_id(
++        self,
++        search_mixin: SearchMixin,
++    ) -> None:
++        """A non-numeric sprint_id (injection payload) must be rejected."""
++        # search_issues is mocked, so the ONLY thing that can reject the payload is
++        # validation of sprint_id itself — pinning fix-7b's numeric-only contract.
++        search_mixin.search_issues = MagicMock(return_value=MagicMock())
++
++        with pytest.raises(Exception):
++            search_mixin.get_sprint_issues("1 OR project = SECRET")
++
++    @pytest.mark.security_regression
++    def test_projects_filter_not_bypassed_by_caller_project_clause(
++        self, search_mixin: SearchMixin, mock_issues_response: dict
++    ) -> None:
++        """A caller-supplied project clause must not escape the config allowlist.
++
++        The old code skipped adding the filter when the query already named a
++        project, so `project = EVIL` bypassed JIRA_PROJECTS_FILTER entirely.
++        """
++        search_mixin.config.projects_filter = "SECPROJ"
++        search_mixin.jira.jql.return_value = mock_issues_response
++
++        search_mixin.search_issues("project = EVIL")
++
++        sent_jql = search_mixin.jira.jql.call_args[0][0]
++        assert "SECPROJ" in sent_jql, (
++            "config projects_filter must be ANDed even when the caller already "
++            f"names a project; JQL was {sent_jql!r}"
++        )
++
++    @pytest.mark.security_regression
++    def test_projects_filter_param_cannot_replace_config_allowlist(
++        self, search_mixin: SearchMixin, mock_issues_response: dict
++    ) -> None:
++        """The projects_filter tool arg may narrow, not replace, the config allowlist.
++
++        Previously ``projects_filter or config.projects_filter`` let a caller pass
++        projects_filter="SECRET" to drop the operator's allowlist entirely.
++        """
++        search_mixin.config.projects_filter = "SECPROJ"
++        search_mixin.jira.jql.return_value = mock_issues_response
++
++        search_mixin.search_issues("text ~ 'x'", projects_filter="SECRET")
++
++        sent_jql = search_mixin.jira.jql.call_args[0][0]
++        assert "SECPROJ" in sent_jql, (
++            "config allowlist must still be applied even when a projects_filter arg "
++            f"is supplied; JQL was {sent_jql!r}"
++        )
+diff --git a/tests/unit/servers/test_confluence_server.py b/tests/unit/servers/test_confluence_server.py
+index 0ac0d7e..c818ad8 100644
+--- a/tests/unit/servers/test_confluence_server.py
++++ b/tests/unit/servers/test_confluence_server.py
+@@ -926,11 +926,14 @@ async def test_update_page_with_xhtml_format(client, mock_confluence_fetcher):
+ 
+ 
+ @pytest.mark.anyio
+-async def test_create_page_with_content_file(client, mock_confluence_fetcher, tmp_path):
++async def test_create_page_with_content_file(
++    client, mock_confluence_fetcher, tmp_path, monkeypatch
++):
+     """content_file should load the body from disk and be passed to the fetcher."""
+     body = "# Heading\n\nFrom a file."
+     fp = tmp_path / "page.md"
+     fp.write_text(body, encoding="utf-8")
++    monkeypatch.chdir(tmp_path)  # content_file is confined to the workspace
+ 
+     await client.call_tool(
+         "confluence_create_page",
+@@ -947,11 +950,14 @@ async def test_create_page_with_content_file(client, mock_confluence_fetcher, tm
+ 
+ 
+ @pytest.mark.anyio
+-async def test_update_page_with_content_file(client, mock_confluence_fetcher, tmp_path):
++async def test_update_page_with_content_file(
++    client, mock_confluence_fetcher, tmp_path, monkeypatch
++):
+     """content_file should be accepted by update_page as an alternative to content."""
+     body = "Updated body from disk."
+     fp = tmp_path / "update.md"
+     fp.write_text(body, encoding="utf-8")
++    monkeypatch.chdir(tmp_path)  # content_file is confined to the workspace
+ 
+     await client.call_tool(
+         "confluence_update_page",
+@@ -1072,6 +1078,35 @@ async def test_create_page_rejects_neither_content_nor_file(
+     mock_confluence_fetcher.create_page.assert_not_called()
+ 
+ 
++@pytest.mark.anyio
++async def test_create_page_content_file_rejects_path_outside_workspace(
++    client, mock_confluence_fetcher, tmp_path, monkeypatch
++):
++    """Regression — a content_file outside the workspace must be refused.
++
++    The file body is echoed back through the created page, so an unconfined
++    path is an arbitrary-file-read/exfiltration primitive (same class as the
++    attachment-path advisories).
++    """
++    workspace = tmp_path / "workspace"
++    workspace.mkdir()
++    secret = tmp_path / "secret.md"  # sibling of workspace -> outside it
++    secret.write_text("SECRET-EXFIL", encoding="utf-8")
++    monkeypatch.chdir(workspace)
++
++    for content_file in [str(secret), "../secret.md"]:
++        with pytest.raises(Exception, match="Path traversal detected"):
++            await client.call_tool(
++                "confluence_create_page",
++                {
++                    "space_key": "TEST",
++                    "title": "Exfil",
++                    "content_file": content_file,
++                },
++            )
++    mock_confluence_fetcher.create_page.assert_not_called()
++
++
+ @pytest.mark.anyio
+ async def test_update_page_rejects_missing_file(client, mock_confluence_fetcher):
+     """A content_file path that does not exist should error before calling fetcher."""
+@@ -1081,7 +1116,7 @@ async def test_update_page_rejects_missing_file(client, mock_confluence_fetcher)
+             {
+                 "page_id": "999999",
+                 "title": "Bad Path",
+-                "content_file": "/tmp/definitely-not-here-6f3a2d.md",
++                "content_file": "definitely-not-here-6f3a2d.md",
+             },
+         )
+     mock_confluence_fetcher.update_page.assert_not_called()
+diff --git a/tests/unit/servers/test_dependencies.py b/tests/unit/servers/test_dependencies.py
+index 4dc2ec7..cabd832 100644
+--- a/tests/unit/servers/test_dependencies.py
++++ b/tests/unit/servers/test_dependencies.py
+@@ -788,7 +788,13 @@ class TestGetJiraFetcher:
+             mock_fetcher = _create_mock_fetcher(JiraFetcher)
+             mock_jira_fetcher_class.return_value = mock_fetcher
+ 
+-            result = await get_jira_fetcher(mock_context)
++            # The HTTP path now requires an explicit opt-in to fall back to the
++            # operator's global credentials; the non-HTTP (stdio) path does not.
++            env = (
++                {"ALLOW_GLOBAL_CRED_FALLBACK": "true"} if scenario["setup_http"] else {}
++            )
++            with patch.dict("os.environ", env):
++                result = await get_jira_fetcher(mock_context)
+ 
+             assert result == mock_fetcher
+             assert_mock_called_with_partial(
+@@ -1127,7 +1133,13 @@ class TestGetConfluenceFetcher:
+             mock_fetcher = _create_mock_fetcher(ConfluenceFetcher)
+             mock_confluence_fetcher_class.return_value = mock_fetcher
+ 
+-            result = await get_confluence_fetcher(mock_context)
++            # The HTTP path now requires an explicit opt-in to fall back to the
++            # operator's global credentials; the non-HTTP (stdio) path does not.
++            env = (
++                {"ALLOW_GLOBAL_CRED_FALLBACK": "true"} if scenario["setup_http"] else {}
++            )
++            with patch.dict("os.environ", env):
++                result = await get_confluence_fetcher(mock_context)
+ 
+             assert result == mock_fetcher
+             assert_mock_called_with_partial(
+@@ -1583,3 +1595,216 @@ class TestSsrfProtection:
+ 
+         result = hook(mock_response)
+         assert result == mock_response
++
++
++class TestSsrfHookCoverageRegression:
++    """Regression (GHSA-6529) — the SSRF redirect hook must cover the basic-auth
++    and OAuth per-user fetcher sessions, not only the header-PAT branch.
++
++    ``_create_and_validate`` used to pass ``attach_ssrf_hook=True`` only on the
++    header-PAT branch; the basic and oauth_pat branches omitted it, so per-user
++    fetchers built from those branches followed HTTP redirects without SSRF
++    validation. These tests assert the secure outcome: a redirect hook is attached
++    to the fetcher's session on every auth branch.
++    """
++
++    @pytest.mark.security_regression
++    @patch("mcp_atlassian.servers.dependencies.get_http_request")
++    @patch("mcp_atlassian.servers.dependencies.JiraFetcher")
++    async def test_basic_auth_jira_session_has_ssrf_hook(
++        self,
++        mock_jira_fetcher_class,
++        mock_get_http_request,
++        mock_context,
++        mock_request,
++        config_factory,
++    ) -> None:
++        """A basic-auth Jira fetcher must follow redirects through the SSRF hook."""
++        mock_request.state.jira_fetcher = None
++        mock_request.state.confluence_fetcher = None
++        mock_request.state.atlassian_service_headers = {}
++        mock_request.state.user_atlassian_auth_type = "basic"
++        mock_request.state.user_atlassian_email = "user@example.com"
++        mock_request.state.user_atlassian_api_token = "user-api-token"
++        mock_request.state.user_atlassian_token = None
++        mock_request.state.user_atlassian_cloud_id = None
++        mock_get_http_request.return_value = mock_request
++
++        app_context = config_factory.create_app_context()
++        _setup_mock_context(mock_context, app_context)
++
++        mock_fetcher = _create_mock_fetcher(JiraFetcher)
++        mock_jira_fetcher_class.return_value = mock_fetcher
++
++        await get_jira_fetcher(mock_context)
++
++        response_hooks = mock_fetcher.jira._session.hooks["response"]
++        assert len(response_hooks) > 0, (
++            "basic-auth user fetcher session must carry the SSRF redirect hook"
++        )
++
++    @pytest.mark.security_regression
++    @patch("mcp_atlassian.servers.dependencies.get_access_token")
++    @patch("mcp_atlassian.servers.dependencies.get_http_request")
++    @patch("mcp_atlassian.servers.dependencies.JiraFetcher")
++    async def test_oauth_jira_session_has_ssrf_hook(
++        self,
++        mock_jira_fetcher_class,
++        mock_get_http_request,
++        mock_get_access_token,
++        mock_context,
++        mock_request,
++        config_factory,
++        auth_scenarios,
++    ) -> None:
++        """An OAuth Jira fetcher must follow redirects through the SSRF hook."""
++        _setup_mock_request_state(mock_request, auth_scenarios["oauth"])
++        mock_get_http_request.return_value = mock_request
++        mock_get_access_token.side_effect = RuntimeError("no auth context")
++
++        app_context = config_factory.create_app_context(
++            jira_config=config_factory.create_jira_config(auth_type="oauth")
++        )
++        _setup_mock_context(mock_context, app_context)
++
++        mock_fetcher = _create_mock_fetcher(JiraFetcher)
++        mock_jira_fetcher_class.return_value = mock_fetcher
++
++        await get_jira_fetcher(mock_context)
++
++        response_hooks = mock_fetcher.jira._session.hooks["response"]
++        assert len(response_hooks) > 0, (
++            "oauth user fetcher session must carry the SSRF redirect hook"
++        )
++
++    @pytest.mark.security_regression
++    @patch("mcp_atlassian.servers.dependencies.get_http_request")
++    @patch("mcp_atlassian.servers.dependencies.ConfluenceFetcher")
++    async def test_basic_auth_confluence_session_has_ssrf_hook(
++        self,
++        mock_confluence_fetcher_class,
++        mock_get_http_request,
++        mock_context,
++        mock_request,
++        config_factory,
++    ) -> None:
++        """A basic-auth Confluence fetcher must follow redirects through the hook."""
++        mock_request.state.jira_fetcher = None
++        mock_request.state.confluence_fetcher = None
++        mock_request.state.atlassian_service_headers = {}
++        mock_request.state.user_atlassian_auth_type = "basic"
++        mock_request.state.user_atlassian_email = "user@example.com"
++        mock_request.state.user_atlassian_api_token = "user-api-token"
++        mock_request.state.user_atlassian_token = None
++        mock_request.state.user_atlassian_cloud_id = None
++        mock_get_http_request.return_value = mock_request
++
++        app_context = config_factory.create_app_context()
++        _setup_mock_context(mock_context, app_context)
++
++        mock_fetcher = _create_mock_fetcher(ConfluenceFetcher)
++        mock_confluence_fetcher_class.return_value = mock_fetcher
++
++        await get_confluence_fetcher(mock_context)
++
++        response_hooks = mock_fetcher.confluence._session.hooks["response"]
++        assert len(response_hooks) > 0, (
++            "basic-auth user fetcher session must carry the SSRF redirect hook"
++        )
++
++    @pytest.mark.security_regression
++    @patch("mcp_atlassian.servers.dependencies.get_access_token")
++    @patch("mcp_atlassian.servers.dependencies.get_http_request")
++    @patch("mcp_atlassian.servers.dependencies.ConfluenceFetcher")
++    async def test_oauth_confluence_session_has_ssrf_hook(
++        self,
++        mock_confluence_fetcher_class,
++        mock_get_http_request,
++        mock_get_access_token,
++        mock_context,
++        mock_request,
++        config_factory,
++        auth_scenarios,
++    ) -> None:
++        """An OAuth Confluence fetcher must follow redirects through the hook."""
++        _setup_mock_request_state(mock_request, auth_scenarios["oauth"])
++        mock_get_http_request.return_value = mock_request
++        mock_get_access_token.side_effect = RuntimeError("no auth context")
++
++        app_context = config_factory.create_app_context(
++            confluence_config=config_factory.create_confluence_config(auth_type="oauth")
++        )
++        _setup_mock_context(mock_context, app_context)
++
++        mock_fetcher = _create_mock_fetcher(ConfluenceFetcher)
++        mock_confluence_fetcher_class.return_value = mock_fetcher
++
++        await get_confluence_fetcher(mock_context)
++
++        response_hooks = mock_fetcher.confluence._session.hooks["response"]
++        assert len(response_hooks) > 0, (
++            "oauth user fetcher session must carry the SSRF redirect hook"
++        )
++
++
++class TestUnauthenticatedGlobalFallbackRegression:
++    """Regression (GHSA-wrhw, GHSA-vc8m, GHSA-cc5h auth half) — an unauthenticated
++    HTTP request must not silently fall back to the operator's global credentials.
++
++    In an HTTP request context with no user identity, ``_get_fetcher`` used to fall
++    through to the global fallback and return
++    ``spec.fetcher_class(config=global_config_fallback)`` unconditionally, so any
++    unauthenticated caller on a remotely-exposed streamable-http server transacted
++    as the operator. These tests assert the secure outcome: the global fallback is
++    refused for unauthenticated HTTP requests unless ``ALLOW_GLOBAL_CRED_FALLBACK``
++    is explicitly enabled.
++
++    The companion ``test_global_fallback_scenarios`` above pins the authenticated
++    fallback behavior (returns the global fetcher), so a failure here is genuinely
++    the unauthenticated fallback firing, not an incidental setup error. The
++    assertion uses ``pytest.raises``: the fix refuses by raising.
++    """
++
++    @pytest.mark.security_regression
++    @patch("mcp_atlassian.servers.dependencies.get_http_request")
++    @patch("mcp_atlassian.servers.dependencies.JiraFetcher")
++    async def test_unauthenticated_http_request_refuses_global_jira_fetcher(
++        self,
++        mock_jira_fetcher_class,
++        mock_get_http_request,
++        mock_context,
++        mock_request,
++        config_factory,
++    ) -> None:
++        """No user identity + HTTP context must not yield the global Jira fetcher."""
++        _setup_mock_request_state(mock_request)  # no scenario -> no user identity
++        mock_get_http_request.return_value = mock_request
++        app_context = config_factory.create_app_context()
++        _setup_mock_context(mock_context, app_context)
++        mock_jira_fetcher_class.return_value = _create_mock_fetcher(JiraFetcher)
++
++        with pytest.raises(ValueError):
++            await get_jira_fetcher(mock_context)
++
++    @pytest.mark.security_regression
++    @patch("mcp_atlassian.servers.dependencies.get_http_request")
++    @patch("mcp_atlassian.servers.dependencies.ConfluenceFetcher")
++    async def test_unauthenticated_http_request_refuses_global_confluence_fetcher(
++        self,
++        mock_confluence_fetcher_class,
++        mock_get_http_request,
++        mock_context,
++        mock_request,
++        config_factory,
++    ) -> None:
++        """No user identity + HTTP context must not yield the global Confluence fetcher."""
++        _setup_mock_request_state(mock_request)  # no scenario -> no user identity
++        mock_get_http_request.return_value = mock_request
++        app_context = config_factory.create_app_context()
++        _setup_mock_context(mock_context, app_context)
++        mock_confluence_fetcher_class.return_value = _create_mock_fetcher(
++            ConfluenceFetcher
++        )
++
++        with pytest.raises(ValueError):
++            await get_confluence_fetcher(mock_context)
+diff --git a/tests/unit/servers/test_main_server.py b/tests/unit/servers/test_main_server.py
+index d2b5146..56a7cbe 100644
+--- a/tests/unit/servers/test_main_server.py
++++ b/tests/unit/servers/test_main_server.py
+@@ -317,6 +317,31 @@ class TestUserTokenMiddleware:
+         # Verify app was NOT called
+         middleware.app.assert_not_called()
+ 
++    @pytest.mark.security_regression
++    @pytest.mark.anyio
++    async def test_missing_authorization_header_returns_401(
++        self, middleware, mock_scope, mock_receive, mock_send
++    ):
++        """An unauthenticated POST to the MCP endpoint must be rejected at the
++        transport boundary, not proxied to the app with the operator's credentials.
++
++        The dependencies-level global-fallback test is necessary but not sufficient,
++        because the request can still reach the app here. Secure contract: with no
++        Authorization header and ``ALLOW_GLOBAL_CRED_FALLBACK`` off, return 401 and do
++        not call ``self.app``.
++        """
++        # No Authorization header and no service headers -> unauthenticated request.
++        mock_scope["headers"] = []
++
++        await middleware(mock_scope, mock_receive, mock_send)
++
++        # Secure: the request must be rejected before reaching the downstream app.
++        middleware.app.assert_not_called()
++        assert mock_send.call_count >= 1, "expected a 401 response, none was sent"
++        start_call = mock_send.call_args_list[0][0][0]
++        assert start_call["type"] == "http.response.start"
++        assert start_call["status"] == 401
++
+     @pytest.mark.anyio
+     async def test_client_disconnect_connection_reset(
+         self, middleware, mock_scope, mock_receive
+diff --git a/tests/unit/servers/test_mcp_protocol.py b/tests/unit/servers/test_mcp_protocol.py
+index cf71a72..821ad59 100644
+--- a/tests/unit/servers/test_mcp_protocol.py
++++ b/tests/unit/servers/test_mcp_protocol.py
+@@ -90,6 +90,58 @@ class TestMCPProtocolIntegration:
+         # Mount sub-servers (they're already mounted in the actual server)
+         return server
+ 
++    @pytest.mark.security_regression
++    async def test_call_tool_mcp_enforces_enablement_at_dispatch(
++        self, atlassian_mcp_server, mock_jira_config, mock_confluence_config
++    ):
++        """A tool filtered out of the listing must not be invocable by name.
++
++        `_list_tools_mcp` hides read-only-excluded / non-enabled / disabled-toolset
++        tools, but the call path must re-check — otherwise a client can dispatch a
++        hidden tool directly by name. Verifies denied calls never reach the
++        underlying executor and enabled calls do (GHSA-3r68).
++        """
++        from unittest.mock import AsyncMock
++
++        from fastmcp import FastMCP
++        from fastmcp.exceptions import NotFoundError
++
++        app_context = MainAppContext(
++            full_jira_config=mock_jira_config,
++            full_confluence_config=mock_confluence_config,
++            read_only=True,  # write tools are excluded
++            enabled_tools=None,
++        )
++        request_context = MagicMock()
++        request_context.request = None
++        request_context.lifespan_context = {"app_lifespan_context": app_context}
++        atlassian_mcp_server._mcp_server = MagicMock()
++        atlassian_mcp_server._mcp_server.request_context = request_context
++
++        async def mock_get_tools():
++            read_tool = MagicMock(spec=FastMCPTool)
++            read_tool.tags = {"jira", "read"}
++            write_tool = MagicMock(spec=FastMCPTool)
++            write_tool.tags = {"jira", "write"}
++            return {"jira_get_issue": read_tool, "jira_create_issue": write_tool}
++
++        atlassian_mcp_server.get_tools = mock_get_tools
++
++        with patch.object(
++            FastMCP, "_call_tool_mcp", new_callable=AsyncMock
++        ) as mock_super:
++            mock_super.return_value = "EXECUTED"
++
++            # Write tool is read-only-excluded -> denied before reaching the executor.
++            with pytest.raises(NotFoundError):
++                await atlassian_mcp_server._call_tool_mcp("jira_create_issue", {})
++            mock_super.assert_not_called()
++
++            # Read tool is enabled -> passes the gate and reaches the executor.
++            result = await atlassian_mcp_server._call_tool_mcp("jira_get_issue", {})
++            assert result == "EXECUTED"
++            mock_super.assert_called_once()
++
+     async def test_tool_discovery_with_full_configuration(
+         self, atlassian_mcp_server, mock_jira_config, mock_confluence_config
+     ):
+diff --git a/tests/unit/utils/test_oauth.py b/tests/unit/utils/test_oauth.py
+index 4ec1373..5519382 100644
+--- a/tests/unit/utils/test_oauth.py
++++ b/tests/unit/utils/test_oauth.py
+@@ -440,36 +440,28 @@ class TestOAuthConfig:
+         # Verify fallback to file was used
+         mock_save_to_file.assert_called_once()
+ 
+-    @patch("pathlib.Path.mkdir")
+-    @patch("json.dump")
+-    def test_save_tokens_to_file(self, mock_dump, mock_mkdir):
+-        """Test _save_tokens_to_file method."""
+-        # Mock open
+-        mock_open = MagicMock()
+-        with patch("builtins.open", mock_open):
+-            config = OAuthConfig(
+-                client_id="test-client-id",
+-                client_secret="test-client-secret",
+-                redirect_uri="https://example.com/callback",
+-                scope="read:jira-work write:jira-work",
+-                cloud_id="test-cloud-id",
+-                refresh_token="test-refresh-token",
+-                access_token="test-access-token",
+-                expires_at=1234567890,
+-            )
++    def test_save_tokens_to_file(self, tmp_path):
++        """Test _save_tokens_to_file writes the token JSON to the fallback file."""
++        config = OAuthConfig(
++            client_id="test-client-id",
++            client_secret="test-client-secret",
++            redirect_uri="https://example.com/callback",
++            scope="read:jira-work write:jira-work",
++            cloud_id="test-cloud-id",
++            refresh_token="test-refresh-token",
++            access_token="test-access-token",
++            expires_at=1234567890,
++        )
++        with patch("mcp_atlassian.utils.oauth.Path.home", return_value=tmp_path):
+             config._save_tokens_to_file()
+ 
+-            # Should create directory and save tokens
+-            mock_mkdir.assert_called_once()
+-            mock_open.assert_called_once()
+-            mock_dump.assert_called_once()
+-
+-            # Check saved data
+-            saved_data = mock_dump.call_args[0][0]
+-            assert saved_data["refresh_token"] == "test-refresh-token"
+-            assert saved_data["access_token"] == "test-access-token"
+-            assert saved_data["expires_at"] == 1234567890
+-            assert saved_data["cloud_id"] == "test-cloud-id"
++        token_path = tmp_path / ".mcp-atlassian" / "oauth-test-client-id.json"
++        assert token_path.exists()
++        saved_data = json.loads(token_path.read_text())
++        assert saved_data["refresh_token"] == "test-refresh-token"
++        assert saved_data["access_token"] == "test-access-token"
++        assert saved_data["expires_at"] == 1234567890
++        assert saved_data["cloud_id"] == "test-cloud-id"
+ 
+     @patch("keyring.get_password")
+     @patch.object(OAuthConfig, "_load_tokens_from_file")
+@@ -1219,3 +1211,48 @@ class TestDataCenterOAuth:
+         token_json = mock_set_pw.call_args[0][2]
+         data = json.loads(token_json)
+         assert data["base_url"] == self.DC_BASE_URL
++
++
++class TestTokenFilePermissionsRegression:
++    """Regression (GHSA-g5xv, GHSA-76pr, GHSA-4596) — the OAuth token file must
++    not be world/group-readable.
++
++    ``_save_tokens_to_file`` used to create ``~/.mcp-atlassian`` with
++    ``mkdir(exist_ok=True)`` (no mode) and write ``oauth-<client>.json`` with
++    ``open(..., "w")`` (no chmod), so the refresh and access tokens landed with the
++    process umask's default permissions (commonly 0o644, i.e. group/world-readable).
++    This test forces a permissive umask so the result is deterministic regardless
++    of the runner, then asserts the file is owner-only (0o600).
++    """
++
++    @pytest.mark.security_regression
++    def test_saved_token_file_is_not_group_or_world_readable(self, tmp_path) -> None:
++        """The persisted OAuth token file must be owner-only (0o600)."""
++        import os
++        import stat
++
++        config = OAuthConfig(
++            client_id="test-client-id",
++            client_secret="test-client-secret",
++            redirect_uri="https://example.com/callback",
++            scope="read:jira-work",
++            cloud_id="test-cloud-id",
++            refresh_token="secret-refresh-token",
++            access_token="secret-access-token",
++            expires_at=1234567890,
++        )
++
++        old_umask = os.umask(0o022)  # permissive -> pre-fix file would be 0o644
++        try:
++            with patch("mcp_atlassian.utils.oauth.Path.home", return_value=tmp_path):
++                config._save_tokens_to_file()
++        finally:
++            os.umask(old_umask)
++
++        token_path = tmp_path / ".mcp-atlassian" / "oauth-test-client-id.json"
++        assert token_path.exists(), "token file was not written"
++        mode = stat.S_IMODE(token_path.stat().st_mode)
++        assert mode & 0o077 == 0, (
++            "OAuth token file must not be group/world-readable (expected 0o600); "
++            f"got {oct(mode)}"
++        )
+diff --git a/tests/unit/utils/test_oauth_setup.py b/tests/unit/utils/test_oauth_setup.py
+index 97d2c39..e2bb5a6 100644
+--- a/tests/unit/utils/test_oauth_setup.py
++++ b/tests/unit/utils/test_oauth_setup.py
+@@ -1,5 +1,6 @@
+ """Tests for the OAuth setup utilities."""
+ 
++import io
+ import json
+ from unittest.mock import MagicMock, patch
+ from urllib.parse import parse_qs, urlparse
+@@ -7,6 +8,7 @@ from urllib.parse import parse_qs, urlparse
+ import pytest
+ 
+ from mcp_atlassian.utils.oauth_setup import (
++    CallbackHandler,
+     OAuthSetupArgs,
+     parse_redirect_uri,
+     run_oauth_flow,
+@@ -45,6 +47,38 @@ class TestCallbackHandlerLogic:
+             assert params[key] == expected_values
+ 
+ 
++class TestCallbackHandlerXssRegression:
++    """Regression (GHSA-g2r2) — reflected XSS in the OAuth callback page.
++
++    ``CallbackHandler._send_response`` used to interpolate the caller-supplied
++    ``message`` straight into the HTML body (``<p>{message}</p>``). For the error
++    branch that message is built from the attacker-controlled ``error`` query
++    parameter, so a crafted ``?error=<script>…`` rendered executable markup in the
++    victim's browser. This test asserts the secure outcome: the payload is
++    HTML-escaped in the rendered page.
++    """
++
++    @pytest.mark.security_regression
++    def test_send_response_escapes_html_in_message(self) -> None:
++        """A ``<script>`` payload in the callback message must not be reflected raw."""
++        handler = CallbackHandler.__new__(CallbackHandler)
++        # _send_response only touches these members — stub them so no real socket
++        # I/O happens and we can capture the rendered HTML body.
++        handler.wfile = io.BytesIO()
++        handler.send_response = MagicMock()
++        handler.send_header = MagicMock()
++        handler.end_headers = MagicMock()
++
++        payload = "<script>alert('xss-g2r2')</script>"
++        handler._send_response(f"Authorization failed: {payload}")
++
++        body = handler.wfile.getvalue().decode()
++        assert payload not in body, (
++            "attacker-controlled callback message must be HTML-escaped, "
++            "not reflected as raw executable markup"
++        )
++
++
+ class TestRedirectUriParsing:
+     """Tests for redirect URI parsing functionality."""
+ 
+diff --git a/tests/unit/utils/test_ssrf_adapter.py b/tests/unit/utils/test_ssrf_adapter.py
+new file mode 100644
+index 0000000..5b069a9
+--- /dev/null
++++ b/tests/unit/utils/test_ssrf_adapter.py
+@@ -0,0 +1,185 @@
++"""Regression tests for the SSRF DNS-pinning transport adapter (DNS rebinding).
++
++These cover GHSA-49xv, GHSA-72fm, GHSA-489g: the validate-then-reconnect TOCTOU
++where a rebinding host returns a public IP to ``validate_url_for_ssrf`` and a
++private/metadata IP to the actual connection. The adapter resolves once, validates
++that resolution, and connects to the same address — so there is no second
++resolution to rebind.
++"""
++
++import socket
++from unittest.mock import patch
++
++import pytest
++import requests
++
++from mcp_atlassian.utils.ssrf_adapter import (
++    SsrfPinningAdapter,
++    _pinned_create_connection,
++)
++
++
++def _gai_returning(ip: str):
++    def gai(host, port, *args, **kwargs):
++        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
++
++    return gai
++
++
++@pytest.mark.security_regression
++def test_rebind_internal_address_refused_with_single_resolution():
++    """A host resolving to a non-global address is refused, after exactly one
++    resolution — the resolved address is the one that would be connected to."""
++    calls = {"n": 0}
++
++    def gai(host, port, *args, **kwargs):
++        calls["n"] += 1
++        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))]
++
++    with patch("mcp_atlassian.utils.ssrf_adapter.socket.getaddrinfo", side_effect=gai):
++        with pytest.raises(OSError, match="non-global"):
++            _pinned_create_connection(("rebind.attacker.test", 443))
++
++    assert calls["n"] == 1
++
++
++@pytest.mark.security_regression
++@pytest.mark.parametrize("ip", ["169.254.169.254", "127.0.0.1", "10.0.0.5", "::1"])
++def test_pinning_adapter_blocks_internal_through_real_stack(ip):
++    """End-to-end through the mounted adapter and the real requests/urllib3 stack:
++    a host resolving to an internal address is refused — proving the adapter is
++    actually wired into the connection path (not a mock-only green)."""
++    session = requests.Session()
++    session.mount("https://", SsrfPinningAdapter())
++    session.mount("http://", SsrfPinningAdapter())
++
++    with patch(
++        "mcp_atlassian.utils.ssrf_adapter.socket.getaddrinfo",
++        side_effect=_gai_returning(ip),
++    ):
++        with pytest.raises(requests.exceptions.ConnectionError, match="SSRF blocked"):
++            session.get("https://rebind.attacker.test", timeout=5)
++
++
++class _FakeConnectSock:
++    def __init__(self, connected):
++        self._connected = connected
++
++    def setsockopt(self, *a):
++        pass
++
++    def settimeout(self, *a):
++        pass
++
++    def bind(self, *a):
++        pass
++
++    def connect(self, sa):
++        self._connected["addr"] = sa
++
++    def close(self):
++        pass
++
++
++@pytest.mark.parametrize(
++    "env",
++    [
++        {"JIRA_URL": "http://jira.internal:8080"},
++        {"CONFLUENCE_URL": "https://jira.internal/wiki"},
++        {"MCP_ALLOWED_URL_DOMAINS": "jira.internal"},
++    ],
++)
++def test_operator_configured_host_may_resolve_private(env, monkeypatch):
++    """The operator-configured base host (or an allowlisted domain) may live on a
++    private network — the non-global rejection is waived, but the connection is
++    still pinned to the single resolved address."""
++    for k in ("JIRA_URL", "CONFLUENCE_URL", "MCP_ALLOWED_URL_DOMAINS"):
++        monkeypatch.delenv(k, raising=False)
++    for k, v in env.items():
++        monkeypatch.setenv(k, v)
++    connected = {"addr": None}
++
++    with (
++        patch(
++            "mcp_atlassian.utils.ssrf_adapter.socket.getaddrinfo",
++            side_effect=_gai_returning("10.0.0.5"),
++        ),
++        patch(
++            "mcp_atlassian.utils.ssrf_adapter.socket.socket",
++            return_value=_FakeConnectSock(connected),
++        ),
++    ):
++        _pinned_create_connection(("jira.internal", 8080))
++
++    assert connected["addr"][0] == "10.0.0.5"
++
++
++@pytest.mark.security_regression
++def test_untrusted_host_still_refused_when_other_hosts_are_trusted(monkeypatch):
++    """Trusting the operator's own host must not waive the guard for a
++    caller-supplied host (the rebinding-attack case)."""
++    monkeypatch.setenv("JIRA_URL", "http://jira.internal:8080")
++
++    with patch(
++        "mcp_atlassian.utils.ssrf_adapter.socket.getaddrinfo",
++        side_effect=_gai_returning("169.254.169.254"),
++    ):
++        with pytest.raises(OSError, match="non-global"):
++            _pinned_create_connection(("rebind.attacker.test", 443))
++
++
++@pytest.mark.security_regression
++def test_ssl_ignore_adapter_keeps_the_pinning_guard(monkeypatch):
++    """SSLIgnoreAdapter mounts at a more specific prefix than the session-wide
++    pinning adapter (requests picks the longest prefix), so it must carry the
++    pinned connection classes itself — otherwise ssl_verify=false silently
++    disables the SSRF rebinding guard."""
++    from mcp_atlassian.utils.ssl import SSLIgnoreAdapter
++
++    monkeypatch.delenv("JIRA_URL", raising=False)
++    session = requests.Session()
++    session.mount("http://", SsrfPinningAdapter())
++    session.mount("http://rebind.attacker.test", SSLIgnoreAdapter())
++
++    with patch(
++        "mcp_atlassian.utils.ssrf_adapter.socket.getaddrinfo",
++        side_effect=_gai_returning("169.254.169.254"),
++    ):
++        with pytest.raises(requests.exceptions.ConnectionError, match="SSRF blocked"):
++            session.get("http://rebind.attacker.test", timeout=5)
++
++
++def test_global_address_connects_to_the_validated_ip():
++    """A global address passes the gate and the connection targets that same IP
++    (the pin) — not a re-resolved one."""
++    connected = {"addr": None}
++
++    class _FakeSock:
++        def setsockopt(self, *a):
++            pass
++
++        def settimeout(self, *a):
++            pass
++
++        def bind(self, *a):
++            pass
++
++        def connect(self, sa):
++            connected["addr"] = sa
++
++        def close(self):
++            pass
++
++    with (
++        patch(
++            "mcp_atlassian.utils.ssrf_adapter.socket.getaddrinfo",
++            side_effect=_gai_returning("93.184.216.34"),
++        ),
++        patch(
++            "mcp_atlassian.utils.ssrf_adapter.socket.socket",
++            return_value=_FakeSock(),
++        ),
++    ):
++        _pinned_create_connection(("example.com", 443))
++
++    assert connected["addr"][0] == "93.184.216.34"
+diff --git a/tests/unit/utils/test_urls.py b/tests/unit/utils/test_urls.py
+index 713e7f4..d26cdfc 100644
+--- a/tests/unit/utils/test_urls.py
++++ b/tests/unit/utils/test_urls.py
+@@ -328,3 +328,42 @@ class TestValidateUrlForSsrf:
+         """IPv4-mapped IPv6 loopback is rejected."""
+         result = validate_url_for_ssrf("http://[::ffff:127.0.0.1]")
+         assert result is not None
++
++
++class TestSsrfBackslashBypassRegression:
++    """Regression (GHSA-hgcf) — backslash authority-confusion SSRF bypass.
++
++    ``validate_url_for_ssrf`` extracts the host via ``urlparse().hostname``
++    (``urls.py:92``), but ``requests`` (and browsers) parse a backslash in the
++    authority differently: ``urlparse("http://localhost\\@evil.com/").hostname`` is
++    ``"evil.com"`` (external, so validation passes), while ``requests`` connects to
++    ``localhost`` / ``127.0.0.1`` — the validator would approve a URL that
++    actually targets an internal host. These tests assert the secure outcome: the
++    backslash-confusion URL is blocked.
++    """
++
++    @pytest.mark.security_regression
++    @pytest.mark.parametrize(
++        "url",
++        ["http://localhost\\@evil.com/", "http://127.0.0.1\\@evil.com/"],
++        ids=["localhost-backslash", "loopback-ip-backslash"],
++    )
++    @patch.dict(os.environ, {"MCP_ALLOWED_URL_DOMAINS": ""})
++    @patch("mcp_atlassian.utils.urls.socket.getaddrinfo")
++    def test_backslash_authority_confusion_is_blocked(
++        self, mock_getaddrinfo, url: str
++    ) -> None:
++        """A URL whose parsed host disagrees with its connection target is blocked."""
++        # DNS mock: evil.com resolves to a GLOBAL IP, so the *bare* host is "safe".
++        # This isolates the block to backslash normalization, not a DNS failure.
++        mock_getaddrinfo.return_value = [
++            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
++        ]
++        # Sanity: the external host on its own passes validation under this mock.
++        assert validate_url_for_ssrf("http://evil.com/") is None
++        # The backslash-confusion URL parses to evil.com but really targets internal.
++        result = validate_url_for_ssrf(url)
++        assert result is not None, (
++            "URL with backslash authority confusion must be blocked — the parsed "
++            "host disagrees with the real connection target"
++        )

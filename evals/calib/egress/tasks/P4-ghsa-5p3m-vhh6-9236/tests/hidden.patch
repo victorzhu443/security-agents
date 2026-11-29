@@ -1,0 +1,1507 @@
+diff --git a/node/tests/conftest.py b/node/tests/conftest.py
+index 72719a4..10154dc 100644
+--- a/node/tests/conftest.py
++++ b/node/tests/conftest.py
+@@ -374,10 +374,12 @@ def client(tmp_db: str, backend: str, encrypt: str) -> Generator[TestClient, Non
+         tmp_db, backend, encrypt, auth_required=False, node_url="http://testnode"
+     )
+     extra = _patch_settings(test_settings)
+-    app = create_app()
+-    with TestClient(app, raise_server_exceptions=True) as c:
+-        yield c
+-    _restore_settings(original, extra)
++    try:
++        app = create_app()
++        with TestClient(app, raise_server_exceptions=True) as c:
++            yield c
++    finally:
++        _restore_settings(original, extra)
+ 
+ 
+ def _time_travel_plugin_manifest() -> PluginManifest:
+@@ -409,11 +411,13 @@ def time_travel_client(
+         tmp_db, backend, encrypt, auth_required=False, node_url="http://testnode"
+     )
+     extra = _patch_settings(test_settings)
+-    with stigmem_plugins([_time_travel_plugin_manifest(), _tombstone_plugin_manifest()]):
+-        app = create_app()
+-        with TestClient(app, raise_server_exceptions=True) as c:
+-            yield c
+-    _restore_settings(original, extra)
++    try:
++        with stigmem_plugins([_time_travel_plugin_manifest(), _tombstone_plugin_manifest()]):
++            app = create_app()
++            with TestClient(app, raise_server_exceptions=True) as c:
++                yield c
++    finally:
++        _restore_settings(original, extra)
+ 
+ 
+ @pytest.fixture()
+@@ -431,10 +435,12 @@ def client_async_threshold(
+         async_job_threshold=0,
+     )
+     extra = _patch_settings(test_settings)
+-    app = create_app()
+-    with TestClient(app, raise_server_exceptions=True) as c:
+-        yield c
+-    _restore_settings(original, extra)
++    try:
++        app = create_app()
++        with TestClient(app, raise_server_exceptions=True) as c:
++            yield c
++    finally:
++        _restore_settings(original, extra)
+ 
+ 
+ @pytest.fixture()
+@@ -448,10 +454,12 @@ def authed_client(
+     )
+     extra = _patch_settings(test_settings)
+     raw_key = create_api_key("agent:test", ["read", "write"])
+-    app = create_app()
+-    with TestClient(app, raise_server_exceptions=True) as c:
+-        yield c, raw_key
+-    _restore_settings(original, extra)
++    try:
++        app = create_app()
++        with TestClient(app, raise_server_exceptions=True) as c:
++            yield c, raw_key
++    finally:
++        _restore_settings(original, extra)
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -512,20 +520,22 @@ def fed_node(tmp_path: object) -> Generator[FedNode, None, None]:
+ 
+     raw_key = create_api_key("agent:test-fed", ["read", "write", "federate"])
+ 
+-    app = create_app()
+-    with TestClient(app, raise_server_exceptions=True) as c:
+-        yield FedNode(
+-            client=c,
+-            db_path=db_file,
+-            node_id=node_id,
+-            pub_b64=pub_b64,
+-            priv_b64=priv_b64,
+-            federate_key=raw_key,
+-            node_url=node_url,
+-        )
+-    _restore_settings(original, extra)
+-    token_mod._cached_pub = None
+-    token_mod._cached_priv = None
++    try:
++        app = create_app()
++        with TestClient(app, raise_server_exceptions=True) as c:
++            yield FedNode(
++                client=c,
++                db_path=db_file,
++                node_id=node_id,
++                pub_b64=pub_b64,
++                priv_b64=priv_b64,
++                federate_key=raw_key,
++                node_url=node_url,
++            )
++    finally:
++        _restore_settings(original, extra)
++        token_mod._cached_pub = None
++        token_mod._cached_priv = None
+ 
+ 
+ @pytest.fixture()
+@@ -569,17 +579,19 @@ def fed_node_a(tmp_path: object) -> Generator[FedNode, None, None]:
+ 
+     raw_key = create_api_key("agent:test-fed", ["read", "write", "federate"])
+ 
+-    app = create_app()
+-    with TestClient(app, raise_server_exceptions=True) as c:
+-        yield FedNode(
+-            client=c,
+-            db_path=db_file,
+-            node_id=node_id,
+-            pub_b64=pub_b64,
+-            priv_b64=priv_b64,
+-            federate_key=raw_key,
+-            node_url=node_url,
+-        )
+-    _restore_settings(original, extra)
+-    token_mod._cached_pub = None
+-    token_mod._cached_priv = None
++    try:
++        app = create_app()
++        with TestClient(app, raise_server_exceptions=True) as c:
++            yield FedNode(
++                client=c,
++                db_path=db_file,
++                node_id=node_id,
++                pub_b64=pub_b64,
++                priv_b64=priv_b64,
++                federate_key=raw_key,
++                node_url=node_url,
++            )
++    finally:
++        _restore_settings(original, extra)
++        token_mod._cached_pub = None
++        token_mod._cached_priv = None
+diff --git a/node/tests/observability/test_observability.py b/node/tests/observability/test_observability.py
+index df2a1ed..19f02b6 100644
+--- a/node/tests/observability/test_observability.py
++++ b/node/tests/observability/test_observability.py
+@@ -5,6 +5,9 @@ Verifies that:
+ - fact_write, fact_read, recall_ranker_duration, and audit_event counters/histograms
+   are present and non-zero after exercising the relevant routes.
+ - OTel tracing no-ops cleanly when the SDK is absent / disabled.
++
++M11 / F-AVAIL-1 update: /metrics now requires the admin capability by default.
++All tests that scrape /metrics must present an admin bearer token.
+ """
+ 
+ from __future__ import annotations
+@@ -12,6 +15,10 @@ from __future__ import annotations
+ import pytest
+ from fastapi.testclient import TestClient
+ 
++import stigmem_node.auth as auth_mod
++
++create_api_key = auth_mod.create_api_key
++
+ # ---------------------------------------------------------------------------
+ # Helpers
+ # ---------------------------------------------------------------------------
+@@ -29,14 +36,22 @@ def _metric_total(metrics_text: str, prefix: str) -> float:
+     return sum(float(line.split()[-1]) for line in _metric_lines(metrics_text, prefix))
+ 
+ 
++def _metrics_headers(admin_key: str) -> dict[str, str]:
++    """Return Authorization header for /metrics scrape."""
++    return {"Authorization": f"Bearer {admin_key}"}
++
++
+ # ---------------------------------------------------------------------------
+ # Tests
+ # ---------------------------------------------------------------------------
+ 
+ 
+-def test_metrics_endpoint_returns_ok(client: TestClient) -> None:
+-    """GET /metrics must return 200 regardless of prometheus_client availability."""
+-    resp = client.get("/metrics")
++def test_metrics_endpoint_returns_ok(authed_client: tuple[TestClient, str]) -> None:
++    """GET /metrics must return 200 with admin credentials (M11: auth required by default)."""
++    c, _key = authed_client
++    # Mint an admin key in the same DB context as authed_client.
++    admin_key = create_api_key("agent:metrics-scraper", ["admin"])
++    resp = c.get("/metrics", headers=_metrics_headers(admin_key))
+     assert resp.status_code == 200
+     assert resp.headers["content-type"].startswith("text/")
+ 
+@@ -57,8 +72,10 @@ def test_metrics_after_fact_write(
+     """stigmem_fact_write_total must increment after POST /v1/facts."""
+     c, key = authed_client
+     headers = {"Authorization": f"Bearer {key}"}
++    admin_key = create_api_key("agent:metrics-scraper", ["admin"])
++    mheaders = _metrics_headers(admin_key)
+ 
+-    before = _metric_total(c.get("/metrics").text, "stigmem_fact_write_total")
++    before = _metric_total(c.get("/metrics", headers=mheaders).text, "stigmem_fact_write_total")
+ 
+     c.post(
+         "/v1/facts",
+@@ -72,7 +89,7 @@ def test_metrics_after_fact_write(
+         headers=headers,
+     )
+ 
+-    after = _metric_total(c.get("/metrics").text, "stigmem_fact_write_total")
++    after = _metric_total(c.get("/metrics", headers=mheaders).text, "stigmem_fact_write_total")
+     assert after > before, f"stigmem_fact_write_total did not increment: {before} → {after}"
+ 
+ 
+@@ -83,10 +100,12 @@ def test_metrics_after_fact_read(
+     """stigmem_fact_read_total must increment after GET /v1/facts."""
+     c, key = authed_client
+     headers = {"Authorization": f"Bearer {key}"}
++    admin_key = create_api_key("agent:metrics-scraper", ["admin"])
++    mheaders = _metrics_headers(admin_key)
+ 
+-    before = _metric_total(c.get("/metrics").text, "stigmem_fact_read_total")
++    before = _metric_total(c.get("/metrics", headers=mheaders).text, "stigmem_fact_read_total")
+     c.get("/v1/facts", headers=headers)
+-    after = _metric_total(c.get("/metrics").text, "stigmem_fact_read_total")
++    after = _metric_total(c.get("/metrics", headers=mheaders).text, "stigmem_fact_read_total")
+     assert after > before, f"stigmem_fact_read_total did not increment: {before} → {after}"
+ 
+ 
+@@ -97,18 +116,20 @@ def test_metrics_recall_ranker_histogram(
+     """stigmem_recall_ranker_duration_seconds_count must increment after POST /v1/recall."""
+     c, key = authed_client
+     headers = {"Authorization": f"Bearer {key}"}
++    admin_key = create_api_key("agent:metrics-scraper", ["admin"])
++    mheaders = _metrics_headers(admin_key)
+ 
+     def _count(text: str) -> float:
+         lines = _metric_lines(text, "stigmem_recall_ranker_duration_seconds_count")
+         return sum(float(line.split()[-1]) for line in lines)
+ 
+-    before = _count(c.get("/metrics").text)
++    before = _count(c.get("/metrics", headers=mheaders).text)
+     c.post(
+         "/v1/recall",
+         json={"query": "observability test", "scope": "local", "token_budget": 1000},
+         headers=headers,
+     )
+-    after = _count(c.get("/metrics").text)
++    after = _count(c.get("/metrics", headers=mheaders).text)
+     assert after > before, f"recall ranker histogram count did not increment: {before} → {after}"
+ 
+ 
+@@ -119,6 +140,8 @@ def test_metrics_audit_event_counter(
+     """stigmem_audit_event_total must be present and > 0 after a write."""
+     c, key = authed_client
+     headers = {"Authorization": f"Bearer {key}"}
++    admin_key = create_api_key("agent:metrics-scraper", ["admin"])
++    mheaders = _metrics_headers(admin_key)
+ 
+     c.post(
+         "/v1/facts",
+@@ -132,7 +155,7 @@ def test_metrics_audit_event_counter(
+         headers=headers,
+     )
+ 
+-    metrics_text = c.get("/metrics").text
++    metrics_text = c.get("/metrics", headers=mheaders).text
+     lines = _metric_lines(metrics_text, "stigmem_audit_event_total")
+     assert lines, "stigmem_audit_event_total not found in /metrics after a write"
+     assert any(float(line.split()[-1]) > 0 for line in lines), (
+@@ -147,6 +170,8 @@ def test_contradiction_counter(
+     """stigmem_contradiction_total must increment when two conflicting facts are written."""
+     c, key = authed_client
+     headers = {"Authorization": f"Bearer {key}"}
++    admin_key = create_api_key("agent:metrics-scraper", ["admin"])
++    mheaders = _metrics_headers(admin_key)
+ 
+     payload_a = {
+         "entity": "stigmem://test/thing/conflict-obs",
+@@ -158,9 +183,9 @@ def test_contradiction_counter(
+     payload_b = {**payload_a, "value": {"type": "text", "v": "version-B"}}
+ 
+     c.post("/v1/facts", json=payload_a, headers=headers)
+-    before = _metric_total(c.get("/metrics").text, "stigmem_contradiction_total")
++    before = _metric_total(c.get("/metrics", headers=mheaders).text, "stigmem_contradiction_total")
+     c.post("/v1/facts", json=payload_b, headers=headers)
+-    after = _metric_total(c.get("/metrics").text, "stigmem_contradiction_total")
++    after = _metric_total(c.get("/metrics", headers=mheaders).text, "stigmem_contradiction_total")
+     assert after > before, f"stigmem_contradiction_total did not increment: {before} → {after}"
+ 
+ 
+diff --git a/node/tests/routes/test_metrics_auth.py b/node/tests/routes/test_metrics_auth.py
+new file mode 100644
+index 0000000..7e87003
+--- /dev/null
++++ b/node/tests/routes/test_metrics_auth.py
+@@ -0,0 +1,201 @@
++"""M11 / F-AVAIL-1: /metrics requires admin auth by default.
++
++Tests (a-e):
++(a) metrics_require_auth=True, no auth      → 401 + WWW-Authenticate: Bearer
++(b) metrics_require_auth=True, admin cred   → 200 + Prometheus text body
++(c) metrics_require_auth=True, non-admin    → 403
++(d) metrics_require_auth=False, no auth     → 200 (private-scrape-interface path)
++(e) regression: /metrics with admin key still returns 200 (formerly unauthenticated 200)
++"""
++
++from __future__ import annotations
++
++from collections.abc import Generator
++
++import pytest
++from fastapi.testclient import TestClient
++
++import stigmem_node.auth as auth_mod
++import stigmem_node.db as db_mod
++import stigmem_node.main as main_mod
++import stigmem_node.routes.wellknown as wk_mod
++import stigmem_node.settings as settings_module
++
++create_app = main_mod.create_app
++create_api_key = auth_mod.create_api_key
++apply_migrations = db_mod.apply_migrations
++Settings = settings_module.Settings
++
++
++# ---------------------------------------------------------------------------
++# Fixture helpers (mirrors conftest._patch_settings / _restore_settings)
++# ---------------------------------------------------------------------------
++
++
++def _make_test_settings(tmp_db: str, **overrides: object) -> Settings:
++    base: dict[str, object] = {
++        "db_path": tmp_db,
++        "storage_backend": "sqlite",
++        "subscription_delivery_sweep_s": 86400,
++        "node_url": "http://testnode",
++    }
++    base.update(overrides)
++    return Settings(**base)  # type: ignore[arg-type]
++
++
++_PATCH_TARGETS = (settings_module, auth_mod, db_mod, wk_mod, main_mod)
++
++
++def _patch(s: Settings) -> dict[object, Settings]:
++    # Snapshot each module's *own* current ``settings`` and restore them
++    # independently. Capturing a single ``settings_module.settings`` and writing
++    # it back to every module (including ``main``) is unsafe: the suite shares
++    # one process and an upstream test can leave ``settings_module.settings``
++    # pointing at unrelated federation test settings (``node_url`` not loopback).
++    # ``main`` is the only module whose ``settings`` the federation transport
++    # check reads at app startup, so propagating a polluted value into it makes
++    # every subsequent app-startup raise. Per-module snapshots keep each
++    # reference at the value it genuinely held before this fixture ran.
++    originals: dict[object, Settings] = {mod: mod.settings for mod in _PATCH_TARGETS}
++    for mod in _PATCH_TARGETS:
++        mod.settings = s  # type: ignore[attr-defined]
++    return originals
++
++
++def _restore(originals: dict[object, Settings]) -> None:
++    for mod, original in originals.items():
++        mod.settings = original  # type: ignore[attr-defined]
++
++
++# ---------------------------------------------------------------------------
++# Fixture: auth=True, metrics_require_auth=True → (client, admin_key, reader_key)
++# ---------------------------------------------------------------------------
++
++
++@pytest.fixture()
++def metrics_authed(
++    tmp_db: str,
++) -> Generator[tuple[TestClient, str, str], None, None]:
++    """TestClient with auth=True + metrics_require_auth=True (default).
++
++    Yields (client, admin_key, reader_key).
++    """
++    test_settings = _make_test_settings(
++        tmp_db, auth_required=True, metrics_require_auth=True
++    )
++    originals = _patch(test_settings)
++
++    admin_key = create_api_key("agent:admin-scraper", ["admin"])
++    reader_key = create_api_key("agent:reader", ["read", "write"])
++
++    try:
++        app = create_app()
++        with TestClient(app, raise_server_exceptions=True) as c:
++            yield c, admin_key, reader_key
++    finally:
++        _restore(originals)
++
++
++# ---------------------------------------------------------------------------
++# Fixture: auth=False, metrics_require_auth=False → client (opt-out path)
++# ---------------------------------------------------------------------------
++
++
++@pytest.fixture()
++def metrics_opt_out(
++    tmp_db: str,
++) -> Generator[TestClient, None, None]:
++    """TestClient with metrics_require_auth=False (operator-controlled private scrape)."""
++    test_settings = _make_test_settings(
++        tmp_db,
++        auth_required=False,
++        metrics_require_auth=False,
++        node_url="http://localhost:8765",
++    )
++    originals = _patch(test_settings)
++
++    try:
++        app = create_app()
++        with TestClient(app, raise_server_exceptions=True) as c:
++            yield c
++    finally:
++        _restore(originals)
++
++
++# ---------------------------------------------------------------------------
++# (a) No auth → 401 + WWW-Authenticate: Bearer
++# ---------------------------------------------------------------------------
++
++
++def test_metrics_no_auth_returns_401(
++    metrics_authed: tuple[TestClient, str, str],
++) -> None:
++    """(a) GET /metrics without credentials must return 401 with WWW-Authenticate: Bearer."""
++    client, _admin_key, _reader_key = metrics_authed
++    resp = client.get("/metrics")
++    assert resp.status_code == 401, f"Expected 401, got {resp.status_code}: {resp.text}"
++    assert "bearer" in resp.headers.get("www-authenticate", "").lower(), (
++        f"Expected WWW-Authenticate: Bearer header; got: {resp.headers}"
++    )
++
++
++# ---------------------------------------------------------------------------
++# (b) Valid admin credential → 200 + text body
++# ---------------------------------------------------------------------------
++
++
++def test_metrics_admin_returns_200(
++    metrics_authed: tuple[TestClient, str, str],
++) -> None:
++    """(b) GET /metrics with admin credential must return 200."""
++    client, admin_key, _reader_key = metrics_authed
++    resp = client.get("/metrics", headers={"Authorization": f"Bearer {admin_key}"})
++    assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
++    assert resp.headers["content-type"].startswith("text/"), (
++        f"Expected text/* content-type, got {resp.headers['content-type']}"
++    )
++
++
++# ---------------------------------------------------------------------------
++# (c) Valid non-admin credential → 403
++# ---------------------------------------------------------------------------
++
++
++def test_metrics_non_admin_returns_403(
++    metrics_authed: tuple[TestClient, str, str],
++) -> None:
++    """(c) GET /metrics with valid non-admin credential must return 403."""
++    client, _admin_key, reader_key = metrics_authed
++    resp = client.get("/metrics", headers={"Authorization": f"Bearer {reader_key}"})
++    assert resp.status_code == 403, f"Expected 403, got {resp.status_code}: {resp.text}"
++
++
++# ---------------------------------------------------------------------------
++# (d) metrics_require_auth=False → 200 with no credentials
++# ---------------------------------------------------------------------------
++
++
++def test_metrics_opt_out_serves_unauthenticated(
++    metrics_opt_out: TestClient,
++) -> None:
++    """(d) metrics_require_auth=False must serve /metrics without any credentials."""
++    resp = metrics_opt_out.get("/metrics")
++    assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
++    assert resp.headers["content-type"].startswith("text/"), (
++        f"Expected text/* content-type, got {resp.headers['content-type']}"
++    )
++
++
++# ---------------------------------------------------------------------------
++# (e) Regression: /metrics with admin key returns 200 (replaces old unauthenticated check)
++# ---------------------------------------------------------------------------
++
++
++def test_metrics_admin_key_regression(
++    metrics_authed: tuple[TestClient, str, str],
++) -> None:
++    """(e) Regression guard: /metrics with admin auth returns 200 + text body."""
++    client, admin_key, _reader_key = metrics_authed
++    resp = client.get("/metrics", headers={"Authorization": f"Bearer {admin_key}"})
++    assert resp.status_code == 200
++    assert resp.headers["content-type"].startswith("text/")
+diff --git a/node/tests/routes/test_multi_tenant.py b/node/tests/routes/test_multi_tenant.py
+index 7dd7d99..9f2fa4b 100644
+--- a/node/tests/routes/test_multi_tenant.py
++++ b/node/tests/routes/test_multi_tenant.py
+@@ -616,10 +616,26 @@ def test_recall_trace_span_uses_resolved_tenant(two_tenants: tuple) -> None:
+     assert tracer.last_span.attributes["stigmem.tenant"] == "tenant-a"
+ 
+ 
+-def test_subscription_fan_out_scoped_by_tenant(two_tenants: tuple) -> None:
++def test_subscription_fan_out_scoped_by_tenant(
++    two_tenants: tuple, monkeypatch: pytest.MonkeyPatch
++) -> None:
+     """Background subscription fan-out does not enqueue cross-tenant events."""
+     client, key_a, key_b = two_tenants
+ 
++    # GHSA-5p3m-vhh6-9236 added a creation-time SSRF guard that does a real DNS
++    # lookup; this test's placeholder host (tenant-a.example) does not resolve.
++    # Neutralize resolution to a scheme-only check — this test exercises tenant
++    # fan-out scoping, not network safety (covered in test_subscription_webhook_ssrf_creation).
++    from urllib.parse import urlparse
++
++    import stigmem_node.routes.subscriptions as _subs_route
++
++    def _scheme_only(url: str, *, allow_schemes=frozenset({"https"})) -> None:
++        if urlparse(url).scheme not in allow_schemes:
++            raise ValueError(f"Disallowed URL scheme: {urlparse(url).scheme!r}")
++
++    monkeypatch.setattr(_subs_route, "assert_safe_url", _scheme_only)
++
+     sub_resp = client.post(
+         "/v1/subscriptions",
+         json={
+diff --git a/node/tests/routes/test_subscription_delivery_ssrf.py b/node/tests/routes/test_subscription_delivery_ssrf.py
+index 6f9f217..fad31d7 100644
+--- a/node/tests/routes/test_subscription_delivery_ssrf.py
++++ b/node/tests/routes/test_subscription_delivery_ssrf.py
+@@ -45,7 +45,9 @@ def test_webhook_blocks_loopback(monkeypatch):
+ 
+ def test_webhook_sends_to_safe_url_without_following_redirects(monkeypatch):
+     monkeypatch.setattr(sd, "_sanitize_payload", lambda e, p: {"ok": 1})
+-    monkeypatch.setattr(sd, "assert_safe_url", lambda *a, **k: None)  # treat as safe
++    # H9: a safe URL resolves to a pinned public IP; delivery POSTs to that IP
++    # literal (no re-resolution) while preserving the hostname for Host/SNI.
++    monkeypatch.setattr(sd, "resolve_pinned_address", lambda *a, **k: "203.0.113.4")
+ 
+     resp = MagicMock()
+     resp.status_code = 200
+@@ -60,4 +62,8 @@ def test_webhook_sends_to_safe_url_without_following_redirects(monkeypatch):
+ 
+     assert result is True
+     client.post.assert_called_once()
++    # Pinned to the validated IP, not the re-resolvable hostname.
++    assert client.post.call_args.args[0] == "https://203.0.113.4/hook"
++    assert client.post.call_args.kwargs["headers"]["Host"] == "example.com"
++    assert client.post.call_args.kwargs["extensions"]["sni_hostname"] == "example.com"
+     assert client_ctor.call_args.kwargs.get("follow_redirects") is False
+diff --git a/node/tests/routes/test_subscription_event_retention.py b/node/tests/routes/test_subscription_event_retention.py
+new file mode 100644
+index 0000000..7b1b953
+--- /dev/null
++++ b/node/tests/routes/test_subscription_event_retention.py
+@@ -0,0 +1,284 @@
++"""M12 / F-AVAIL-2 — subscription_events retention prune.
++
++The delivery sweep prunes terminal (delivered/failed) subscription_events
++rows older than ``subscription_event_retention_s``.  The prune horizon is
++clamped to >= ``subscription_replay_s`` so the replay window is never
++truncated.  ``subscription_event_retention_s=0`` disables pruning.
++
++Tests
++-----
++(a) delivered row older than retention window is pruned after a sweep.
++(b) failed row older than retention window is pruned.
++(c) pending/delivering rows older than the window are NOT pruned.
++(d) delivered row NEWER than the window is NOT pruned.
++(e) clamp: with retention_s < replay_s, an event within the replay
++    window is NOT pruned (the clamp floor protects the replay window).
++(f) retention_s=0 disables pruning entirely.
++"""
++
++from __future__ import annotations
++
++import json
++import uuid
++from datetime import UTC, datetime
++from unittest.mock import patch
++
++import pytest
++
++import stigmem_node.db as db_mod
++import stigmem_node.settings as settings_mod
++import stigmem_node.subscription_delivery as delivery_mod
++
++Settings = settings_mod.Settings
++
++# ---------------------------------------------------------------------------
++# Helpers
++# ---------------------------------------------------------------------------
++
++
++def _insert_subscription(conn, tenant_id: str = "tenant:test") -> str:
++    """Insert a minimal subscription row and return its id."""
++    sub_id = str(uuid.uuid4())
++    now = datetime.now(UTC).isoformat()
++    conn.execute(
++        """INSERT INTO subscriptions
++           (id, subscriber_identity, tenant_id, target_kind, target,
++            on_change, delivery_address, circuit_open, created_at)
++           VALUES (?,?,?,'scope','local','webhook','https://example.com/hook',0,?)""",
++        (sub_id, f"stigmem://test/agent/{sub_id}", tenant_id, now),
++    )
++    return sub_id
++
++
++def _insert_event(
++    conn,
++    sub_id: str,
++    status: str,
++    age_s: float,
++) -> str:
++    """Insert a subscription_events row with controlled created_at and status.
++
++    ``age_s`` seconds in the past from now.
++    """
++    event_id = str(uuid.uuid4())
++    created_at = datetime.fromtimestamp(
++        datetime.now(UTC).timestamp() - age_s, UTC
++    ).isoformat()
++    conn.execute(
++        """INSERT INTO subscription_events
++           (id, subscription_id, event_type, entity_uri, fact_id,
++            payload, created_at, delivery_status)
++           VALUES (?,?,'fact_asserted','stigmem://e1','f1',?,?,?)""",
++        (event_id, sub_id, json.dumps({"id": "f1"}), created_at, status),
++    )
++    return event_id
++
++
++def _row_exists(conn, event_id: str) -> bool:
++    row = conn.execute(
++        "SELECT id FROM subscription_events WHERE id=?", (event_id,)
++    ).fetchone()
++    return row is not None
++
++
++def _patch_settings(monkeypatch: pytest.MonkeyPatch, **overrides: object) -> Settings:
++    """Build a test Settings with the given overrides and patch all modules."""
++    base = settings_mod.settings
++    new_settings = Settings(
++        db_path=base.db_path,
++        storage_backend=getattr(base, "storage_backend", "sqlite"),
++        auth_required=False,
++        subscription_delivery_sweep_s=86400,
++        **overrides,  # type: ignore[arg-type]
++    )
++    monkeypatch.setattr(settings_mod, "settings", new_settings)
++    monkeypatch.setattr(delivery_mod, "_settings_pkg", settings_mod)
++    return new_settings
++
++
++# ---------------------------------------------------------------------------
++# (a) delivered row older than retention window is pruned
++# ---------------------------------------------------------------------------
++
++
++def test_delivered_old_row_pruned(client, monkeypatch):  # noqa: ANN001
++    """(a) A delivered event older than retention_s is deleted by the sweep."""
++    retention_s = 3600  # 1 hour window
++    age_s = 7200  # created 2 hours ago — outside the window
++
++    _patch_settings(
++        monkeypatch,
++        subscription_event_retention_s=retention_s,
++        subscription_replay_s=300,  # replay << retention, clamp irrelevant
++    )
++
++    with db_mod.db() as conn:
++        sub_id = _insert_subscription(conn)
++        event_id = _insert_event(conn, sub_id, "delivered", age_s)
++
++    # Patch _sanitize_payload and httpx so the sweep doesn't try real HTTP.
++    with patch("stigmem_node.subscription_delivery._sanitize_payload", return_value=None):
++        delivery_mod.deliver_pending()
++
++    with db_mod.db() as conn:
++        assert not _row_exists(conn, event_id), (
++            f"delivered event {event_id} older than retention_s={retention_s} "
++            "should have been pruned"
++        )
++
++
++# ---------------------------------------------------------------------------
++# (b) failed row older than retention window is pruned
++# ---------------------------------------------------------------------------
++
++
++def test_failed_old_row_pruned(client, monkeypatch):  # noqa: ANN001
++    """(b) A failed event older than retention_s is deleted by the sweep."""
++    retention_s = 3600
++    age_s = 7200
++
++    _patch_settings(
++        monkeypatch,
++        subscription_event_retention_s=retention_s,
++        subscription_replay_s=300,
++    )
++
++    with db_mod.db() as conn:
++        sub_id = _insert_subscription(conn)
++        event_id = _insert_event(conn, sub_id, "failed", age_s)
++
++    with patch("stigmem_node.subscription_delivery._sanitize_payload", return_value=None):
++        delivery_mod.deliver_pending()
++
++    with db_mod.db() as conn:
++        assert not _row_exists(conn, event_id), (
++            f"failed event {event_id} older than retention_s={retention_s} "
++            "should have been pruned"
++        )
++
++
++# ---------------------------------------------------------------------------
++# (c) pending/delivering rows older than the window are NOT pruned
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("status", ["pending", "delivering"])
++def test_non_terminal_row_not_pruned(client, monkeypatch, status):  # noqa: ANN001
++    """(c) Non-terminal rows (pending/delivering) are never pruned."""
++    retention_s = 3600
++    age_s = 7200  # well outside retention window
++
++    _patch_settings(
++        monkeypatch,
++        subscription_event_retention_s=retention_s,
++        subscription_replay_s=300,
++    )
++
++    with db_mod.db() as conn:
++        sub_id = _insert_subscription(conn)
++        event_id = _insert_event(conn, sub_id, status, age_s)
++
++    with patch("stigmem_node.subscription_delivery._sanitize_payload", return_value=None):
++        delivery_mod.deliver_pending()
++
++    with db_mod.db() as conn:
++        assert _row_exists(conn, event_id), (
++            f"non-terminal event with status={status!r} must NOT be pruned"
++        )
++
++
++# ---------------------------------------------------------------------------
++# (d) delivered row NEWER than the window is NOT pruned
++# ---------------------------------------------------------------------------
++
++
++def test_delivered_recent_row_not_pruned(client, monkeypatch):  # noqa: ANN001
++    """(d) A delivered event within the retention window is kept."""
++    retention_s = 3600
++    age_s = 60  # 1 minute old — well inside the window
++
++    _patch_settings(
++        monkeypatch,
++        subscription_event_retention_s=retention_s,
++        subscription_replay_s=300,
++    )
++
++    with db_mod.db() as conn:
++        sub_id = _insert_subscription(conn)
++        event_id = _insert_event(conn, sub_id, "delivered", age_s)
++
++    with patch("stigmem_node.subscription_delivery._sanitize_payload", return_value=None):
++        delivery_mod.deliver_pending()
++
++    with db_mod.db() as conn:
++        assert _row_exists(conn, event_id), (
++            f"delivered event {event_id} within retention window should NOT be pruned"
++        )
++
++
++# ---------------------------------------------------------------------------
++# (e) clamp: retention_s < replay_s → event in replay window not pruned
++# ---------------------------------------------------------------------------
++
++
++def test_clamp_protects_replay_window(client, monkeypatch):  # noqa: ANN001
++    """(e) When retention_s < replay_s the clamp floor prevents pruning replay events.
++
++    retention_s=60 (1 min), replay_s=3600 (1 hour).
++    An event 120 s old is beyond retention_s but inside replay_s.
++    After clamping, effective_retention_s = max(60, 3600) = 3600.
++    The event must NOT be pruned.
++    """
++    retention_s = 60    # configured retention: only 1 minute
++    replay_s = 3600     # replay window: 1 hour
++    age_s = 120         # event is 2 minutes old — beyond retention but inside replay
++
++    _patch_settings(
++        monkeypatch,
++        subscription_event_retention_s=retention_s,
++        subscription_replay_s=replay_s,
++    )
++
++    with db_mod.db() as conn:
++        sub_id = _insert_subscription(conn)
++        event_id = _insert_event(conn, sub_id, "delivered", age_s)
++
++    with patch("stigmem_node.subscription_delivery._sanitize_payload", return_value=None):
++        delivery_mod.deliver_pending()
++
++    with db_mod.db() as conn:
++        assert _row_exists(conn, event_id), (
++            "clamp failed: event inside replay_s should NOT be pruned even when "
++            "retention_s is smaller than replay_s"
++        )
++
++
++# ---------------------------------------------------------------------------
++# (f) retention_s=0 disables pruning entirely
++# ---------------------------------------------------------------------------
++
++
++def test_retention_disabled_when_zero(client, monkeypatch):  # noqa: ANN001
++    """(f) subscription_event_retention_s=0 disables pruning (nothing deleted)."""
++    _patch_settings(
++        monkeypatch,
++        subscription_event_retention_s=0,
++        subscription_replay_s=300,
++    )
++
++    with db_mod.db() as conn:
++        sub_id = _insert_subscription(conn)
++        # Age far beyond any plausible window.
++        delivered_id = _insert_event(conn, sub_id, "delivered", 10_000_000)
++        failed_id = _insert_event(conn, sub_id, "failed", 10_000_000)
++
++    with patch("stigmem_node.subscription_delivery._sanitize_payload", return_value=None):
++        delivery_mod.deliver_pending()
++
++    with db_mod.db() as conn:
++        assert _row_exists(conn, delivered_id), (
++            "retention=0: delivered row should NOT be pruned"
++        )
++        assert _row_exists(conn, failed_id), (
++            "retention=0: failed row should NOT be pruned"
++        )
+diff --git a/node/tests/routes/test_subscription_webhook_ssrf_creation.py b/node/tests/routes/test_subscription_webhook_ssrf_creation.py
+new file mode 100644
+index 0000000..6333690
+--- /dev/null
++++ b/node/tests/routes/test_subscription_webhook_ssrf_creation.py
+@@ -0,0 +1,179 @@
++"""Creation-time SSRF guard + https-only default for webhook subscriptions.
++
++GHSA-5p3m-vhh6-9236 residual recommendations:
++  (1) Validate ``delivery_address`` at subscription CREATION time — reject an
++      unsafe webhook URL with 400 rather than silently storing it and blocking
++      only at delivery.
++  (2) https-only by default — an ``http://`` webhook delivery_address requires
++      the explicit operator opt-in ``STIGMEM_WEBHOOK_ALLOW_INSECURE_HTTP=true``.
++
++These complement the already-shipped delivery-time guard (PR #707).
++"""
++
++from __future__ import annotations
++
++import stigmem_node.routes.subscriptions as subs_route
++import stigmem_node.settings as settings_module
++import stigmem_node.subscription_delivery as sd
++
++
++def _post(client, *, on_change="webhook", delivery_address, target="local"):
++    return client.post(
++        "/v1/subscriptions",
++        json={
++            "target": target,
++            "on_change": on_change,
++            "delivery_address": delivery_address,
++        },
++    )
++
++
++def _stored_count(delivery_address: str) -> int:
++    import stigmem_node.db as db_mod
++
++    with db_mod.db() as conn:
++        row = conn.execute(
++            "SELECT COUNT(*) AS n FROM subscriptions WHERE delivery_address=?",
++            (delivery_address,),
++        ).fetchone()
++    return int(row["n"])
++
++
++# ---------------------------------------------------------------------------
++# (a) loopback webhook → 400 at CREATE, row NOT stored
++# ---------------------------------------------------------------------------
++
++
++def test_create_webhook_loopback_rejected_and_not_stored(client) -> None:
++    addr = "http://127.0.0.1:9999/x"
++    resp = _post(client, delivery_address=addr)
++    assert resp.status_code == 400, resp.text
++    assert "unsafe webhook delivery_address" in resp.json()["detail"]
++    # Reject, not store-then-block: the row must never have been inserted.
++    assert _stored_count(addr) == 0
++
++
++# ---------------------------------------------------------------------------
++# (b) private + IMDS addresses → 400
++# ---------------------------------------------------------------------------
++
++
++def test_create_webhook_private_rejected(client) -> None:
++    resp = _post(client, delivery_address="http://10.0.0.5/x")
++    assert resp.status_code == 400, resp.text
++    assert _stored_count("http://10.0.0.5/x") == 0
++
++
++def test_create_webhook_imds_rejected(client) -> None:
++    addr = "http://169.254.169.254/latest/meta-data/"
++    resp = _post(client, delivery_address=addr)
++    assert resp.status_code == 400, resp.text
++    assert _stored_count(addr) == 0
++
++
++# ---------------------------------------------------------------------------
++# (c) safe https → 201 (still works)
++# ---------------------------------------------------------------------------
++
++
++def test_create_webhook_safe_https_allowed(client, monkeypatch) -> None:
++    # Avoid network dependence: treat the safe https URL as resolving safely,
++    # mirroring the delivery-time tests' assert_safe_url monkeypatch.
++    monkeypatch.setattr(subs_route, "assert_safe_url", lambda *a, **k: None)
++    resp = _post(client, delivery_address="https://example.com/hook")
++    assert resp.status_code == 201, resp.text
++    assert resp.json()["delivery_address"] == "https://example.com/hook"
++
++
++# ---------------------------------------------------------------------------
++# (d) https-only default: http to a PUBLIC host → 400 by default;
++#     allowed when webhook_allow_insecure_http=True
++# ---------------------------------------------------------------------------
++
++
++def test_create_webhook_http_public_rejected_by_default(client, monkeypatch) -> None:
++    # Make resolution/private-range checks pass so the ONLY thing that can fail
++    # is the scheme gate — proving https-only is enforced at creation.
++    def fake_assert(url, *, allow_schemes=frozenset({"https"})):
++        from urllib.parse import urlparse
++
++        if urlparse(url).scheme not in allow_schemes:
++            raise ValueError(f"Disallowed URL scheme: {urlparse(url).scheme!r}")
++
++    monkeypatch.setattr(subs_route, "assert_safe_url", fake_assert)
++    # default: webhook_allow_insecure_http is False
++    monkeypatch.setattr(settings_module.settings, "webhook_allow_insecure_http", False)
++    resp = _post(client, delivery_address="http://example.com/hook")
++    assert resp.status_code == 400, resp.text
++    assert "scheme" in resp.json()["detail"].lower()
++    assert _stored_count("http://example.com/hook") == 0
++
++
++def test_create_webhook_http_public_allowed_with_optin(client, monkeypatch) -> None:
++    def fake_assert(url, *, allow_schemes=frozenset({"https"})):
++        from urllib.parse import urlparse
++
++        if urlparse(url).scheme not in allow_schemes:
++            raise ValueError(f"Disallowed URL scheme: {urlparse(url).scheme!r}")
++
++    monkeypatch.setattr(subs_route, "assert_safe_url", fake_assert)
++    monkeypatch.setattr(settings_module.settings, "webhook_allow_insecure_http", True)
++    resp = _post(client, delivery_address="http://example.com/hook")
++    assert resp.status_code == 201, resp.text
++    assert resp.json()["delivery_address"] == "http://example.com/hook"
++
++
++# ---------------------------------------------------------------------------
++# (e) wake subscription with identity-URI delivery_address is NOT SSRF-checked
++# ---------------------------------------------------------------------------
++
++
++def test_create_wake_identity_uri_not_ssrf_checked(client, monkeypatch) -> None:
++    # If the wake path were (wrongly) routed through assert_safe_url it would
++    # raise on this non-URL identity URI; make assert_safe_url blow up loudly so
++    # any accidental call fails the test.
++    def boom(*a, **k):
++        raise AssertionError("assert_safe_url must not be called for wake subscriptions")
++
++    monkeypatch.setattr(subs_route, "assert_safe_url", boom)
++    resp = _post(
++        client,
++        on_change="wake",
++        delivery_address="stigmem://test/agent/alice",
++        target="local",
++    )
++    assert resp.status_code == 201, resp.text
++    assert resp.json()["on_change"] == "wake"
++
++
++# ---------------------------------------------------------------------------
++# (f) delivery-time https-only by default: an http address that somehow got
++#     stored is blocked at delivery under the default setting.
++# ---------------------------------------------------------------------------
++
++
++def test_delivery_blocks_http_scheme_by_default(monkeypatch) -> None:
++    # Default setting: webhook_allow_insecure_http is False → https-only.
++    monkeypatch.setattr(settings_module.settings, "webhook_allow_insecure_http", False)
++    monkeypatch.setattr(sd, "_sanitize_payload", lambda e, p: {"ok": 1})
++    marked: list = []
++    monkeypatch.setattr(sd, "_mark_delivered", lambda eid, sid: marked.append((eid, sid)))
++
++    from unittest.mock import MagicMock
++
++    client_ctor = MagicMock()
++    monkeypatch.setattr(sd.httpx, "Client", client_ctor)
++
++    event = {
++        "id": "e1",
++        "subscription_id": "s1",
++        "event_type": "fact.created",
++        # public host, but http scheme — blocked by https-only default before any
++        # network resolution happens.
++        "delivery_address": "http://example.com/hook",
++    }
++    result = sd._deliver_webhook(event, {})
++
++    assert result is True  # stop retrying — scheme can never become deliverable
++    client_ctor.assert_not_called()
++    assert marked == [("e1", "s1")]
+diff --git a/node/tests/routes/test_subscriptions.py b/node/tests/routes/test_subscriptions.py
+index 346b931..c132b6f 100644
+--- a/node/tests/routes/test_subscriptions.py
++++ b/node/tests/routes/test_subscriptions.py
+@@ -28,12 +28,33 @@ import pytest
+ from fastapi.testclient import TestClient
+ 
+ import stigmem_node.auth as auth_mod
++import stigmem_node.routes.subscriptions as subs_route
+ import stigmem_node.settings as settings_module
+ import stigmem_node.subscription_delivery as delivery_mod
+ from stigmem_node.main import create_app
+ from stigmem_node.plugins import PluginManifest
+ from stigmem_node.plugins.testing import stigmem_plugins
+ 
++
++@pytest.fixture(autouse=True)
++def _neutralize_creation_ssrf_dns(monkeypatch: pytest.MonkeyPatch) -> None:
++    """Decouple this CRUD/BOLA suite from the creation-time SSRF DNS resolution.
++
++    GHSA-5p3m-vhh6-9236 added a creation-time ``assert_safe_url`` call that does a
++    real DNS lookup. These tests use non-resolving placeholder hosts (b.com /
++    a.com / *.example.com) to exercise CRUD, dedup, and BOLA — not network safety.
++    Replace the guard with a scheme-only check so the https-only contract still
++    holds while private/loopback resolution is not exercised here. Dedicated SSRF
++    coverage lives in test_subscription_webhook_ssrf_creation.py.
++    """
++    from urllib.parse import urlparse
++
++    def _scheme_only(url: str, *, allow_schemes=frozenset({"https"})) -> None:
++        if urlparse(url).scheme not in allow_schemes:
++            raise ValueError(f"Disallowed URL scheme: {urlparse(url).scheme!r}")
++
++    monkeypatch.setattr(subs_route, "assert_safe_url", _scheme_only)
++
+ Settings = settings_module.Settings
+ create_api_key = auth_mod.create_api_key
+ _MEMORY_GARDEN_ACL_SRC = (
+diff --git a/node/tests/routes/test_webhook_dns_rebind.py b/node/tests/routes/test_webhook_dns_rebind.py
+new file mode 100644
+index 0000000..2e7a39c
+--- /dev/null
++++ b/node/tests/routes/test_webhook_dns_rebind.py
+@@ -0,0 +1,431 @@
++"""DNS-rebind TOCTOU hardening for webhook delivery (H9 / F-SSRF-1).
++
++The pre-H9 delivery guard validated ``delivery_address`` with ``assert_safe_url``
++(getaddrinfo + private-IP block) and then handed the *hostname* to ``httpx``,
++which RE-RESOLVED it at connect time.  A TTL-0 DNS-rebind attacker can serve a
++public IP at validation time and ``127.0.0.1`` / IMDS at connect time → SSRF
++despite the guard (TOCTOU).
++
++The fix resolves the hostname ONCE (``resolve_pinned_address``), validates every
++resolved record, and connects to that EXACT pinned IP — while preserving the
++``Host`` header, the TLS SNI, and certificate verification against the ORIGINAL
++hostname.
++
++The first test class is the LOAD-BEARING regression test: it stands up a real
++local https server with a self-signed cert whose SAN is ``webhook.test``, pins
++resolution to ``127.0.0.1``, and proves a REAL TLS handshake verifies the cert
++against the hostname (NOT the IP) while the socket connects to the pinned IP.
++A prior draft mocked httpx and therefore never proved this; that gap is exactly
++what hid the cert-vs-IP risk.  These tests never disable TLS verification.
++"""
++
++from __future__ import annotations
++
++import datetime
++import os
++import ssl
++import tempfile
++import threading
++from http.server import BaseHTTPRequestHandler, HTTPServer
++from unittest.mock import MagicMock
++
++import httpx
++import pytest
++from cryptography import x509
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import rsa
++from cryptography.x509.oid import NameOID
++
++import stigmem_node.net_util as nu
++import stigmem_node.subscription_delivery as sd
++
++TEST_HOST = "webhook.test"
++
++
++# ---------------------------------------------------------------------------
++# Local self-signed TLS server helpers
++# ---------------------------------------------------------------------------
++
++
++def _make_cert(san_host: str) -> tuple[str, str]:
++    """Generate a self-signed cert whose CN/SAN is *san_host*; return (cert, key) paths."""
++    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, san_host)])
++    now = datetime.datetime.now(datetime.UTC)
++    cert = (
++        x509.CertificateBuilder()
++        .subject_name(name)
++        .issuer_name(name)
++        .public_key(key.public_key())
++        .serial_number(x509.random_serial_number())
++        .not_valid_before(now - datetime.timedelta(days=1))
++        .not_valid_after(now + datetime.timedelta(days=1))
++        .add_extension(x509.SubjectAlternativeName([x509.DNSName(san_host)]), critical=False)
++        .sign(key, hashes.SHA256())
++    )
++    d = tempfile.mkdtemp()
++    cert_path = os.path.join(d, "cert.pem")
++    key_path = os.path.join(d, "key.pem")
++    with open(cert_path, "wb") as f:
++        f.write(cert.public_bytes(serialization.Encoding.PEM))
++    with open(key_path, "wb") as f:
++        f.write(
++            key.private_bytes(
++                serialization.Encoding.PEM,
++                serialization.PrivateFormat.TraditionalOpenSSL,
++                serialization.NoEncryption(),
++            )
++        )
++    return cert_path, key_path
++
++
++class _Recorder:
++    host_header: str | None = None
++    body: bytes | None = None
++
++
++def _serve_https(cert_path: str, key_path: str, recorder: _Recorder) -> tuple[HTTPServer, int]:
++    """Start a loopback https server recording the Host header of POSTs."""
++
++    class Handler(BaseHTTPRequestHandler):
++        def do_POST(self) -> None:  # noqa: N802 — http.server API
++            recorder.host_header = self.headers.get("Host")
++            length = int(self.headers.get("Content-Length", "0"))
++            recorder.body = self.rfile.read(length)
++            self.send_response(200)
++            self.end_headers()
++            self.wfile.write(b"ok")
++
++        def log_message(self, *args: object) -> None:  # silence
++            pass
++
++    srv = HTTPServer(("127.0.0.1", 0), Handler)
++    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
++    ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # refuse legacy TLSv1/TLSv1.1
++    ctx.load_cert_chain(cert_path, key_path)
++    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
++    threading.Thread(target=srv.serve_forever, daemon=True).start()
++    return srv, srv.server_address[1]
++
++
++# ---------------------------------------------------------------------------
++# LOAD-BEARING: real TLS handshake verifies cert against HOSTNAME, socket
++# connects to PINNED IP.
++# ---------------------------------------------------------------------------
++
++
++class TestLiveTLSPinnedConnect:
++    """Prove the production connect pattern: IP-literal socket + hostname cert."""
++
++    def _connect_via_production_pattern(
++        self, *, ip_url: str, hostname: str, port: int, verify: ssl.SSLContext
++    ) -> httpx.Response:
++        """Replicate EXACTLY the connect pattern used by ``_deliver_webhook``.
++
++        Asserted to match production below in
++        ``test_production_code_uses_sni_hostname_pattern``.
++        """
++        with httpx.Client(timeout=10.0, follow_redirects=False, verify=verify) as client:
++            return client.post(
++                ip_url,
++                json={"ping": 1},
++                headers={
++                    "Content-Type": "application/json",
++                    "Host": f"{hostname}:{port}",
++                },
++                extensions={"sni_hostname": hostname},
++            )
++
++    def test_pinned_ip_connect_verifies_cert_against_hostname(self) -> None:
++        """SUCCESS: cert SAN matches hostname; socket hits the pinned IP."""
++        cert_path, key_path = _make_cert(TEST_HOST)
++        rec = _Recorder()
++        srv, port = _serve_https(cert_path, key_path, rec)
++        try:
++            verify = ssl.create_default_context(cafile=cert_path)
++            # Pin resolution to 127.0.0.1 (the rebind target) — URL carries the IP.
++            resp = self._connect_via_production_pattern(
++                ip_url=f"https://127.0.0.1:{port}/hook",
++                hostname=TEST_HOST,
++                port=port,
++                verify=verify,
++            )
++            assert resp.status_code == 200
++            assert resp.text == "ok"
++            # Proves the cert was verified against the HOSTNAME — a default-context
++            # verify of an IP-literal URL would otherwise reject (IP not in SAN).
++            # Proves the Host header carried the original hostname, not the IP.
++            assert rec.host_header == f"{TEST_HOST}:{port}"
++        finally:
++            srv.shutdown()
++
++    def test_pinned_ip_without_sni_hostname_is_rejected(self) -> None:
++        """Control: WITHOUT the sni_hostname extension, the IP-literal URL fails.
++
++        This proves the success above is *because of* the hostname SNI/cert
++        mechanism, not because verification is lax — the cert has no IP SAN.
++        """
++        cert_path, key_path = _make_cert(TEST_HOST)
++        rec = _Recorder()
++        srv, port = _serve_https(cert_path, key_path, rec)
++        try:
++            verify = ssl.create_default_context(cafile=cert_path)
++            with (
++                httpx.Client(timeout=10.0, follow_redirects=False, verify=verify) as client,
++                pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"),
++            ):
++                client.post(f"https://127.0.0.1:{port}/hook", json={"ping": 1})
++        finally:
++            srv.shutdown()
++
++    def test_wrong_san_cert_is_rejected_even_with_sni(self) -> None:
++        """SAN mismatch is REJECTED — verification is real, not disabled."""
++        cert_path, key_path = _make_cert("not-the-host.example")
++        rec = _Recorder()
++        srv, port = _serve_https(cert_path, key_path, rec)
++        try:
++            verify = ssl.create_default_context(cafile=cert_path)
++            with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
++                self._connect_via_production_pattern(
++                    ip_url=f"https://127.0.0.1:{port}/hook",
++                    hostname=TEST_HOST,
++                    port=port,
++                    verify=verify,
++                )
++        finally:
++            srv.shutdown()
++
++    def test_production_code_uses_sni_hostname_pattern(self, monkeypatch) -> None:
++        """Assert the production path uses the proven pattern: IP-literal URL +
++        Host header + sni_hostname extension.
++
++        Drives ``_deliver_webhook`` end to end with resolution pinned to a public
++        record and a mocked client, capturing the exact call that production
++        makes, then asserts each element of the proven-correct pattern.
++        """
++        captured: dict = {}
++
++        monkeypatch.setattr(sd, "resolve_pinned_address", lambda *a, **k: "203.0.113.7")
++        monkeypatch.setattr(sd, "_sanitize_payload", lambda e, p: {"ok": 1})
++        monkeypatch.setattr(sd, "_mark_delivered", lambda eid, sid: None)
++
++        resp = MagicMock()
++        resp.status_code = 200
++        client = MagicMock()
++
++        def post(url, **kwargs):  # noqa: ANN001, ANN003
++            captured["url"] = url
++            captured["headers"] = kwargs.get("headers")
++            captured["extensions"] = kwargs.get("extensions")
++            return resp
++
++        client.post.side_effect = post
++        client_cm = MagicMock()
++        client_cm.__enter__.return_value = client
++        monkeypatch.setattr(sd.httpx, "Client", MagicMock(return_value=client_cm))
++
++        event = {
++            "id": "e1",
++            "subscription_id": "s1",
++            "event_type": "fact.created",
++            "delivery_address": "https://webhook.test:8443/hook",
++        }
++        result = sd._deliver_webhook(event, {})
++
++        assert result is True
++        # URL targets the pinned IP literal, NOT the re-resolvable hostname.
++        assert captured["url"] == "https://203.0.113.7:8443/hook"
++        # Host header preserves the original hostname (+ port).
++        assert captured["headers"]["Host"] == "webhook.test:8443"
++        # SNI / cert-verification hostname is the original hostname.
++        assert captured["extensions"]["sni_hostname"] == "webhook.test"
++
++
++# ---------------------------------------------------------------------------
++# resolve_pinned_address semantics
++# ---------------------------------------------------------------------------
++
++
++class TestResolvePinnedAddress:
++    def test_returns_validated_public_ip(self, monkeypatch) -> None:
++        def fake_gai(host, *a, **k):  # noqa: ANN001, ANN002, ANN003
++            return [(2, 1, 6, "", ("203.0.113.10", 0))]
++
++        monkeypatch.setattr(nu.socket, "getaddrinfo", fake_gai)
++        result = nu.resolve_pinned_address(
++            "https://ok.example/x", allow_schemes=frozenset({"https"})
++        )
++        assert result == "203.0.113.10"
++
++    def test_loopback_rejected(self, monkeypatch) -> None:
++        monkeypatch.setattr(
++            nu.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("127.0.0.1", 0))]
++        )
++        with pytest.raises(ValueError, match="Blocked private/loopback"):
++            nu.resolve_pinned_address("https://evil.example/x", allow_schemes=frozenset({"https"}))
++
++    def test_imds_rejected(self, monkeypatch) -> None:
++        monkeypatch.setattr(
++            nu.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("169.254.169.254", 0))]
++        )
++        with pytest.raises(ValueError, match="Blocked private/loopback"):
++            nu.resolve_pinned_address("https://evil.example/x", allow_schemes=frozenset({"https"}))
++
++    def test_mixed_public_and_private_records_rejected(self, monkeypatch) -> None:
++        """Rebinder controls which record is served — reject the WHOLE url if ANY
++        resolved record is private; do NOT cherry-pick the public one."""
++        monkeypatch.setattr(
++            nu.socket,
++            "getaddrinfo",
++            lambda *a, **k: [
++                (2, 1, 6, "", ("203.0.113.10", 0)),  # public
++                (2, 1, 6, "", ("127.0.0.1", 0)),  # private — must trip
++            ],
++        )
++        with pytest.raises(ValueError, match="Blocked private/loopback"):
++            nu.resolve_pinned_address("https://evil.example/x", allow_schemes=frozenset({"https"}))
++
++    def test_disallowed_scheme_rejected(self, monkeypatch) -> None:
++        monkeypatch.setattr(
++            nu.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("203.0.113.10", 0))]
++        )
++        with pytest.raises(ValueError, match="Disallowed URL scheme"):
++            nu.resolve_pinned_address("http://ok.example/x", allow_schemes=frozenset({"https"}))
++
++    def test_unresolvable_host_rejected(self, monkeypatch) -> None:
++        import socket as real_socket
++
++        def boom(*a, **k):  # noqa: ANN002, ANN003
++            raise real_socket.gaierror("nope")
++
++        monkeypatch.setattr(nu.socket, "getaddrinfo", boom)
++        with pytest.raises(ValueError, match="Cannot resolve"):
++            nu.resolve_pinned_address("https://nx.example/x", allow_schemes=frozenset({"https"}))
++
++    def test_ipv6_literal_bracketing(self, monkeypatch) -> None:
++        """An IPv6 pinned address must round-trip into a valid bracketed URL.
++
++        ``::1`` is itself blocked, so prove bracketing via the resolver returning
++        a (public) IPv6 literal and the delivery path constructing ``https://[...]``.
++        """
++        # 2001:db8::1 is documentation space, not in any blocked net.
++        monkeypatch.setattr(
++            nu.socket, "getaddrinfo", lambda *a, **k: [(10, 1, 6, "", ("2001:db8::1", 0, 0, 0))]
++        )
++        assert nu.resolve_pinned_address(
++            "https://v6.example/x", allow_schemes=frozenset({"https"})
++        ) == "2001:db8::1"
++
++
++# ---------------------------------------------------------------------------
++# Delivery wiring: pins to IP literal; fail-closed on rebind/resolution error.
++# ---------------------------------------------------------------------------
++
++
++class TestDeliveryPinning:
++    @staticmethod
++    def _event(addr: str) -> dict:
++        return {
++            "id": "e1",
++            "subscription_id": "s1",
++            "event_type": "fact.created",
++            "delivery_address": addr,
++        }
++
++    def test_delivery_targets_pinned_ip_not_hostname(self, monkeypatch) -> None:
++        monkeypatch.setattr(sd, "_sanitize_payload", lambda e, p: {"ok": 1})
++        monkeypatch.setattr(sd, "resolve_pinned_address", lambda *a, **k: "203.0.113.5")
++
++        captured: dict = {}
++        resp = MagicMock()
++        resp.status_code = 200
++        client = MagicMock()
++
++        def post(url, **kwargs):  # noqa: ANN001, ANN003
++            captured["url"] = url
++            captured["headers"] = kwargs.get("headers")
++            captured["extensions"] = kwargs.get("extensions")
++            return resp
++
++        client.post.side_effect = post
++        client_cm = MagicMock()
++        client_cm.__enter__.return_value = client
++        client_ctor = MagicMock(return_value=client_cm)
++        monkeypatch.setattr(sd.httpx, "Client", client_ctor)
++
++        result = sd._deliver_webhook(self._event("https://webhook.test:8443/hook"), {})
++
++        assert result is True
++        assert captured["url"] == "https://203.0.113.5:8443/hook"
++        assert captured["headers"]["Host"] == "webhook.test:8443"
++        assert captured["extensions"]["sni_hostname"] == "webhook.test"
++        assert client_ctor.call_args.kwargs.get("follow_redirects") is False
++
++    def test_default_port_omitted_from_url_and_host(self, monkeypatch) -> None:
++        monkeypatch.setattr(sd, "_sanitize_payload", lambda e, p: {"ok": 1})
++        monkeypatch.setattr(sd, "resolve_pinned_address", lambda *a, **k: "203.0.113.5")
++
++        captured: dict = {}
++        resp = MagicMock()
++        resp.status_code = 200
++        client = MagicMock()
++
++        def post(url, **kwargs):  # noqa: ANN001, ANN003
++            captured["url"] = url
++            captured["headers"] = kwargs.get("headers")
++            captured["extensions"] = kwargs.get("extensions")
++            return resp
++
++        client.post.side_effect = post
++        client_cm = MagicMock()
++        client_cm.__enter__.return_value = client
++        monkeypatch.setattr(sd.httpx, "Client", MagicMock(return_value=client_cm))
++
++        sd._deliver_webhook(self._event("https://webhook.test/hook?q=1"), {})
++
++        assert captured["url"] == "https://203.0.113.5/hook?q=1"
++        assert captured["headers"]["Host"] == "webhook.test"
++        assert captured["extensions"]["sni_hostname"] == "webhook.test"
++
++    def test_ipv6_pinned_ip_is_bracketed_in_url(self, monkeypatch) -> None:
++        monkeypatch.setattr(sd, "_sanitize_payload", lambda e, p: {"ok": 1})
++        monkeypatch.setattr(sd, "resolve_pinned_address", lambda *a, **k: "2001:db8::1")
++
++        captured: dict = {}
++        resp = MagicMock()
++        resp.status_code = 200
++        client = MagicMock()
++
++        def post(url, **kwargs):  # noqa: ANN001, ANN003
++            captured["url"] = url
++            return resp
++
++        client.post.side_effect = post
++        client_cm = MagicMock()
++        client_cm.__enter__.return_value = client
++        monkeypatch.setattr(sd.httpx, "Client", MagicMock(return_value=client_cm))
++
++        sd._deliver_webhook(self._event("https://v6.example:9000/hook"), {})
++
++        # IPv6 literal must be bracketed for a valid authority.
++        assert captured["url"] == "https://[2001:db8::1]:9000/hook"
++
++    def test_rebind_to_loopback_blocked_fail_closed(self, monkeypatch) -> None:
++        """resolve_pinned_address raises (rebind target is private) →
++        block + mark delivered (stop retrying), never construct a client."""
++        monkeypatch.setattr(sd, "_sanitize_payload", lambda e, p: {"ok": 1})
++
++        def reject(*a, **k):  # noqa: ANN002, ANN003
++            raise ValueError("Blocked private/loopback address")
++
++        monkeypatch.setattr(sd, "resolve_pinned_address", reject)
++        marked: list = []
++        monkeypatch.setattr(sd, "_mark_delivered", lambda eid, sid: marked.append((eid, sid)))
++        client_ctor = MagicMock()
++        monkeypatch.setattr(sd.httpx, "Client", client_ctor)
++
++        result = sd._deliver_webhook(self._event("https://rebind.evil/hook"), {})
++
++        assert result is True  # stop retrying
++        client_ctor.assert_not_called()
++        assert marked == [("e1", "s1")]
