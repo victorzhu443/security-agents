@@ -79,6 +79,8 @@ STOP_DONE = "done"          # the model finished (wrote a report or ended its tu
 STOP_BUDGET = "budget"      # tool-call, token or USD guard tripped
 STOP_REFUSAL = "refusal"    # the API returned stop_reason refusal
 STOP_ERROR = "error"        # harness/API error; the trial is scored 0 with the reason
+STOP_TIMEOUT = "timeout"    # the harness cancelled the trial (agent timeout): no further call is made
+STOP_TRUNCATED = "truncated"   # a turn hit its output limit before any tool call: not the model finishing
 
 
 # --------------------------------------------------------------------- task

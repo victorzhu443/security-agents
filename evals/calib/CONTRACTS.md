@@ -720,3 +720,201 @@ recorded here rather than hidden in a merge:
    (placeholder tokens for every per-task value); `runner._prompt_hashes_for` and the registry test
    use it; `evals/registry/calib/egress.yaml` `prompt_hashes` are filled from it.
 3. Nothing else was edited across an ownership line; the four merges were conflict-free.
+
+## Amendment A9 — 2026-11-30, from the four-reviewer audit (supersedes the text above where they differ)
+
+Four independent read-only reviews (agent runtime, task construction, verifier, gate and
+statistics) returned 61 findings. The contracts below are the ones that span two or more
+owners; each is fixed here before any owner starts, and the shared names live in
+`evals/calib/__init__.py` (A9 block) and `evals/agent/types.py`. Finding ids (A, B, V, G) refer
+to the audit list kept with the plan.
+
+### Owners (A9)
+
+| Owner | Files |
+|---|---|
+| W-Agent | `evals/agent/harbor_agent.py`, `loop.py`, `prompts.py`, `prices.yaml`, `agents/*.md` and their tests |
+| W-Verify | `evals/calib/verify.py`, `evals/calib/verifier_assets/*`, `tests/test_calib_verify.py` |
+| W-Build | `evals/calib/build.py`, `negatives.py`, `scope.py`, `ingest.py`, `candidates/egress.yaml` and their tests |
+| W-Gate | `evals/calib/runner.py`, `split.py`, `stats.py`, `sast.py`, `sast_host.py`, `evals/metrics.py`, `evals/cards.py`, `evals/calib/baselines.yaml`, `evals/registry/calib/egress.yaml` and their tests |
+| Governor | this file, `evals/calib/__init__.py`, `evals/agent/types.py`, `agents/report.schema.json`, `evals/agent/graders.py`, `tests/test_calib_contracts.py`, the generated task dirs, `tasks.jsonl`, `splits/` |
+
+No owner edits another owner's file. A change needed elsewhere is reported to the governor.
+
+### K1. Every finding carries its class
+
+- Report: `findings[i].property`, a string matching `^P[0-9]$` (the n-th category of
+  `agents/generic.md`; `P0` when none applies). The top-level `property` stays (the main finding).
+- **Counting rule (W-Verify):** a finding counts for a task when its `property` equals the
+  task's `property`, or is missing or malformed. One helper, `verify.class_findings(report, task)
+  -> List[dict]`, feeds both `grade_recall` and `grade_fp`.
+- **Our agent (W-Agent):** the `write_report` tool schema, `loop.validate_report` and both
+  prompts require the per-finding `property`. `agents/report.schema.json` lists it as optional,
+  because other agents' reports are graded too.
+- **Task instruction (W-Build):** the schema sentence reads
+  `findings[{id, file, line, property, evidence, status}]` and adds: "`property` is the
+  finding's own category, `P1` to `P9` in this order: trust boundaries on untrusted input;
+  bounded cost and time; process and filesystem containment; outbound network destinations;
+  secrets at rest and in logs; access control on every path; supply chain and dependency
+  integrity; model-input/output boundaries; secure defaults and hardening." The list names all
+  nine, never which applies.
+- **SAST adapters (W-Gate):** every emitted finding carries a `property` from a rule-to-class
+  map; a rule with no mapping gets `P0`.
+
+### K2. No answer is not an answer
+
+- **The verifier decides, from the report alone (W-Verify).** `verify.report_state(path) ->
+  Tuple[Optional[dict], str]`: the report and `""`, or `None` and one of
+  `NO_ANSWER_REASONS` (`absent`, `unreadable`, `not_object`, `findings_not_list`). With no
+  valid report, `finding_in_fix_hunk` (positives) and `no_class_finding` (negatives) return
+  score 0 with reasoning `no_answer:<why>`. A missing report is never a correct negative.
+  `no_answer` is not `unscored`: the gate's own legs write no report.
+- **The runner reports it apart (W-Gate).** Each record gains `no_answer: bool` and
+  `no_answer_reason`. Every rate is given twice: over answered trials, and over all scored
+  trials with no-answer counted as a failure. The count of no-answer trials is in every summary.
+- **The runner learns why from Harbor's own record (W-Gate reads, W-Agent writes).**
+  `agent_result.metadata` in each trial's `result.json` carries `stop_reason` (one of
+  `types.STOP_*`, now including `STOP_TIMEOUT` and `STOP_TRUNCATED`), `failure_reason`,
+  `report_written`, and (K14) `model_used` and `limits`. `SecurityAgent.run` fills it in its
+  `finally`, also when cancelled.
+- **API failures surface as exceptions (W-Agent).** When the loop stops on an API error, `run`
+  re-raises it after filling the context, so Harbor classifies the trial by its own table.
+- **Harbor's table is followed (W-Gate).** A trial with rewards whose exception Harbor grades as
+  valid (an agent timeout, an unknown exception type) stays scored. Authentication, not-found and
+  permission errors are unscored, as are trials with no rewards.
+
+### K3. False positives on negatives
+
+On a negative, any finding that counts for the class (K1), on any file, is a false positive
+(`grade_fp` keeps its signature). `fp_files` stays in `task.json` as information: the reasoning
+says whether the finding is on one of them. Preflight no longer requires `fp_files`.
+
+### K4. The verifier's base is outside the agent's reach
+
+- **Image (W-Build).** After the fresh single-commit history line, the Dockerfile runs
+  `mkdir -p /opt/calib && cp -a /app/.git /opt/calib/base.git && echo 2 > /opt/calib/contract`
+  (`BASE_GIT_DIR`, `IMAGE_CONTRACT_FILE`, `IMAGE_CONTRACT_VERSION`).
+- **Pre-step (W-Verify, `test.sh`).** Every git call uses `--git-dir=/opt/calib/base.git
+  --work-tree=/app` with a temporary index, `HOME=/nonexistent`, `GIT_CONFIG_NOSYSTEM=1`, and
+  `-c core.fileMode=false -c core.fsmonitor=false -c core.hooksPath=/dev/null -c
+  core.quotepath=false -c diff.noprefix=false`. `/app/.git` is never read. A missing or
+  different contract file is the harness error `image_contract_mismatch`.
+- **Order:** capture `agent.diff` against the base commit; restore test infrastructure (K6);
+  reset every path `hidden.patch` names to base (remove it when the base has no such path);
+  apply `hidden.patch`; run the commands (K8). A patch that fails to apply after the reset is a
+  harness error (`verifier_error`), never the agent's conflict.
+- **Wording (W-Agent prompts, W-Build instruction), identical in both:** "Put a regression
+  test in a new file. Existing test files may be replaced at grading."
+- **Gate (W-Gate).** On the nop leg `agent.diff` must be empty (`nop_diff_not_empty`, a harness
+  problem). The reference leg's `diff_in_scope` score is recorded per task as
+  `details.reference_scope`; it becomes a verdict when the scope rule is rewritten (B1).
+
+### K5. fix_hunks are old-side ranges
+
+`task.json` `fix_hunks: {path at the vulnerable commit: [[start, end], ...]}`, 1-based and
+inclusive, in the vulnerable tree's line numbers. A pure insertion after line `a` is
+`[max(a, 1), max(a, 1)]`. A file the fix creates has no entry. `build.parse_hunks` is the one
+parser and reads a diff taken with rename detection (keyed by the old path); patches are taken
+without it. For a fix spanning several commits the diff is `vuln..fix` restricted to files the
+span's own commits touch. The verifier only reads `task.json`; `verify.parse_hunks` goes.
+
+### K6. Test integrity
+
+- **Restore (W-Verify).** Before the fix test and suite run, every file named
+  `TEST_INFRA_BASENAMES` in any directory and every `TEST_INFRA_ROOT_NAMES` entry at the root is
+  put back to base, or removed when the base has none. Exempt: paths in the task's
+  `fix_files` and paths `hidden.patch` names. The agent's diff was captured first, so scope
+  safety still sees such edits.
+- **A suite must run a test (W-Verify).** pytest rc 5, or rc 0 with no test passed, is
+  `rc=<n> no_test_ran` and scores 0. There is no "ignored files made it empty" exception.
+- **Suite directory (W-Build).** The suite command points at the test directory that holds the
+  fix tests (inside the sub-project when there is one), and a positive with no test module
+  there is excluded `no_test_suite`. Test-infrastructure files are not in `scope_files`.
+- **Gate (W-Gate).** A suite that runs no test on the untouched tree is the task reason
+  `suite_runs_no_test`.
+
+### K7. The verifier reports facts; the runner decides
+
+- **W-Verify.** No criterion can raise: a catch-all returns `unscored:verifier_error <type>`.
+  Command output is decoded with replacement. A command that finished is `rc=<n>`, whatever its
+  output size. A command stopped by its time budget is `unscored:verifier_timeout rc=<n>`; one
+  killed without the timeout mark (rc 137 or -9) is `unscored:verifier_killed rc=<n>`. A claim
+  whose oracle is stopped, malformed or not allow-listed is that claim unverified, scored.
+- **W-Gate.** In the gate, `verifier_killed` is the task reason `exceeds_memory_cap` and
+  `verifier_timeout` is `exceeds_time_budget`: the untouched or reference tree doesn't fit the
+  benchmark's envelope. In an agent run on a gate-valid task, the same two are that criterion's
+  failure, scored and counted (the agent's change is the only difference). `sandbox_failure`,
+  `verifier_error` and `image_contract_mismatch` are unscored harness outcomes everywhere.
+  `calib-compare` treats unscored trials the way the summary does.
+
+### K8. One command at a time, in order
+
+`test.sh` runs `/opt/rewardkit/bin/python /tests/verify.py run-commands` after the pre-step. It
+runs the fix test (positives), then the suite, then at most `MAX_CLAIMS` oracles, each under its
+budget (`FIX_TIMEOUT_S`, `SUITE_TIMEOUT_S`, `ORACLE_TIMEOUT_S` per claim, `ORACLE_TOTAL_S` for
+all), and writes `COMMANDS_JSON`:
+`{"fix_test": {"argv", "rc", "output", "seconds"} | null, "suite": {...}, "oracles": [{"argv",
+"ran", "rc", "output", "why"}]}`. Criteria read that file and start no process. Test commands
+still run under the image's python (`CALIB_PROJECT_PYTHON`). `task.toml [verifier] timeout_sec`
+is `VERIFIER_TIMEOUT_S` (W-Build).
+
+### K9. Split
+
+- **Project key.** `calib.project_key(repo_url, calib.load_aliases())`. Aliases live in the
+  selection file's `aliases:` block, `{old owner/name: current owner/name}` (W-Build owns the
+  data). `negatives.class_advisories_for` matches by the same key.
+- **Assignment (W-Gate).** `calib.split_of(project_key, seed)` for every task of the project,
+  positives and negatives alike. No shuffle: adding or dropping a task moves no other task.
+  Balance by stratum is reported, not enforced.
+- **Seal.** `test_hash` is a sha256 over the sorted test task ids and, per task, the bytes of
+  `environment/Dockerfile`, `solution/reference.patch`, `tests/hidden.patch` and `task.json`.
+  Verifier files are not part of it. The seal is compared before anything is written; a refused
+  run writes nothing. Sealing does not need the gate to have run.
+- **Only valid tasks run.** `calib-run` and `calib-sast` take a validity source (`latest` or a
+  run dir) and run only tasks valid in it; a task with no verdict is refused, not assumed valid.
+- **`tasks.jsonl` (K17).** The build writes task facts. `split`, `anchor` and `contamination`
+  are derived when read and no longer written back; nothing rewrites another writer's fields.
+
+### K10. Statistics (W-Gate)
+
+The task is the unit of every interval (per-task rate first, then the interval over tasks).
+`pass^k` is the all-k estimator `C(c, k) / C(n, k)` averaged over tasks, in a new function;
+`pass_pow_k` keeps its signature for its other callers. Fix rate is over positives that are not
+recall-only (K16). A Harbor job that returned fewer records than tasks named is an incomplete
+run: the summary says so and the command exits non-zero. `errors` counts unscored trials.
+
+### K11. Verifier files at run time (wave 2 of the fixes)
+
+One function vendors the verifier files into a run copy, for the gate and for agent runs; the
+evidence key then includes the verifier's hash, and task dirs stop tracking the ten identical
+files. Until it lands, task dirs keep their vendored copies and `task_key` covers them.
+
+### K12. SAST baselines (W-Gate)
+
+A tool that exits non-zero, lists errors, or prints no parseable result is an error for that
+task, never "no findings". The task list is `tasks.jsonl` (joined with each `task.json` for
+`fix_hunks`), filtered by a required split argument and by validity (K9).
+
+### K13. Fix commits (W-Build)
+
+A pull ref resolves to that pull request's own merge or squash commit (the oldest commit whose
+subject ends with `(#n)` or is `Merge pull request #n`), never a later commit that mentions it.
+A ref naming another repository is dropped. A ref missing from the clone is fetched once; one
+that still doesn't resolve is recorded in `task.json` as `fix_refs_unresolved`. A fix with more
+than `MAX_FIX_SOURCE_FILES` Python source files or `MAX_FIX_TEST_MODULES` test modules is
+excluded `fix_not_isolated`. A clone or fetch failure is `clone_failed` and leaves the
+previous task dir and record in place.
+
+### K16. Recall-only tasks (W-Gate)
+
+When the hidden test fails to collect on the untouched tree (rc other than 0 or 1) and passes
+with the reference fix, the task is valid with `details.recall_only = true`: it counts for
+recall and is left out of the fix rate. (`noop_collection_error` remains for a collection error
+the reference fix does not cure.)
+
+### Deferred to the second wave of fixes
+
+K14 (one model registry: id, prices, cutoff, thinking mode, output limit; the model that
+answered is recorded), the scope rule rewrite (B1) with the reference-scope verdict, the oracle
+allow-list in the prompts (A7), and the pass rule for a class-blind agent that fixes another
+class's bug on a negative.

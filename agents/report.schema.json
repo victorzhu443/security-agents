@@ -45,6 +45,11 @@
      "line": {
       "type": "integer"
      },
+     "property": {
+      "type": "string",
+      "pattern": "^P[0-9]$",
+      "description": "the finding's own class: P<n> for the n-th property category (P0 when none applies). A grader for class P<n> counts findings of that class and findings that carry no class"
+     },
      "evidence": {
       "type": "string",
       "description": "the oracle output, not a sentence"

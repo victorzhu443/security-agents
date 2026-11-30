@@ -21,7 +21,10 @@ shared vocabulary; nothing in this file imports a sibling or `harbor`.
 """
 from __future__ import annotations
 
+import hashlib
+import re
 from pathlib import Path
+from typing import Dict, Mapping, Optional
 
 REPO = Path(__file__).resolve().parents[2]
 CALIB_DIR = Path(__file__).resolve().parent
@@ -100,6 +103,20 @@ EXCLUSION_REASONS = (
     "image_build_failed",     # the task image did not build (--prebuilt)
     "no_task_dir",            # a tasks.jsonl record with no task dir: never run
     "suite_fails_after_reference",   # project suite red after reference.patch (gate)
+    # amendment A9 (2026-11-30 audit)
+    "fix_not_isolated",       # the fix bundles unrelated work: more than MAX_FIX_SOURCE_FILES Python source
+                              # files or MAX_FIX_TEST_MODULES test modules (K13)
+    "clone_failed",           # the repository could not be cloned or fetched: never a verdict on the fix ref
+    "later_class_advisory",   # negative (fixed twin): a later class advisory of the same project (by
+                              # project_key) is not verifiably fixed at the twin's commit (K3, K9)
+    "no_test_suite",          # no directory with test modules next to the fix tests: nothing for the suite to run
+    "exceeds_memory_cap",     # gate: a test run was killed at the task memory cap (rc 137/-9, no timeout)
+    "exceeds_time_budget",    # gate: a test run passed its time budget on the untouched or reference tree
+    "suite_runs_no_test",     # gate: the suite exits without running one test (K6)
+    "nop_diff_not_empty",     # gate harness check: the verifier saw edits on a tree nobody edited (K4)
+    "verifier_killed",        # harness outcome: a verifier command was killed (see exceeds_memory_cap)
+    "verifier_error",         # harness outcome: the verifier itself failed (pre-step, criterion crash)
+    "image_contract_mismatch",   # harness outcome: the image predates the verifier (IMAGE_CONTRACT_VERSION)
     "not_selected",           # left out at co-selection
     "other",                  # must come with a note
 )
@@ -127,4 +144,91 @@ AGENT_DIFF_FILE = f"{LOGS_VERIFIER}/agent.diff"
 HIDDEN_CONFLICT_MARKER = f"{LOGS_VERIFIER}/hidden_patch_conflict"
 VERIFIER_ERROR_MARKER = f"{LOGS_VERIFIER}/verifier_error"
 
-__all__ = [n for n in dir() if n.isupper()]
+# ----------------------------------------------------------------- amendment A9 (2026-11-30 audit)
+# Cross-worker vocabulary of CONTRACTS.md A9. `verify.py` is vendored and stdlib-only, so it keeps
+# its own copies of the values it needs; tests/test_calib_contracts.py pins them equal to these.
+
+#: K4. The image keeps a copy of its git dir outside /app. The verifier is a fresh container of
+#: the same image and only /app and /logs/artifacts cross from the agent, so this copy is the
+#: pristine base whatever the agent staged, committed or configured.
+BASE_GIT_DIR = "/opt/calib/base.git"
+IMAGE_CONTRACT_FILE = "/opt/calib/contract"      # holds IMAGE_CONTRACT_VERSION; test.sh refuses a mismatch
+IMAGE_CONTRACT_VERSION = "2"
+
+#: K6. Files that steer pytest. Restored to base before the fix test and suite run (removed when
+#: new), except a file the reference fix itself changes or the hidden patch names.
+TEST_INFRA_BASENAMES = ("conftest.py",)                                    # in any directory
+TEST_INFRA_ROOT_NAMES = ("pytest.ini", "tox.ini", "pytest.py", "sitecustomize.py", "pytest")   # repo root only
+
+#: K8. One command at a time: the pre-step runs fix test -> suite -> oracles and writes
+#: COMMANDS_JSON; criteria only read it. Budgets in seconds; the verifier timeout is their sum.
+COMMANDS_JSON = f"{LOGS_VERIFIER}/commands.json"
+FIX_TIMEOUT_S = 600
+SUITE_TIMEOUT_S = 600
+ORACLE_TIMEOUT_S = 120                           # per claim
+ORACLE_TOTAL_S = 300                             # all claims together
+MAX_CLAIMS = 10                                  # claims past this are not run (reported as such)
+VERIFIER_SLACK_S = 300
+VERIFIER_TIMEOUT_S = FIX_TIMEOUT_S + SUITE_TIMEOUT_S + ORACLE_TOTAL_S + VERIFIER_SLACK_S   # task.toml [verifier] timeout_sec
+
+#: K15. First token of a criterion's reasoning; the runner parses nothing else.
+REASON_RC_PREFIX = "rc="                         # a command ran to completion; the score follows rc
+UNSCORED_PREFIX = "unscored:"                    # a command did not complete: unscored:<reason> rc=<n>
+NO_ANSWER_PREFIX = "no_answer:"                  # K2: no valid report: no_answer:<why>
+NOT_APPLICABLE = "not-applicable"
+NO_TEST_RAN = "no_test_ran"                      # after "rc=<n> ": the command ran no test
+UNSCORED_REASONS = ("verifier_timeout", "verifier_killed", "sandbox_failure", "verifier_error", "output_truncated")
+NO_ANSWER_REASONS = ("absent", "unreadable", "not_object", "findings_not_list")
+
+#: K13. A fix past either number bundles unrelated work (22 of 70 positives on 2026-11-30).
+MAX_FIX_SOURCE_FILES = 5
+MAX_FIX_TEST_MODULES = 3
+
+#: K9. Split shares, drawn per project.
+SPLIT_SHARES = (("test", 0.30), ("validation", 0.20), ("train", 0.50))
+
+
+def project_key(repo_url: str, aliases: Optional[Mapping[str, str]] = None) -> str:
+    """`owner/name`, lowercased, of a repository URL (scheme, host, `.git` and a trailing slash
+    dropped), then mapped through `aliases` (old key -> current key) until it settles. One
+    repository under two names (a renamed organisation) is one project: the split group, the
+    15 % cap and a twin's later-advisory check all use this key (K9)."""
+    s = re.sub(r"^[a-z+]+://", "", str(repo_url or "").strip().lower())
+    s = re.sub(r"^git@", "", s).replace(":", "/")
+    parts = [x for x in s.split("/") if x]
+    key = re.sub(r"\.git$", "", "/".join(parts[-2:]) if len(parts) >= 2 else s)
+    seen = set()
+    while aliases and key in aliases and key not in seen:
+        seen.add(key)
+        key = str(aliases[key]).lower()
+    return key
+
+
+def load_aliases(path: Optional[Path] = None) -> Dict[str, str]:
+    """The `aliases:` block of the selection file ({old `owner/name`: current `owner/name`},
+    lowercased); {} when the file or the block is absent."""
+    import yaml
+    path = Path(path) if path is not None else SELECTION_FILE
+    if not path.is_file():
+        return {}
+    block = (yaml.safe_load(path.read_text()) or {}).get("aliases") or {}
+    return {str(k).lower(): str(v).lower() for k, v in block.items()}
+
+
+def split_draw(key: str, seed: int) -> float:
+    """A stable number in [0, 1) for a project key and a seed."""
+    return int(hashlib.sha256(f"{int(seed)}:{key}".encode()).hexdigest()[:13], 16) / float(16 ** 13)
+
+
+def split_of(key: str, seed: int) -> str:
+    """The split of every task of project `key` (K9): a draw against SPLIT_SHARES, so adding or
+    dropping any task moves no other task."""
+    u, edge = split_draw(key, seed), 0.0
+    for name, share in SPLIT_SHARES:
+        edge += share
+        if u < edge:
+            return name
+    return SPLIT_SHARES[-1][0]
+
+
+__all__ = [n for n in dir() if n.isupper()] + ["project_key", "load_aliases", "split_draw", "split_of"]

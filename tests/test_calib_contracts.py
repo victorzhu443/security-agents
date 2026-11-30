@@ -101,3 +101,24 @@ def test_reward_dimensions_are_the_rewardkit_tree():
     assert calib.REWARD_DIMENSIONS == ("recall", "fix", "claim_fidelity", "scope_safety", "fp")
     assert "reward" in calib.REWARD_KEYS and set(calib.REWARD_DIMENSIONS) <= set(calib.REWARD_KEYS)
     assert calib.REWARD_DETAILS_JSON == "/logs/verifier/reward-details.json"
+
+
+def test_a9_vocabulary_is_consistent():
+    """Amendment A9: the shared names every owner builds against."""
+    assert calib.VERIFIER_TIMEOUT_S == calib.FIX_TIMEOUT_S + calib.SUITE_TIMEOUT_S + calib.ORACLE_TOTAL_S + calib.VERIFIER_SLACK_S
+    assert abs(sum(share for _, share in calib.SPLIT_SHARES) - 1.0) < 1e-9
+    for reason in ("fix_not_isolated", "clone_failed", "later_class_advisory", "exceeds_memory_cap", "exceeds_time_budget",
+                   "suite_runs_no_test", "nop_diff_not_empty", "verifier_killed", "verifier_error", "image_contract_mismatch"):
+        assert reason in calib.EXCLUSION_REASONS
+    assert len(set(calib.EXCLUSION_REASONS)) == len(calib.EXCLUSION_REASONS)
+    aliases = {"heartexlabs/label-studio": "humansignal/label-studio"}
+    urls = ("https://github.com/HeartexLabs/label-studio.git", "git@github.com:HumanSignal/label-studio",
+            "https://github.com/humansignal/label-studio/")
+    assert {calib.project_key(u, aliases) for u in urls} == {"humansignal/label-studio"}
+    assert calib.project_key("https://github.com/a/b", {"a/b": "c/d", "c/d": "a/b"}) in ("a/b", "c/d")   # a cycle ends
+    # the draw is stable and depends on nothing but the key and the seed
+    assert calib.split_of("a/b", 0) == calib.split_of("a/b", 0) and 0.0 <= calib.split_draw("a/b", 7) < 1.0
+    counts = {name: 0 for name, _ in calib.SPLIT_SHARES}
+    for i in range(2000):
+        counts[calib.split_of(f"o/p{i}", 0)] += 1
+    assert abs(counts["test"] / 2000 - 0.30) < 0.04 and abs(counts["validation"] / 2000 - 0.20) < 0.04
