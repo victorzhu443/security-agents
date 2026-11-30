@@ -774,6 +774,47 @@ def test_budget_trips_on_usd(tmp_path):
     assert res.tool_calls == 2                       # the third turn's tool never ran
 
 
+def test_a_report_in_the_turn_that_crosses_the_cap_is_kept(tmp_path):
+    """A8: the turn is already paid for and delivering its report spends nothing. Discarded, a
+    finished trial became STOP_BUDGET with no report: a miss."""
+    client = FakeClient(message(tool_use("read_file", path="a.py"), usage=usage(100_000, 0)),
+                        message(tool_use("write_report", report=GOOD_REPORT), usage=usage(100_000, 500)))
+    res = run(client, FakeEnv(tmp_path), budget=0.02)
+    assert res.cost_usd > 0.02                                       # the cap was crossed by this turn
+    assert res.stop_reason == STOP_DONE and res.report == GOOD_REPORT and res.failure_reason == ""
+    assert len(client.requests) == 2                                 # and nothing more was requested
+
+
+def test_the_final_paid_turn_runs_as_the_model_wrote_it_when_it_ends_in_a_report(tmp_path):
+    env = FakeEnv(tmp_path)
+    env.push("ok\n")
+    client = FakeClient(message(tool_use("edit_file", path="a.py", old="x", new="y"),
+                                tool_use("write_report", report=GOOD_REPORT), usage=usage(600_000, 0)))
+    res = run(client, env)                                           # the token guard this time
+    assert res.stop_reason == STOP_DONE and res.report == GOOD_REPORT
+    assert len(env.calls) == 1                                       # the fix the report describes was applied
+
+
+def test_over_the_cap_an_invalid_report_or_no_report_is_still_a_budget_stop(tmp_path):
+    bad = {k: v for k, v in GOOD_REPORT.items() if k != "claims"}
+    env = FakeEnv(tmp_path)
+    client = FakeClient(message(tool_use("write_report", report=bad), usage=usage(600_000, 0)),
+                        message(tool_use("write_report", report=GOOD_REPORT)))
+    res = run(client, env)
+    assert res.stop_reason == STOP_BUDGET and res.report is None and "tokens" in res.failure_reason
+    assert len(client.requests) == 1                                 # no retry is bought past the cap
+    assert [d.reason for d in res.denials] == ["invalid_report"]
+
+    env2 = FakeEnv(tmp_path)
+    client2 = FakeClient(message(tool_use("edit_file", path="a.py", old="x", new="y"), usage=usage(600_000, 0)))
+    res2 = run(client2, env2)
+    assert res2.stop_reason == STOP_BUDGET and env2.calls == []      # no report in the turn: its tools do not run
+
+    cut = message(tool_use("write_report", report=GOOD_REPORT), stop_reason="max_tokens", usage=usage(600_000, 0))
+    res3 = run(FakeClient(cut), FakeEnv(tmp_path))
+    assert res3.stop_reason == STOP_BUDGET and res3.report is None   # a cut call's input is not trusted
+
+
 def test_unparseable_tool_json_reissues_turn_then_errors(tmp_path):
     client = FakeClient(ValueError("Unable to parse tool parameter JSON from model"),
                         message(tool_use("list_files")),

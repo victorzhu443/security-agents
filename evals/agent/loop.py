@@ -23,7 +23,8 @@ A turn cut at the per-turn output limit (`stop_reason` max_tokens) is continued 
 `MAX_OUTPUT_CONTINUES` times in a row; a trial still cut after that ends `STOP_TRUNCATED`.
 
 Budget: `BudgetGuard` (tool calls, cumulative tokens, cumulative USD) is checked after every
-tool call and after every turn; tripping ends the trial with `STOP_BUDGET`. Cost comes from
+tool call and after every turn; tripping ends the trial with `STOP_BUDGET`, except that a turn
+which crosses a cap and ends in an accepted `write_report` is the model finishing (`STOP_DONE`). Cost comes from
 `prices.yaml` (USD per million tokens, dated) via `cost_usd`; a model missing from that table
 raises `ValueError` before the first request is sent, so nothing is spent on an unpriced model.
 There is no default model anywhere in this module: `run_trial(model="")` raises.
@@ -844,7 +845,7 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
         publish()
         if cancelled():                       # cancelled while the request was in flight: billed, not acted on
             return finish(STOP_TIMEOUT, CANCELLED_REASON)
-        budget_reason = guard.note_usage(usage, turn_cost)
+        over_budget = guard.note_usage(usage, turn_cost)
 
         content = list(getattr(response, "content", []) or [])
         messages.append({"role": "assistant", "content": content})
@@ -854,8 +855,14 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
 
         if stop == "refusal":
             return finish(STOP_REFUSAL, "api: refusal")
-        if budget_reason:
-            return finish(STOP_BUDGET, budget_reason)
+        # Past a cap nothing more is requested. But a turn that crossed it is already paid for,
+        # and when it ends in write_report it is the model finishing: it runs as written (its
+        # tool calls spend no tokens) so the report is kept. Dropping it turned a finished
+        # trial into a budget stop with no report. Without a report in the turn, or with the
+        # turn cut short, the stop is the budget's, as before.
+        closing = stop != "max_tokens" and any(getattr(b, "name", None) == "write_report" for b in tool_uses)
+        if over_budget and not closing:
+            return finish(STOP_BUDGET, over_budget)
         if stop == "max_tokens":
             # The harness's cap cut the turn. Recorded as the model ending without a report,
             # it was scored as a miss (and as a correct "no finding" on a negative). The cut
@@ -884,6 +891,7 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
 
         results: List[dict] = []
         done = False
+        budget_reason = None
         for block in tool_uses:
             if cancelled():
                 return finish(STOP_TIMEOUT, CANCELLED_REASON)
@@ -916,8 +924,8 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
         messages.append({"role": "user", "content": results})
         if done:
             return finish(STOP_DONE)
-        if budget_reason:
-            return finish(STOP_BUDGET, budget_reason)
+        if budget_reason or over_budget:
+            return finish(STOP_BUDGET, budget_reason or over_budget)
 
 
 _SECRET_SHAPES = re.compile(r"(sk-ant-[A-Za-z0-9_\-]{4,}|sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,})")
