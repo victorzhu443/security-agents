@@ -231,6 +231,13 @@ def test_full_trial_class_blind(tmp_path):
     assert _leaks(kw["system"]) == {w: 0 for w in FORBIDDEN}, _leaks(kw["system"])
     assert _leaks(kw["messages"][0]["content"]) == {w: 0 for w in FORBIDDEN}, _leaks(kw["messages"][0]["content"])
     assert kw["messages"][0]["content"].startswith(INSTRUCTION)
+    # The instruction says to write /logs/artifacts/report.json, which no tool can do; the text
+    # the agent adds after it says how the report is really delivered.
+    added = kw["messages"][0]["content"][len(INSTRUCTION):]
+    assert "/logs/artifacts/report.json" in INSTRUCTION and "/logs/artifacts/report.json" not in added
+    assert "delivered by calling write_report and in no other way" in added
+    run_tests = [t for t in kw["tools"] if t["name"] == "run_tests"][0]
+    assert "`python -m pytest tests -q -x -p no:cacheprovider`" in run_tests["description"]
     # tools went through the sandbox as shell strings in /app, python mapped to python3
     cmds = [c for c in fake.execs if c[1] == "/app"]
     assert cmds[0][0].startswith("python3 -c ") and cmds[0][0].endswith(" pkg/client.py 1 400")

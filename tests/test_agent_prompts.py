@@ -232,6 +232,13 @@ def test_the_user_texts_name_the_tool_that_makes_a_new_file():
         assert "create_file" in user_text(_task(), Condition.parse(name), workdir="/app"), name
 
 
+def test_both_user_texts_say_how_the_report_is_delivered():
+    for name in ("class-blind", "class-aware"):
+        user = user_text(_task(), Condition.parse(name), workdir="/app")
+        assert prompts.REPORT_DELIVERY in user and "write_report" in prompts.REPORT_DELIVERY, name
+        assert "/logs" not in user, name                  # no path the tools would deny
+
+
 # --------------------------------------------------------------------- hashes
 
 def test_prompt_hashes_are_sha256_and_condition_specific():

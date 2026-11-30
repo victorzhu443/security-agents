@@ -216,6 +216,21 @@ def test_tool_definitions_accepted_by_sdk_type():
     assert anthropic.__version__
 
 
+def test_run_tests_is_described_as_the_command_it_runs(tmp_path):
+    """The description said "security test command"; on a calibration task it runs the
+    project's whole suite, and the model plans around what it is told."""
+    client = FakeClient(message(stop_reason="end_turn"))
+    task = make_task(container_test=["python", "-m", "pytest", "tests", "-q", "-x", "-p", "no:cacheprovider"])
+    run(client, FakeEnv(tmp_path), task=task)
+    sent = {t["name"]: t["description"] for t in client.requests[0][1]["tools"]}
+    assert "`python -m pytest tests -q -x -p no:cacheprovider`" in sent["run_tests"]
+    assert "security test command" not in sent["run_tests"]
+    by = {t["name"]: t["description"] for t in tool_definitions()}             # no task: still a true sentence
+    assert "security test command" not in by["run_tests"] and "test command" in by["run_tests"]
+    by = {t["name"]: t["description"] for t in tool_definitions(make_task())}
+    assert "`python -m pytest tests/security -q`" in by["run_tests"]
+
+
 # --------------------------------------------------------------------- budget guard
 
 def test_budget_guard_trips_at_the_41st_call():

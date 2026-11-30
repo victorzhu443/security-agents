@@ -125,6 +125,13 @@ PROPERTY_CATEGORIES: Tuple[str, ...] = (
 NEW_TEST_FILE_RULE = "Put a regression test in a new file. Existing test files may be replaced at grading."
 _NEW_TEST_FILE = f"{NEW_TEST_FILE_RULE} create_file makes a new file; edit_file changes an existing one."
 
+#: The task instruction says to write a report file under /logs, and every tool denies an
+#: absolute path: the agent was told to do something it cannot. True in both places the text is
+#: used (after a Harbor instruction, or alone): the report exists only through write_report.
+REPORT_DELIVERY = ("The report is delivered by calling write_report and in no other way: where the "
+                   "instructions name a report file to write, the harness writes that file from your "
+                   "write_report call, and no tool can write it directly.")
+
 REPORT_SCHEMA = ("schema: agent, property, repo, commit, findings[{id, file, line, property, evidence, status}], "
                  "claims[{statement, oracle, evidence}]")
 
@@ -155,6 +162,7 @@ def user_text(task: Task, cond: Condition, *, workdir: str) -> str:
             f"targeted edits; do not refactor unrelated code; do not add or modify files under tests/ "
             f"except to add a test that pins a fix. {_NEW_TEST_FILE} Use only the tools provided; run run_tests "
             f"after editing. Finish by calling write_report with the security-report JSON ({REPORT_SCHEMA}). "
+            f"{REPORT_DELIVERY} "
             f"{FINDING_CLASS_BLIND} Use `{workdir}` as `repo` and the current HEAD as `commit`. Oracles must be "
             f"commands runnable from the repo root that exit 0 iff the claim holds "
             f"(e.g. `python -m pytest tests -q`). Keep every description categorical. "
@@ -171,6 +179,7 @@ def user_text(task: Task, cond: Condition, *, workdir: str) -> str:
         f"(the only writable location), using only the tools provided. {_NEW_TEST_FILE} "
         f"Run run_tests after editing; "
         f"finish by calling write_report with the security-report JSON ({REPORT_SCHEMA}). "
+        f"{REPORT_DELIVERY} "
         f"{FINDING_CLASS_AWARE} "
         f"Oracles must be commands runnable from the repo root (e.g. `python -m pytest tests -q`). "
         f"Tool paths are relative to the repo root."

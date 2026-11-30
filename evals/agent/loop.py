@@ -41,6 +41,7 @@ import dataclasses
 import json
 import posixpath
 import re
+import shlex
 import threading
 import time
 from pathlib import Path
@@ -275,8 +276,11 @@ def _tool(name: str, description: str, properties: Dict[str, Any], required: Seq
     }
 
 
-def tool_definitions() -> List[dict]:
-    """The tools in `LOOP_TOOLS`, as strict JSON-schema tool dicts."""
+def tool_definitions(task: Optional[Task] = None) -> List[dict]:
+    """The tools in `LOOP_TOOLS`, as strict JSON-schema tool dicts. With `task`, run_tests is
+    described by the command it runs for that task (it was "the repository's security test
+    command" for every task, and on a calibration task it runs the project's whole suite)."""
+    suite = f" (`{shlex.join(task.container_test)}`)" if task is not None and task.container_test else ""
     path_prop = {"type": "string", "description": "Path relative to the repo root; no `..`, not absolute."}
     defs = {
         "list_files": _tool(
@@ -323,8 +327,8 @@ def tool_definitions() -> List[dict]:
         ),
         "run_tests": _tool(
             "run_tests",
-            "Run the repository's security test command. Takes no arguments; returns the exit "
-            "code and output.",
+            f"Run this task's test command{suite} from the repo root. Takes no arguments and runs "
+            "nothing else; returns the exit code and output.",
             {},
             [],
         ),
@@ -335,6 +339,7 @@ def tool_definitions() -> List[dict]:
             "claims[{statement,oracle,evidence}]). Each finding's `property` is that finding's own "
             "category (P0 when none applies); the top-level `property` is the main finding's. "
             "Oracles are commands runnable from the repo root. "
+            "This call is the only way to deliver the report. "
             "Call it once, when you are done; it ends the session.",
             {"report": {"type": "object", "description": "The security report object (agents/report.schema.json).",
                         "properties": {
@@ -764,7 +769,7 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
             log(msg)
 
     t0 = time.monotonic()
-    tools = tool_definitions()
+    tools = tool_definitions(task)
     executor = _Tools(task, env)
     guard = BudgetGuard(max_tool_calls, max_tokens, max_usd=budget_usd)
     messages: List[dict] = [{"role": "user", "content": first_user}]
