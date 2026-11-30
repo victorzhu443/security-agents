@@ -281,6 +281,7 @@ UNSCORED_REASONS = VERIFIER_UNSCORED_REASONS + ("image_contract_mismatch", "miss
                                                 "agent_api_error", "unknown_task")
 #: `failure_reason` of a trial our agent ended on a model-API failure: `api: <SDK class name>...`.
 AGENT_API_FAILURE = "api: "
+AGENT_REFUSAL = "api: refusal"
 
 #: Harbor 0.27.0's failure table (harbor.models.trial.error_policy), copied because this module
 #: never imports harbor: the exception types whose trial has NO valid reward, with the reason
@@ -325,7 +326,9 @@ def unscored_state(exc_type: str, rewards: Optional[Dict], details: Dict[str, Di
     exception with rewards included (K2), and a fix test or suite the verifier had to stop
     (`verifier_killed`, `verifier_timeout`): run_calib runs gate-valid tasks only, whose untouched
     tree fits the envelope, so the stop is the agent's doing and that criterion's failure (K7)."""
-    if str(failure_reason or "").startswith(AGENT_API_FAILURE):
+    # a refusal is the model's answer to the task (the agent writes it as `api: refusal` and returns
+    # normally): scored as no answer, never dropped. Dropping refusals would raise recall.
+    if str(failure_reason or "").startswith(AGENT_API_FAILURE) and str(failure_reason).strip() != AGENT_REFUSAL:
         return True, "agent_api_error"
     for name in details:
         f = criterion_fact({"details": details}, name)

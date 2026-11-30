@@ -1486,9 +1486,12 @@ def test_a_fix_that_bundles_unrelated_work_is_not_isolated(tmp_path):
                              **{f"tests/test_m{i}.py": TEST_OK + f"# {ghsa}\n" for i in range(n_tests)}, **extra}, ghsa)
         return _build_a9(repo, tmp_path, ghsa_id=ghsa, fix_commit=sha)
 
-    # at the caps: built. Docs, a module the fix creates and a conftest are not counted (as in fix_files / fix_test)
-    task, reason, _ = fix(ns, nt, {"CHANGELOG.md": "x\n", "pkg/added.py": "A = 1\n", "tests/conftest.py": "\n"}, "GHSA-capp-capp-capp")
+    # at the caps: built. Docs and a conftest are not counted
+    task, reason, _ = fix(ns, nt, {"CHANGELOG.md": "x\n", "tests/conftest.py": "\n"}, "GHSA-capp-capp-capp")
     assert reason is None and len(task.fix_files) == ns and len(task.fix_test[3:-3]) == nt
+    # a module the fix creates is work too: the cap counts it, though it is never a recall target
+    # (five modified files plus four new modules built as an "isolated" fix)
+    assert fix(ns, 1, {"pkg/added.py": "A = 1\n"}, "GHSA-neww-neww-neww")[:2] == (None, "fix_not_isolated")
     assert fix(ns + 1, 1, {}, "GHSA-srcs-srcs-srcs")[:2] == (None, "fix_not_isolated")
     assert fix(1, nt + 1, {}, "GHSA-tsts-tsts-tsts")[:2] == (None, "fix_not_isolated")
 

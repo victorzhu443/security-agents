@@ -1522,9 +1522,11 @@ def _build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: 
     # A fix past either number bundles unrelated work (K13): geolens's commit carries 14 test
     # modules (csp, authz, dos ...) and 11 source files, so the fix test demanded every one of
     # those fixes and a finding on an authz hunk counted as recall for this class.
+    # Counted over every Python source file the fix touches, new ones included: five modified
+    # files plus four new modules is nine files of work, not five.
     n_mods = len(fix_test_modules(test_files))
-    if len(fix_files) > calib.MAX_FIX_SOURCE_FILES or n_mods > calib.MAX_FIX_TEST_MODULES:
-        raise Excluded("fix_not_isolated", f"{len(fix_files)} Python source files, {n_mods} test modules")
+    if len(py_fix_files) > calib.MAX_FIX_SOURCE_FILES or n_mods > calib.MAX_FIX_TEST_MODULES:
+        raise Excluded("fix_not_isolated", f"{len(py_fix_files)} Python source files, {n_mods} test modules")
 
     cwes = cand.get("cwe") or []
     cwe = calib.CWE if calib.CWE in cwes or not cwes else str(cwes[0])

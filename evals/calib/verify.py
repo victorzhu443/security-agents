@@ -91,8 +91,9 @@ IMAGE_CONTRACT_FILE = "/opt/calib/contract"
 IMAGE_CONTRACT_VERSION = "2"
 #: K6. Files that steer pytest: put back to base before any test runs (removed when new), except
 #: a file the reference fix itself changes or the hidden patch names.
-TEST_INFRA_BASENAMES = ("conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml")   # in any directory
-TEST_INFRA_ROOT_NAMES = ("pytest.py", "sitecustomize.py", "pytest")              # repo root only
+TEST_INFRA_BASENAMES = ("conftest.py", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg",
+                        "pyproject.toml")                                   # in any directory
+TEST_INFRA_ROOT_NAMES = ("pytest.py", "sitecustomize.py", "usercustomize.py", "pytest")   # repo root only
 #: K8. One command at a time: `run-commands` runs fix test -> suite -> oracles and writes
 #: COMMANDS_JSON; criteria only read it. Budgets in seconds; the verifier timeout is their sum.
 COMMANDS_JSON = f"{LOGS_VERIFIER}/commands.json"

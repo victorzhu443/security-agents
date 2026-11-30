@@ -2063,3 +2063,12 @@ def test_a_stopped_run_names_the_tasks_it_never_reached_as_pending(tmp_path: Pat
     fake, calls = _harbor027(_good)
     full = _doc(R.run_validate(runner=fake, **kw))
     assert full["complete"] is True and full["pending"] == []
+
+
+def test_a_refusal_is_scored_as_no_answer_never_dropped():
+    """Independent verification of the merge: the agent records a refusal as `api: refusal` and
+    returns normally, and the runner dropped every `api: ` trial from the metrics. On this subject
+    refusals are plausible, so dropping them would raise recall."""
+    rewards = {"reward": 0.0, "recall": 0.0}
+    assert R.unscored_state("", rewards, {}, failure_reason="api: refusal") == (False, "")
+    assert R.unscored_state("", rewards, {}, failure_reason="api: RateLimitError: slow down") == (True, "agent_api_error")
