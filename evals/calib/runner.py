@@ -276,7 +276,10 @@ def parse_reward_details(obj: Any) -> Dict[str, Dict[str, Any]]:
 
 #: Why a trial is in no metric: the verifier's marks (evals.calib.UNSCORED_REASONS), the image
 #: contract (K4), and the two reasons only the runner can see.
-UNSCORED_REASONS = VERIFIER_UNSCORED_REASONS + ("image_contract_mismatch", "missing_rewards", "agent_exception")
+UNSCORED_REASONS = VERIFIER_UNSCORED_REASONS + ("image_contract_mismatch", "missing_rewards", "agent_exception",
+                                                "agent_api_error")
+#: `failure_reason` of a trial our agent ended on a model-API failure: `api: <SDK class name>...`.
+AGENT_API_FAILURE = "api: "
 
 #: Harbor 0.27.0's failure table (harbor.models.trial.error_policy), copied because this module
 #: never imports harbor: the exception types whose trial has NO valid reward, with the reason
@@ -306,16 +309,23 @@ HARBOR_NO_VALID_REWARD: Dict[str, str] = {
 }
 
 
-def unscored_state(exc_type: str, rewards: Optional[Dict], details: Dict[str, Dict[str, Any]]) -> Tuple[bool, str]:
+def unscored_state(exc_type: str, rewards: Optional[Dict], details: Dict[str, Dict[str, Any]], *,
+                   failure_reason: str = "") -> Tuple[bool, str]:
     """Is the trial in no metric? -> (unscored, reason) with reason in UNSCORED_REASONS or "".
 
-    Unscored: a criterion carries a harness mark (`unscored:sandbox_failure`, `verifier_error`,
+    Unscored: the agent's own record says a model-API call failed (`failure_reason` starting
+    `api: `, reason agent_api_error) whatever Harbor's table says of the exception: Harbor matches
+    exact type names, and SDK classes it does not list (APITimeoutError, APIStatusError,
+    ConflictError) fall to its unknown policy, graded and valid, though the model never got to
+    answer; a criterion carries a harness mark (`unscored:sandbox_failure`, `verifier_error`,
     `output_truncated`, the image contract); an exception Harbor's table gives no valid reward
     (authentication, not-found, permission and other API errors, a failed sandbox or verifier
     step); or there are no rewards. Scored: everything else, an agent timeout or an unknown
     exception with rewards included (K2), and a fix test or suite the verifier had to stop
     (`verifier_killed`, `verifier_timeout`): run_calib runs gate-valid tasks only, whose untouched
     tree fits the envelope, so the stop is the agent's doing and that criterion's failure (K7)."""
+    if str(failure_reason or "").startswith(AGENT_API_FAILURE):
+        return True, "agent_api_error"
     for name in details:
         f = criterion_fact({"details": details}, name)
         if f["state"] == "stopped" and not (f["why"] in GATE_STOP_REASONS and name in FIX_CRITERIA):
@@ -398,9 +408,9 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
                 details = parse_reward_details(json.loads(dpath.read_text()))
             except (OSError, ValueError):
                 details = {}
-        unscored, reason = unscored_state(exc_type, rewards, details)
-        no_answer, no_answer_reason = no_answer_state(details)
         agent_meta = ar.get("metadata") if isinstance(ar.get("metadata"), dict) else {}
+        unscored, reason = unscored_state(exc_type, rewards, details, failure_reason=str(agent_meta.get("failure_reason") or ""))
+        no_answer, no_answer_reason = no_answer_state(details)
         info = tr.get("agent_info") or {}
         diff_file = job_dir / trial_name / "verifier" / "agent.diff"
         out.append({
@@ -444,7 +454,8 @@ def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCO
     if "unscored" in rec:
         unscored, unscored_reason = bool(rec["unscored"]), str(rec.get("unscored_reason") or "")
     else:
-        unscored, unscored_reason = unscored_state(str(rec.get("error") or "").split(":")[0], rewards, details)
+        unscored, unscored_reason = unscored_state(str(rec.get("error") or "").split(":")[0], rewards, details,
+                                                   failure_reason=str(rec.get("failure_reason") or ""))
     error = unscored or not isinstance(rewards, dict)
     if "no_answer" in rec:
         no_answer, no_answer_reason = bool(rec["no_answer"]), str(rec.get("no_answer_reason") or "")
@@ -561,6 +572,10 @@ def _block(all_outs: List[Dict], trials: int) -> Dict:
                          "no_answer": n - len(answered),
                          "no_answer_reasons": dict(sorted(Counter(o.get("no_answer_reason") or "unknown" for o in outs
                                                                   if o.get("no_answer")).items())),
+                         # why the no-answer trials stopped, by the agent's own record: `timeout` and `truncated`
+                         # are harness limits, not the model finding nothing
+                         "no_answer_stop_reasons": dict(sorted(Counter(str(o.get("stop_reason") or "unknown") for o in outs
+                                                                       if o.get("no_answer")).items())),
                          "stop_reasons": dict(sorted(Counter(str(o.get("stop_reason") or "unknown") for o in all_outs).items())),
                          "tasks": len(task_ids), "positive_tasks": len({o["task_id"] for o in pos}),
                          "negative_tasks": len({o["task_id"] for o in neg}), "positives": len(pos), "negatives": len(neg),
@@ -679,7 +694,7 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
             "n_unscored": "trials excluded from every metric: a harness mark from the verifier (`unscored:sandbox_failure`, "
                           "verifier_error, output_truncated, the image contract), an exception Harbor's table gives no valid "
                           "reward (authentication, not-found, permission and other API errors, a failed sandbox or verifier "
-                          "step), or no rewards; `unscored_reasons` counts them and `errors` is the same count. An agent "
+                          "step), an agent that ended on a model-API failure (`agent_api_error`), or no rewards; `unscored_reasons` counts them and `errors` is the same count. An agent "
                           "timeout that Harbor graded is scored, and so is a fix test or suite the verifier had to stop "
                           "(killed, timed out): on a gate-valid task that is the agent's failure",
             "no_answer": "scored trials in which the verifier found no valid report (`no_answer_reasons`: absent, unreadable, "
@@ -688,7 +703,9 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
             "answered": "every rate again, over the scored trials that did answer; read it next to the top-level rate: the gap "
                         "is what running out of time or writing no report costs",
             "stop_reasons": "the agent's own stop reason per trial, from Harbor's record (`unknown` for an agent that reports "
-                            "none); unscored trials included",
+                            "none); unscored trials included. `no_answer_stop_reasons` is the same count over the no-answer "
+                            "trials: `timeout` (the harness cancelled the trial) and `truncated` (a turn hit its output "
+                            "limit) are harness limits, not the model finding nothing",
             "complete": "false when Harbor exited non-zero or returned fewer trials than planned; `incomplete` then names the "
                         "tasks that are short. Every number of an incomplete run is over what came back, not over the split",
             "*_ci95": "Wilson 95% interval with the TASK as the unit: each task's trials collapse to their mean, the rate is "
@@ -737,6 +754,8 @@ def _side_by_side(title: str, blocks: Dict[str, Optional[Dict]], trials: int) ->
     rows = [("tasks (pos / neg)", lambda b: f"{b['tasks']} ({b['positive_tasks']} / {b['negative_tasks']})" if b and b["n"] else "—"),
             ("n scored trials (unscored)", lambda b: f"{b['n']} ({b['n_unscored']})" if b else "—"),
             ("no-answer trials", lambda b: str(b["no_answer"]) if b else "—"),
+            ("no-answer stop reasons", lambda b: ", ".join(f"{k} {v}" for k, v in b["no_answer_stop_reasons"].items()) or "—"
+             if b else "—"),
             ("pass rate", lambda b: _fmt(b, "pass_rate")), ("pass rate, answered trials", lambda b: _fmt(ans(b), "pass_rate")),
             ("recall (positives)", lambda b: _fmt(b, "recall")), ("recall, answered trials", lambda b: _fmt(ans(b), "recall")),
             ("fix (positives, not recall-only)", lambda b: _fmt(b, "fix")), ("fix, answered trials", lambda b: _fmt(ans(b), "fix")),
@@ -762,8 +781,9 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
     ph = summary["prompt_hashes"]
     lines = [f"# Calibration run — `{summary['eval_id']}` · {summary['condition']} · split {summary['split']}", "",
              f"Model: `{summary['model']}` · trials: {trials} · tasks: {o['tasks']} ({o['positive_tasks']} positive, "
-             f"{o['negative_tasks']} negative) · scored: {o['n']} · unscored: {o['n_unscored']} · no answer: {o['no_answer']} · "
-             f"passed: {o['passed']} · "
+             f"{o['negative_tasks']} negative) · scored: {o['n']} · unscored: {o['n_unscored']} · no answer: {o['no_answer']}"
+             + (" (stop reasons: " + ", ".join(f"{k} {v}" for k, v in o["no_answer_stop_reasons"].items()) + ")"
+                if o["no_answer"] else "") + f" · passed: {o['passed']} · "
              f"cost: ${summary['cost_usd_total']:.4f} of ${summary['budget_usd']:.2f} · harbor {summary['harbor_version']} · "
              f"toolkit {summary['toolkit_version']} @ {summary['git_sha']}", "",
              f"**Pass rate {_fmt(o, 'pass_rate')} · recall {_fmt(o, 'recall')} · FPR {_fmt(o, 'fpr')} · "

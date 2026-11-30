@@ -1454,6 +1454,36 @@ def test_no_answer_is_reported_apart_and_every_rate_is_given_twice(tmp_path: Pat
     assert "no_answer:absent" in row and "timeout" in row
 
 
+def test_an_api_failure_under_the_agent_is_unscored_whatever_harbor_calls_it(tmp_path: Path):
+    """The agent re-raises an API failure after filling its context: `stop_reason` error and a
+    `failure_reason` starting `api: <SDK class>`. Harbor classifies by exact type name, and SDK
+    classes its table lacks (APITimeoutError, APIStatusError, ConflictError) fall to its unknown
+    policy: graded, reward valid. The model never got to answer, so the trial measures nothing."""
+    ids = ["P4-ghsa-aaaa", "P4-ghsa-bbbb", "P4-ghsa-cccc"]
+    api = {"stop_reason": "error", "failure_reason": "api: APITimeoutError: Request timed out.", "report_written": False}
+    plan = {ids[0]: _no_answer(exc=_exc("APITimeoutError"), metadata=api),
+            ids[1]: _no_answer(exc=TIMEOUT),                         # Harbor's own agent timeout: scored
+            ids[2]: _no_answer(metadata={"stop_reason": "truncated", "failure_reason": "", "report_written": False})}
+    recs = {r["task_id"]: r for r in _agent_job(tmp_path, lambda tid: plan[tid], ids)}
+    assert (recs[ids[0]]["unscored"], recs[ids[0]]["unscored_reason"]) == (True, "agent_api_error")
+    assert [recs[t]["unscored"] for t in ids[1:]] == [False, False]
+    assert R.unscored_state("APITimeoutError", OK_R, {}) == (False, "")                  # the table alone would score it
+    assert R.unscored_state("APITimeoutError", OK_R, {}, failure_reason="api: APITimeoutError: x") == (True, "agent_api_error")
+    assert R.unscored_state("", OK_R, {}, failure_reason="api: ConflictError") == (True, "agent_api_error")
+    assert R.unscored_state("AgentTimeoutError", OK_R, {}, failure_reason="agent timeout") == (False, "")
+    assert R.unscored_state("", OK_R, {}, failure_reason="budget: tool calls") == (False, "") and "agent_api_error" in R.UNSCORED_REASONS
+    # a record without the parsed flag (samples from elsewhere) is judged the same way
+    bare = {k: v for k, v in recs[ids[0]].items() if k != "unscored"}
+    assert R.trial_outcome(bare, TASKS[ids[0]])["unscored_reason"] == "agent_api_error"
+    o = _sum(list(recs.values()))["overall"]
+    assert (o["n"], o["n_unscored"], o["errors"], o["unscored_reasons"]) == (2, 1, 1, {"agent_api_error": 1})
+    # the stop reasons of the no-answer trials sit next to their count: harness limits, not model misses
+    assert o["no_answer"] == 2 and o["no_answer_stop_reasons"] == {"timeout": 1, "truncated": 1}
+    assert o["stop_reasons"] == {"error": 1, "timeout": 1, "truncated": 1}
+    report = R.render_calib_report({**_sum(list(recs.values())), "run_id": "r"}, list(recs.values()))
+    assert "no answer: 2 (stop reasons: timeout 1, truncated 1)" in report
+
+
 # ----------------------------------------------------------------- statistics (K10)
 
 def _k_trials(tmp_path: Path, passes: Dict[str, List[bool]], tasks: Dict[str, Task], name: str = "k") -> List[Dict]:
