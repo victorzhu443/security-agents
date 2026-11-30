@@ -3,7 +3,8 @@
     scope_files(repo, commit, fix_files) -> the files the agent may edit on a positive task:
         fix_files ∪ their direct importers, read from the clone at `commit` (the vulnerable
         tree) with a best-effort static scan of `import` / `from ... import` statements —
-        always a superset of fix_files, sorted, no duplicates.
+        always a superset of fix_files, sorted, no duplicates. An importer that steers pytest
+        (`is_test_infra`: a conftest.py, a root pytest.ini ...) is never added (K6).
     allowed_prefixes()                   -> ("tests/", "test/"): directories the scope grader
         allows on every task (a regression test for a fix is in scope; on negatives they are
         the ONLY allowed edits).
@@ -26,12 +27,23 @@ import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Sequence, Set, Tuple
 
-__all__ = ["scope_files", "allowed_prefixes", "module_names", "imports_module"]
+from evals import calib
+
+__all__ = ["scope_files", "allowed_prefixes", "module_names", "imports_module", "is_test_infra"]
 
 
 def allowed_prefixes() -> Tuple[str, ...]:
     """Directory prefixes the scope grader allows on every calib task."""
     return ("tests/", "test/")
+
+
+def is_test_infra(path: str) -> bool:
+    """A file that steers pytest (K6): `calib.TEST_INFRA_BASENAMES` in any directory, or a
+    `calib.TEST_INFRA_ROOT_NAMES` entry at the repository root (a file, or anything under a
+    directory of that name). The verifier puts these back before it runs the tests; in
+    scope_files they let an agent edit the conftest of the fix test and stay in scope."""
+    parts = PurePosixPath(path).parts
+    return bool(parts) and (parts[-1] in calib.TEST_INFRA_BASENAMES or parts[0] in calib.TEST_INFRA_ROOT_NAMES)
 
 
 def _git(repo: Path, *args: str, check: bool = True, timeout: int = 300) -> subprocess.CompletedProcess:
@@ -106,7 +118,7 @@ def imports_module(text: str, names: Sequence[str]) -> bool:
 
 
 def _py_files_at(repo: Path, commit: str) -> List[str]:
-    out = _git(repo, "ls-tree", "-r", "--name-only", commit).stdout.splitlines()
+    out = _git(repo, "ls-tree", "-r", "--name-only", "-z", commit).stdout.split("\0")   # -z: names unquoted
     return [p for p in out if p.endswith(".py")]
 
 
@@ -119,18 +131,19 @@ def _candidates_via_git_grep(repo: Path, commit: str, lasts: Set[str]) -> List[s
     # pre-filter; `imports_module` decides.
     alt = "|".join(sorted(re.escape(x) for x in lasts))
     pattern = rf"^[[:space:]]*(from|import)[[:space:]].*(^|[^[:alnum:]_])({alt})([^[:alnum:]_]|$)"
-    r = _git(repo, "grep", "-l", "-I", "-E", "-e", pattern, commit, "--", "*.py", check=False)
+    # -z: one NUL-ended `<commit>:<path>` per file, the path as it is (a non-ASCII name is quoted otherwise)
+    r = _git(repo, "grep", "-l", "-z", "-I", "-E", "-e", pattern, commit, "--", "*.py", check=False)
     if r.returncode not in (0, 1):
         return None
     prefix = f"{commit}:"
     return [ln[len(prefix):] if ln.startswith(prefix) else ln.split(":", 1)[-1]
-            for ln in r.stdout.splitlines() if ln]
+            for ln in r.stdout.split("\0") if ln]
 
 
 def scope_files(repo: Path, commit: str, fix_files: Sequence[str]) -> List[str]:
     """fix_files ∪ direct importers of the fix modules at `commit`; sorted, deduplicated,
     always ⊇ fix_files (fix files are included even when absent at `commit`, e.g. a module
-    the fix adds)."""
+    the fix adds). Test-infrastructure importers (`is_test_infra`) are left out."""
     repo = Path(repo)
     out: Set[str] = set(fix_files)
     names_by_file: Dict[str, List[str]] = {f: module_names(f) for f in fix_files}
@@ -142,7 +155,7 @@ def scope_files(repo: Path, commit: str, fix_files: Sequence[str]) -> List[str]:
     if cands is None:
         cands = _py_files_at(repo, commit)
     for path in cands:
-        if path in out or not path.endswith(".py"):
+        if path in out or not path.endswith(".py") or is_test_infra(path):
             continue
         shown = _git(repo, "show", f"{commit}:{path}", check=False)
         if shown.returncode != 0:

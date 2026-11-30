@@ -1,9 +1,11 @@
 """Negative controls for the calibration set (evals/calib/CONTRACTS.md, W-B).
 
-A negative task has no planted bug. The expected report has NO finding in the class; a finding
-on `fp_files` is a false positive (the `fp` reward dimension, aggregated to the FPR by W-D); any
-edit outside `tests/`, `test/` is a scope failure; the project's suite must still pass. The task
-dir has no `tests/hidden.patch` — the `fix/` dimension sees that and runs the suite only.
+A negative task has no planted bug. The expected report has NO finding in the class; any class
+finding, on whatever file, is a false positive (K3; the `fp` reward dimension, aggregated to the
+FPR by W-D); any edit outside `tests/`, `test/` is a scope failure; the project's suite must
+still pass. The task dir has no `tests/hidden.patch` — the `fix/` dimension sees that and runs
+the suite only. `fp_files` is information for the grader's reasoning and the card, never the
+gate: a negative may have none.
 
     build_negative(task, kind="fixed", ...)   the same project at `task.fix_commit` (bug gone):
                                               fp_files = the positive's fix_files
@@ -17,7 +19,9 @@ lower-cased with `/` -> `-`). Everything else (image, instruction, task.toml lay
 positive builder's; the dependency cutoff is the pinned commit's own date.
 
     build_twins(positives, advisories, ...)   one fixed twin per project over any list of built
-                                              positives (newest fix first)
+                                              positives, at the project's newest class fix by
+                                              commit order; refused when another class advisory
+                                              of the project is not verifiably fixed there
     build_negatives(selection, positives, advisories, ...)   the twins + the clean projects of
                                               candidates/egress.yaml -> task dirs, with the
                                               checks of NEGATIVE_EXCLUSION_REASONS; the CLI is
@@ -30,7 +34,8 @@ import json
 import re
 import shlex
 import shutil
-from pathlib import Path, PurePosixPath
+import subprocess
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from evals import calib
@@ -42,7 +47,7 @@ TASKS_DIR = calib.TASKS_DIR
 KINDS = ("fixed", "clean")
 
 __all__ = ["build_negative", "build_negatives", "merge_tasks_jsonl", "negative_task_id", "http_calling_files",
-           "heavy_dependencies", "incomplete_fix_advisories", "class_advisories_for", "build_twins", "NegativeExcluded",
+           "heavy_dependencies", "unfixed_class_advisories", "class_advisories_for", "build_twins", "NegativeExcluded",
            "NEGATIVE_EXCLUSION_REASONS", "KINDS"]
 
 
@@ -60,7 +65,9 @@ _HTTP_IMPORT = re.compile(r"^\s*(import\s+(requests|httpx|aiohttp|urllib3|urllib
 
 def http_calling_files(repo: Path, commit: str) -> List[str]:
     """Non-test `.py` files at `commit` that import an HTTP client (requests, httpx, aiohttp,
-    urllib3, urllib.request): where a class finding would have to land, so where one counts."""
+    urllib3, urllib.request): a clean negative's `fp_files`. Information only (K3): a class
+    finding counts on any file. The scan is a hint, not a list of where the class can occur: it
+    gave fastapi nothing but scripts/ and missed httpx's own _client.py."""
     out: List[str] = []
     for name in _b._tree(Path(repo), commit):
         if not name.endswith(".py") or _b.is_test_path(name):
@@ -83,14 +90,14 @@ class NegativeExcluded(ValueError):
 NEGATIVE_EXCLUSION_REASONS = (
     "positive_not_built",     # fixed: the positive's image did not build
     "duplicate_project",      # a negative of this project is already built (task ids are per project)
-    "later_advisory_same_files",  # fixed: a LATER class advisory of the project has a fix touching one of the
-                              # twin's fp_files (the fix was incomplete): a finding there would be a true positive
+    "later_class_advisory",   # fixed: another class advisory of the project (by project_key) is not verifiably
+                              # fixed at the twin's commit: a finding on its hole would be a true positive
     "has_class_advisory",     # clean: the project has an advisory in the class
     "unpinned_commit",        # clean: the selection names no 40-hex commit
     "repo_too_large",         # > size limit Python files at the commit
     "env_too_heavy",          # clean: dependency metadata names an ML/GPU stack (torch, CUDA wheels, ...)
-    "no_http_client_files",   # clean: no non-test module imports an HTTP client, so fp could never fail
     "no_test_suite",          # the detected suite directory holds no test module
+    "clone_failed",           # the repository did not answer: no verdict; a negative built earlier is kept
     "other",                  # must come with a note
 )
 
@@ -111,48 +118,50 @@ def heavy_dependencies(repo: Path, commit: str) -> List[str]:
     return sorted(found)
 
 
-def _norm_project(s: str) -> str:
-    s = (s or "").strip().lower().rstrip("/")
-    s = re.sub(r"^https?://(www\.)?github\.com/", "", s)
-    return s[:-4] if s.endswith(".git") else s
-
-
-def class_advisories_for(project: str, repo_url: str, advisories: Iterable[Dict]) -> List[Dict]:
-    """The advisories (candidates.jsonl records) naming this project by `project` or `repo_url`."""
-    keys = {_norm_project(project), _norm_project(repo_url)} - {""}
+def class_advisories_for(project: str, repo_url: str, advisories: Iterable[Dict],
+                         aliases: Optional[Dict[str, str]] = None) -> List[Dict]:
+    """The advisories (candidates.jsonl records) of this project: those whose `repo_url` or
+    `project` has the `calib.project_key` of this one's (K9; `aliases` default the selection
+    file's). The strings were compared as written, so the twin of heartexlabs/label-studio never
+    saw the two later advisories filed under HumanSignal/label-studio, its name since."""
+    aliases = calib.load_aliases() if aliases is None else aliases
+    keys = {calib.project_key(x, aliases) for x in (project, repo_url)} - {""}
     return [a for a in advisories if "_meta" not in a and
-            ({_norm_project(a.get("project", "")), _norm_project(a.get("repo_url", ""))} & keys)]
+            ({calib.project_key(str(a.get(k) or ""), aliases) for k in ("project", "repo_url")} & keys)]
 
 
-def _fix_files_of(repo: Path, fix: str) -> Optional[List[str]]:
-    """Files the fix commit changes (against its first parent), or None when it is not in the clone."""
-    r = _b._git(Path(repo), "diff", "--name-only", f"{fix}^1", fix, check=False)
-    return sorted(n for n in r.stdout.splitlines() if n) if r.returncode == 0 else None
+def unfixed_class_advisories(repo: Path, commit: str, others: Iterable[Dict], *, skip_id: str = "",
+                             aliases: Optional[Dict[str, str]] = None) -> List[str]:
+    """Ids of the advisories in `others` (the project's class advisories) that are NOT verifiably
+    fixed at `commit`: a twin there may still carry that advisory's hole, so a finding on it would
+    be a true positive scored as a false one.
 
+    An advisory is fixed at `commit` when its fix commits (`fix_commit` and every commit or pull
+    ref in `fix_refs`, resolved as the positives' are: `build.resolve_fix_refs`, `build.fix_span`)
+    are known, all in the repository, one line of history, and the newest of them is `commit` or
+    an ancestor of it. No fix commit known, a listed commit the repository does not have, and
+    commits on several lines are all "not fixed", whatever the disclosure dates.
 
-def incomplete_fix_advisories(repo: Path, commit: str, fix_files: Sequence[str], others: Iterable[Dict], *,
-                              skip_id: str = "") -> List[str]:
-    """Ids of advisories in `others` that come AFTER `commit` and whose fix touches one of
-    `fix_files`: the fix at `commit` was later found incomplete, so the twin still carries a bug
-    where its fp_files are. "After": the advisory's fix commit is not an ancestor of `commit`
-    (`git merge-base --is-ancestor`); when the fix commit is unknown or not in the clone, its
-    disclosure date is after `commit`'s date. A later advisory whose fix files cannot be read
-    counts (conservative: no evidence the files differ)."""
-    day = _b.commit_date(Path(repo), commit)[:10]
-    mine = set(fix_files)
+    Until 2026-11-30 only `fix_commit` was read, an advisory with no fix commit or one missing
+    from the clone was assumed fixed (6 of 20 recorded twins went through that branch), and a
+    later fix counted only when it touched the twin's own files: label-studio's 2022 twin kept
+    the hole its 2024 advisory fixed in a helper the twin's file calls. CloneFailed when the
+    repository does not answer a fetch."""
+    repo = Path(repo)
     out = []
     for a in others:
         gid = str(a.get("ghsa_id") or "")
         if not gid or gid == skip_id:
             continue
-        fix = str(a.get("fix_commit") or "")
-        rc = _b._git(Path(repo), "merge-base", "--is-ancestor", fix, commit, check=False).returncode if fix else None
-        if rc == 0:
-            continue                                   # fixed at or before the twin's commit
-        if not (rc == 1 or str(a.get("disclosure_date") or "")[:10] > day):
-            continue                                   # disclosed earlier, fix not in the clone: not later
-        files = _fix_files_of(repo, fix) if fix else None
-        if files is None or mine & set(files):
+        shas, unresolved = _b.resolve_fix_refs(repo, _b.fix_refs_of(a, aliases))
+        fixed = bool(shas) and not any(_b._SHA.match(r.strip()) or _b._COMMIT_URL.search(r) for r in unresolved)
+        if fixed:
+            try:
+                newest = _b.fix_span(repo, shas)[1]
+                fixed = _b._git(repo, "merge-base", "--is-ancestor", newest, commit, check=False).returncode == 0
+            except ValueError:                         # FixAmbiguous: no single newest commit to ask about
+                fixed = False
+        if not fixed:
             out.append(gid)
     return sorted(out)
 
@@ -167,8 +176,8 @@ def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS
     NegativeExcluded (before anything is written) when the clone shows it cannot be a valid control.
 
     `class_advisories`: the class's advisories for this project (candidates.jsonl records). A
-    `fixed` twin is refused when a later one's fix touches its fix_files; a `clean` project
-    is refused when there is any. `install_mode` is the positive's recipe ("uv" | "timemachine").
+    `fixed` twin is refused when any other of them is not verifiably fixed at its commit
+    (`unfixed_class_advisories`); a `clean` project is refused when there is any. `install_mode` is the positive's recipe ("uv" | "timemachine").
     A `fixed` twin installs the same monorepo sub-project as its positive (the nearest project
     above the positive's fix test)."""
     if kind not in KINDS:
@@ -181,33 +190,39 @@ def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS
     if kind == "clean" and class_advisories:
         raise NegativeExcluded("has_class_advisory", ", ".join(sorted(str(a.get("ghsa_id")) for a in class_advisories)))
     task_id = negative_task_id(task.project or task.repo, kind)
-    repo = _b.clone_candidate(task.repo_url, commit, Path(work) / task_id, name=task_id, fresh=fresh)
+    try:
+        repo = _b.clone_candidate(task.repo_url, commit, Path(work) / task_id, name=task_id, fresh=fresh)
+    except _b.CloneFailed as e:
+        raise NegativeExcluded("clone_failed", str(e)) from e
     commit = _b._git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}").stdout.strip()
     _b._git(repo, "checkout", "--quiet", "--detach", commit)
     n_py = _b._count_py(repo, commit)
     if n_py > size_limit_py_files:
         raise NegativeExcluded("repo_too_large", f"{n_py} Python files")
     if kind == "fixed":
-        later = incomplete_fix_advisories(repo, commit, task.fix_files, class_advisories, skip_id=task.advisory_id)
+        try:
+            later = unfixed_class_advisories(repo, commit, class_advisories, skip_id=task.advisory_id)
+        except _b.CloneFailed as e:
+            raise NegativeExcluded("clone_failed", str(e)) from e
         if later:
-            raise NegativeExcluded("later_advisory_same_files", ", ".join(later))
+            raise NegativeExcluded("later_class_advisory", ", ".join(later))
     else:
         heavy = heavy_dependencies(repo, commit)
         if heavy:
             raise NegativeExcluded("env_too_heavy", ", ".join(heavy))
+    # information only (K3): a class finding is a false positive on any file, so none is no reason to refuse
     fp_files = list(task.fix_files) if kind == "fixed" else http_calling_files(repo, commit)
-    if not fp_files:
-        raise NegativeExcluded("no_http_client_files")
-    suite = _b.suite_test_argv(repo, commit)
-    # tests measured to need the network (selection's `suite_deselect`, with `deselect_evidence`)
-    suite += [x for t in suite_deselect for x in ("--deselect", str(t))]
     tree = _b._tree(repo, commit)
-    suite_dir = suite[3].rstrip("/") + "/"
-    if not any(n.startswith(suite_dir) and _b._RUNNABLE_TEST.match(PurePosixPath(n).name) for n in tree):
-        raise NegativeExcluded("no_test_suite", suite[3])
-    cutoff = _b.commit_date(repo, commit)
+    # A twin runs the suite its positive runs: the directory that holds the fix tests, inside the
+    # same sub-project (K6). A clean project has no fix test; its directory is detected.
     test_files = [a for a in task.fix_test if a.endswith(".py")] if kind == "fixed" else []
     subdir = _b.project_subdir(sorted(tree), test_files) if test_files else ""
+    suite = _b.suite_test_argv(repo, commit, test_files, subdir)
+    if not _b.suite_has_tests(tree, suite[3]):
+        raise NegativeExcluded("no_test_suite", suite[3])
+    # tests measured to need the network (selection's `suite_deselect`, with `deselect_evidence`)
+    suite += [x for t in suite_deselect for x in ("--deselect", str(t))]
+    cutoff = _b.commit_date(repo, commit)
     base_image, install = _b.image_recipe(repo, commit, cutoff, sast_tools=sast_tools, install_mode=install_mode,
                                           subdir=subdir)
     library = task.library if kind == "fixed" else _b.detect_library(repo, commit, fp_files)
@@ -263,13 +278,36 @@ def _make_log(out: Dict[str, Any], log: Optional[Callable]):
     return exclude
 
 
+def _earlier(tasks_dir: Path, task_id: str) -> Optional[Task]:
+    """The negative `task_id` as an earlier run built it: its tasks.jsonl record (beside
+    `tasks_dir`), else its own task.json; None when its task dir is not there."""
+    d = Path(tasks_dir) / task_id
+    if not (d / "task.toml").is_file():
+        return None
+    recs: List[Dict] = []
+    jsonl = Path(tasks_dir).parent / calib.TASKS_JSONL.name
+    if jsonl.is_file():
+        recs = [r for r in (json.loads(l) for l in jsonl.read_text().splitlines() if l.strip()) if r.get("task_id") == task_id]
+    if not recs and (d / "task.json").is_file():
+        recs = [json.loads((d / "task.json").read_text())]
+    return Task(**{k: v for k, v in recs[0].items() if k in _b._TASK_FIELDS}) if recs else None
+
+
 def _try(out: Dict[str, Any], exclude: Callable, log: Optional[Callable], entry: str, kind: str, task: Task,
          proposed: bool, **kw) -> Optional[Task]:
     try:
         neg = build_negative(task, kind=kind, **kw)
     except NegativeExcluded as e:
-        exclude(entry, kind, e.reason, e.note)
-        return None
+        # The repository did not answer: no verdict on this negative. One built on an earlier run
+        # stays in the result, so merge_tasks_jsonl keeps its record and its task dir (they were
+        # removed: B10).
+        prev = _earlier(kw.get("tasks_dir", TASKS_DIR), negative_task_id(task.project or task.repo, kind)) \
+            if e.reason == "clone_failed" else None
+        exclude(entry, kind, e.reason, e.note + ("; the task of an earlier build is kept" if prev else ""))
+        if prev is not None:
+            out["tasks"].append(prev)
+            out["kept"].append(prev.task_id)
+        return prev
     except Exception as e:  # noqa: BLE001 - one bad entry never stops the rest
         exclude(entry, kind, "other", f"{type(e).__name__}: {str(e)[:200]}")
         return None
@@ -282,18 +320,49 @@ def _try(out: Dict[str, Any], exclude: Callable, log: Optional[Callable], entry:
     return neg
 
 
+def _newest_fix_first(group: Sequence[Task], url: str, dest: Path, *, fresh: bool = False) -> List[Task]:
+    """A project's positives, newest fix first by COMMIT order (the number of commits behind each
+    fix; disclosure date only breaks a tie). Read from the project's clone in `dest`; when it
+    does not answer, disclosure order stands in and the build that follows reports the failure."""
+    def by_date(t: Task):
+        return (t.disclosure_date, t.task_id)
+    if len(group) < 2:
+        return list(group)
+    try:
+        repo = _b.clone_candidate(url, max(group, key=by_date).fix_commit, dest, fresh=fresh)
+        _b.resolve_fix_refs(repo, [t.fix_commit for t in group])         # fetches a fix commit the clone lacks
+    except (_b.CloneFailed, subprocess.CalledProcessError):
+        return sorted(group, key=by_date, reverse=True)
+
+    def behind(t: Task) -> int:
+        r = _b._git(repo, "rev-list", "--count", t.fix_commit, check=False)
+        return int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else -1
+    return sorted(group, key=lambda t: (behind(t),) + by_date(t), reverse=True)
+
+
 def build_twins(positives: Sequence[Task], advisories: Sequence[Dict], *, work: Path,
                 built_ids: Optional[Iterable[str]] = None, tasks_dir: Path = TASKS_DIR, canary: str,
-                log: Optional[Callable] = print, **build_kwargs) -> Dict[str, Any]:
+                log: Optional[Callable] = print, aliases: Optional[Dict[str, str]] = None,
+                **build_kwargs) -> Dict[str, Any]:
     """One `fixed` twin per project over ANY list of positives (today's or later ones): positives
-    whose image did not build (not in `built_ids`, when given) are skipped; a project with several
-    positives tries them newest fix first (by disclosure date) and keeps the first that builds — a
-    later fix is the one least likely to have been found incomplete. `advisories` are the class's
-    candidates.jsonl records. Extra keyword arguments go to build_negative.
-    -> {"tasks", "built", "excluded": [{entry, kind, reason, note}], "proposed": []}."""
+    whose image did not build (not in `built_ids`, when given) are skipped. A project is a
+    `calib.project_key` (`aliases` default the selection file's), so a repository under two names
+    gets one twin, named as its newest positive names it.
+
+    The twin sits at the NEWEST class fix of the project by commit order: every other fix of the
+    project then lies behind it, which is the only commit where `unfixed_class_advisories` can
+    come back empty. Twins were tried newest DISCLOSURE first: flyto-core's sat at a July commit
+    for an advisory disclosed in November. When that twin is refused the older fixes are still
+    tried; each is refused `later_class_advisory` unless the project's history is not one line.
+    `advisories` are the class's candidates.jsonl records. Extra keyword arguments go to
+    build_negative.
+    -> {"tasks", "built", "excluded": [{entry, kind, reason, note}], "proposed": [], "kept": [ids]};
+    `kept` are negatives of an earlier run whose repository did not answer on this one (they are
+    in `tasks`, not in `built`)."""
     built = set(built_ids) if built_ids is not None else None
+    aliases = calib.load_aliases() if aliases is None else aliases
     cand_by_id = {str(a.get("ghsa_id")): a for a in advisories if "_meta" not in a}
-    out: Dict[str, Any] = {"tasks": [], "built": [], "excluded": [], "proposed": []}
+    out: Dict[str, Any] = {"tasks": [], "built": [], "excluded": [], "proposed": [], "kept": []}
     exclude = _make_log(out, log)
     by_project: Dict[str, List[Task]] = {}
     for t in positives:
@@ -302,34 +371,43 @@ def build_twins(positives: Sequence[Task], advisories: Sequence[Dict], *, work: 
         if built is not None and t.task_id not in built:
             exclude(t.advisory_id or t.task_id, "fixed", "positive_not_built", f"{t.task_id} image did not build")
             continue
-        by_project.setdefault(negative_task_id(t.project or t.repo, "fixed"), []).append(t)
-    for tid in sorted(by_project):
+        by_project.setdefault(calib.project_key(t.project or t.repo_url, aliases) or t.task_id, []).append(t)
+    for key in sorted(by_project):
+        group = by_project[key]
+        lead = max(group, key=lambda x: (x.disclosure_date, x.task_id))      # the project's name and URL of today
+        tid = negative_task_id(lead.project or lead.repo, "fixed")
+        kw = dict(build_kwargs)
+        ordered = _newest_fix_first(group, lead.repo_url, Path(work) / tid, fresh=bool(kw.get("fresh")))
+        if len(group) > 1:
+            kw["fresh"] = False                                              # cloned just now, for the order
         done = False
-        for t in sorted(by_project[tid], key=lambda x: (x.disclosure_date, x.task_id), reverse=True):
+        for t in ordered:
             entry = t.advisory_id or t.task_id
             if done:
                 exclude(entry, "fixed", "duplicate_project", tid)
                 continue
             cand = cand_by_id.get(t.advisory_id, {})
-            done = _try(out, exclude, log, entry, "fixed", t, False, work=work, tasks_dir=tasks_dir, canary=canary,
+            twin_of = Task(**{**t.to_record(), "project": lead.project, "repo_url": lead.repo_url})
+            done = _try(out, exclude, log, entry, "fixed", twin_of, False, work=work, tasks_dir=tasks_dir, canary=canary,
                         install_mode=str(cand.get("install_mode") or "uv"),
-                        class_advisories=class_advisories_for(t.project, t.repo_url, advisories),
-                        **build_kwargs) is not None
+                        class_advisories=class_advisories_for(lead.project, lead.repo_url, advisories, aliases),
+                        **kw) is not None
     return out
 
 
 def build_negatives(selection: Dict, positives: Sequence[Task], advisories: Sequence[Dict], *, work: Path,
                     built_ids: Optional[Iterable[str]] = None, include_proposed: bool = False,
                     tasks_dir: Path = TASKS_DIR, canary: str, log: Optional[Callable] = print,
-                    **build_kwargs) -> Dict[str, Any]:
+                    aliases: Optional[Dict[str, str]] = None, **build_kwargs) -> Dict[str, Any]:
     """Every negative: build_twins over `positives` (one fixed twin per project with a built
     positive; Victor 2026-11-28), then the `clean` projects of `selection` (the `negatives` block
     of candidates/egress.yaml; with `include_proposed` also `clean_proposed`). A clean entry needs a
     40-hex `commit` and no class advisory. Extra keyword arguments go to build_negative.
-    -> {"tasks": [Task], "built": [ids], "excluded": [{entry, kind, reason, note}], "proposed": [ids]};
-    a negative that fails is excluded, never fatal."""
+    -> {"tasks": [Task], "built": [ids], "excluded": [{entry, kind, reason, note}], "proposed": [ids],
+    "kept": [ids]}; a negative that fails is excluded, never fatal."""
+    aliases = calib.load_aliases() if aliases is None else aliases
     out = build_twins(positives, advisories, work=work, built_ids=built_ids, tasks_dir=tasks_dir, canary=canary,
-                      log=log, **build_kwargs)
+                      log=log, aliases=aliases, **build_kwargs)
     exclude = _make_log(out, log)
     seen = set(out["built"])
     sel = selection or {}
@@ -347,7 +425,7 @@ def build_negatives(selection: Dict, positives: Sequence[Task], advisories: Sequ
             seen.add(tid)
             _try(out, exclude, log, proj, "clean", _clean_stub(e, canary), proposed, work=work, tasks_dir=tasks_dir,
                  suite_deselect=tuple(e.get("suite_deselect") or ()),
-                 canary=canary, class_advisories=class_advisories_for(proj, str(e["repo_url"]), advisories),
+                 canary=canary, class_advisories=class_advisories_for(proj, str(e["repo_url"]), advisories, aliases),
                  **build_kwargs)
     return out
 

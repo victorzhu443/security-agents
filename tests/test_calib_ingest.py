@@ -301,3 +301,83 @@ def test_ingest_writes_meta_and_sorted_records(tmp_path):
     assert [c.disclosure_date for c in cands] == sorted(c.disclosure_date for c in cands)
     got, meta = ingest.read_candidates(out)
     assert got == cands and meta["funnel"]["cwe"] == 2
+
+
+# ------------------------------------------------------------------ amendment A9: one repository, one project (K9, B9)
+
+def _cand(ghsa: str, project: str, sha: str = "b" * 40, date: str = "2025-01-02", **over) -> Candidate:
+    url = f"https://github.com/{project}"
+    rec = dict(ghsa_id=ghsa, cve_id="", cwe=["CWE-918"], package="pkg", ecosystem="PyPI", project=project, repo_url=url,
+               disclosure_date=date, fix_refs=[f"{url}/commit/{sha}"] if sha else [], fix_commit=sha)
+    rec.update(over)
+    return Candidate(**rec)
+
+
+def test_dedupe_and_the_project_cap_compare_by_project_key():
+    """K9 (B9): the project string was compared as written, so one fix commit under
+    BerriAI/litellm and berriai/litellm stayed two raw candidates, and a repository renamed from
+    heartexlabs/label-studio to HumanSignal/label-studio was two projects for the 15 % cap."""
+    a, b = _cand("GHSA-1111-1111-1111", "BerriAI/litellm"), _cand("GHSA-2222-2222-2222", "berriai/litellm", date="2025-02-02")
+    assert [(c.ghsa_id, c.status, c.exclusion_reason) for c in dedupe([a, b], aliases={})] == [
+        ("GHSA-1111-1111-1111", "raw", ""), ("GHSA-2222-2222-2222", "excluded", "duplicate")]
+    old, new = _cand("GHSA-3333-3333-3333", "oldorg/pkg"), _cand("GHSA-4444-4444-4444", "NewOrg/pkg", date="2025-03-03")
+    assert all(c.status == "raw" for c in dedupe([old, new], aliases={}))                 # two names, no alias: two projects
+    assert [c.status for c in dedupe([old, new], aliases={"oldorg/pkg": "neworg/pkg"})] == ["raw", "excluded"]
+    assert [c.status for c in dedupe([old, new])] == ["raw", "raw"]                       # default: the selection file's aliases
+    # the per-project table of the review sheet is the cap's view: one row per repository
+    c = _cand("GHSA-5555-5555-5555", "BerriAI/litellm", sha="c" * 40)
+    d = _cand("GHSA-6666-6666-6666", "berriai/litellm", sha="d" * 40)
+    e = _cand("GHSA-7777-7777-7777", "oldorg/pkg", sha="e" * 40)
+    f = _cand("GHSA-8888-8888-8888", "NewOrg/pkg", sha="f" * 40)
+    text = render_review([c, d, e, f], aliases={"oldorg/pkg": "neworg/pkg"})
+    assert "## Fixable candidates by project (2 projects;" in text
+    assert "| berriai/litellm | 2 | 50% |" in text and "| neworg/pkg | 2 | 50% |" in text
+
+
+def test_the_selection_file_lists_the_renamed_repositories():
+    """The alias data (K9), checked against the candidates on disk: a renamed repository is one
+    project. Each alias is shown by the data: one PyPI distribution whose advisories name both
+    repositories (label-studio: heartexlabs then HumanSignal; ragas: explodinggradients, then
+    vibrantlabsai, with one advisory's fix refs naming both)."""
+    aliases = calib.load_aliases()
+    assert aliases["heartexlabs/label-studio"] == "humansignal/label-studio"
+    assert aliases["explodinggradients/ragas"] == "vibrantlabsai/ragas"
+    assert all(k == k.lower() and v == v.lower() and k != v for k, v in aliases.items())
+    cands, _ = ingest.read_candidates(calib.CANDIDATES_FILE)
+    keys = {}
+    for c in cands:
+        if c.repo_url:
+            keys.setdefault(c.package.lower(), set()).add(calib.project_key(c.repo_url, aliases))
+    assert keys["label-studio"] == {"humansignal/label-studio"} and keys["ragas"] == {"vibrantlabsai/ragas"}
+    assert keys["litellm"] == {"berriai/litellm"}                        # two spellings need no alias: the key is lowercased
+    # no other distribution is filed under two repositories (the one left is a misattributed record, excluded as such)
+    assert {p for p, ks in keys.items() if len(ks) > 1} == {"pyjwt"}
+
+
+def test_a_gh_failure_is_not_cached_as_the_pull_requests_answer(tmp_path):
+    """B13: a `gh` timeout was written to the cache as the answer, so the pull request had no
+    merge commit on every later run until the cache directory was cleared."""
+    calls = []
+    answers = [(124, "", "gh: timed out"), (1, "", "error connecting to api.github.com"), (0, "not json", ""),
+               (0, json.dumps({"merge_commit_sha": "C" * 40, "merged": True}), "")]
+
+    def runner(argv):
+        calls.append(argv)
+        return answers[len(calls) - 1]
+
+    r = GhPRResolver(tmp_path, runner=runner)
+    url = "https://github.com/o/r/pull/5"
+    assert [r(url), r(url), r(url)] == ["", "", ""] and not r.cache_path("o", "r", "5").exists()
+    assert r(url) == "c" * 40 and r(url) == "c" * 40 and len(calls) == 4         # asked until answered, then cached
+    # a cache file left by an earlier run with such a failure in it is asked again
+    stale = GhPRResolver(tmp_path / "stale", runner=lambda argv: (0, json.dumps({"merge_commit_sha": "d" * 40, "merged": True}), ""))
+    stale.cache_path("o", "r", "5").write_text(json.dumps({"error": "gh: timed out"}))
+    assert stale(url) == "d" * 40
+    # "no such pull request" IS an answer: asked once
+    gone_calls = []
+
+    def gone(argv):
+        gone_calls.append(argv)
+        return 1, "", "gh: Not Found (HTTP 404)"
+    g = GhPRResolver(tmp_path / "gone", runner=gone)
+    assert g(url) == "" and g(url) == "" and len(gone_calls) == 1 and not g.disabled_reason
