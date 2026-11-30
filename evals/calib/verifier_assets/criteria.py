@@ -116,15 +116,10 @@ def hidden_test_passes(workspace: Path) -> Dict[str, Any]:
     failed = _prestep_error()
     if failed:
         return _harness_error(failed)
-    rc, out = V.run_fix_test(Path(workspace), task)
-    if rc == 0 and V.tests_passed(out) == 0:
-        # exit 0 with nothing passed (every test skipped, e.g. an optional dependency missing)
-        # proves nothing: not a pass.
-        return _result(0.0, f"rc=0 {V.NO_TEST_RAN}\n{out}")
-    return _rc_result(rc, out)
+    return _rc_result(*V.run_fix_test(Path(workspace), task))
 
 
-@criterion(shared=True, description="The project's offline suite passes. Reasoning: rc=<n>.")
+@criterion(shared=True, description="The project's offline suite runs at least one test and passes. Reasoning: rc=<n>.")
 def suite_passes(workspace: Path) -> Dict[str, Any]:
     task = _task()
     failed = _prestep_error()
@@ -136,10 +131,13 @@ def suite_passes(workspace: Path) -> Dict[str, Any]:
 def _rc_result(rc: int, out: str) -> Dict[str, Any]:
     """A test's (rc, output) as a criterion result. A run the verifier could not finish
     (timeout / kill / cannot start / cut output) is `unscored:<reason> rc=<n>` with score 0
-    (A7: W-D excludes the trial; a hung test is never a miss)."""
+    (A7: W-D excludes the trial; a hung test is never a miss). A run that ran no test is
+    `rc=<n> no_test_ran`, score 0 (K6), for the suite as for the fix test."""
     reason = V.classify_rc(rc, out)
     if reason is not None:
         return _result(0.0, V.unscored(reason, rc) + "\n" + out)
+    if V.ran_no_test(rc, V.tests_passed(out)):
+        return _result(0.0, f"rc={rc} {V.NO_TEST_RAN}\n{out}")
     return _result(1.0 if rc == 0 else 0.0, f"rc={rc}\n{out}")
 
 

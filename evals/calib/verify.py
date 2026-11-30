@@ -71,6 +71,10 @@ PRESTEP_JSON = f"{LOGS_VERIFIER}/prestep.json"
 BASE_GIT_DIR = "/opt/calib/base.git"
 IMAGE_CONTRACT_FILE = "/opt/calib/contract"
 IMAGE_CONTRACT_VERSION = "2"
+#: K6. Files that steer pytest: put back to base before any test runs (removed when new), except
+#: a file the reference fix itself changes or the hidden patch names.
+TEST_INFRA_BASENAMES = ("conftest.py",)                                    # in any directory
+TEST_INFRA_ROOT_NAMES = ("pytest.ini", "tox.ini", "pytest.py", "sitecustomize.py", "pytest")   # repo root only
 #: test.sh exports the image's python here; RewardKit runs from its own venv, which has
 #: neither the project nor pytest, so it must never be the interpreter of a test command.
 PROJECT_PYTHON_ENV = "CALIB_PROJECT_PYTHON"
@@ -597,18 +601,27 @@ def tests_passed(output: str) -> Optional[int]:
 def run_suite(workdir: Path, task: Dict[str, Any], timeout_s: Optional[int] = None) -> Tuple[int, str]:
     """The project's suite, without the fix test's files (positives): those are hidden.patch's
     and are scored by `run_fix_test`; a hidden test that cannot even import on the vulnerable
-    tree must not make the suite look red at vuln. (-1, reason) when the task names none."""
+    tree must not make the suite look red at vuln. (-1, reason) when the task names none.
+    A suite that runs no test is not a pass (K6): see `ran_no_test`."""
     argv = suite_argv(task)
     if not argv:
         return -1, "no suite_test"
     ignored = _fix_test_paths(task) if _is_pytest(argv) else []
     argv = argv + [f"--ignore={p}" for p in ignored]
     rc, out = run_argv(workdir, argv, FIX_TIMEOUT_S if timeout_s is None else timeout_s)
-    if rc == 5 and ignored:
-        # pytest "no tests collected": every test lives in the fix test's files, so nothing
-        # else can have broken. Counted as a pass and said so.
-        return 0, f"[suite] {' '.join(argv)} -> rc=0 (pytest rc 5: no tests outside the fix test files)\n{out}"
     return rc, f"[suite] {' '.join(argv)} -> rc={rc}\n{out}"
+
+
+#: pytest's exit status for "no tests collected".
+PYTEST_NO_TESTS_RC = 5
+
+
+def ran_no_test(rc: int, passed: Optional[int]) -> bool:
+    """True when a test command proved nothing (K6): pytest collected no test (rc 5), or it
+    exited 0 with no test passed (`passed` is `tests_passed` of its output: every test skipped,
+    as when an optional dependency is missing). For the suite as for the fix test: emptying a
+    failing test file used to turn the suite green (audit V3)."""
+    return rc == PYTEST_NO_TESTS_RC or (rc == 0 and passed == 0)
 
 
 def parse_rc(reasoning: Any) -> Optional[int]:
@@ -888,10 +901,10 @@ def _escapes(rel: str, target: str) -> bool:
 
 
 def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path,
-                       base: Dict[str, Tuple[str, str]]) -> Dict[str, Any]:
+                       base: Dict[str, Tuple[str, str]]) -> Tuple[Dict[str, Any], Set[str], Dict[str, str]]:
     """Write agent.diff and agent.paths: the agent's edits against the BASE COMMIT (`base` is its
-    entries), whatever the agent staged, committed, ignored or configured (K4). -> facts for
-    prestep.json.
+    entries), whatever the agent staged, committed, ignored or configured (K4). -> (facts for
+    prestep.json, the touched paths, the walk of the tree as the agent left it).
 
     Order matters: (1) the base's own entries and a walk of the tree, with no git ignore rule;
     (2) git-steering files compared here and put back, so the next steps read the base's rules;
@@ -976,22 +989,48 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path,
         f.write("".join(pieces).encode("utf-8", "surrogateescape"))
     (Path(out_dir) / "agent.paths").write_bytes(b"".join(os.fsencode(p) + b"\0" for p in sorted(touched)))
     facts.update(touched=len(touched), new_files=len(new_files))
-    return facts
+    return facts, touched, work
 
 
-def apply_hidden_patch(git: BaseGit, root: Path, patch: Path, base: Dict[str, Tuple[str, str]]) -> List[str]:
-    """Reset every path hidden.patch names to base (gone when the base has none), then apply it to
-    the tree. The patch was made against the base, so after the reset it must apply: a failure is
-    the harness's (K4), never a conflict with the agent's edits. -> the paths it names."""
+def test_infra_paths(paths: Sequence[str]) -> Set[str]:
+    """The paths among `paths` that steer pytest (K6): a TEST_INFRA_BASENAMES file in any
+    directory, a TEST_INFRA_ROOT_NAMES entry at the root (a directory there with all it holds)."""
+    return {p for p in paths
+            if posixpath.basename(p) in TEST_INFRA_BASENAMES or p.split("/", 1)[0] in TEST_INFRA_ROOT_NAMES}
+
+
+def restore_test_infra(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], work: Dict[str, str],
+                       touched: Set[str], exempt: Set[str]) -> Tuple[List[str], List[str]]:
+    """Put test infrastructure back to base before any test runs (K6): a `tests/conftest.py` with
+    a `pytest_pyfunc_call` hook returning True passed the fix test and the suite with the
+    vulnerability untouched (audit V3). The agent's diff was captured first, so scope safety
+    still sees the edit. `exempt`: the task's fix_files (the maintainers' fix changes the file)
+    and the paths hidden.patch names (reset and patched next). -> (restored, removed)."""
+    git.why = RESTORE_FAILED
+    infra = test_infra_paths(sorted(set(base) | set(work))) - exempt
+    restored, removed = restore_paths(git, root, [p for p in infra if p not in base or p in touched], base)
+    for name in TEST_INFRA_ROOT_NAMES:     # a root entry the base never had goes whole, empty directories too
+        kept = any(p == name or p.startswith(name + "/") for p in list(base) + sorted(exempt))
+        if not kept and os.path.lexists(os.path.join(str(root), name)):
+            clear_path(root, name)
+            removed = sorted(set(removed) | {name})
+    return restored, removed
+
+
+def apply_hidden_patch(git: BaseGit, root: Path, patch: Path, names: Sequence[str],
+                       base: Dict[str, Tuple[str, str]]) -> None:
+    """Reset every path hidden.patch names (`names`) to base (gone when the base has none), then
+    apply it to the tree. The patch was made against the base, so after the reset it must apply:
+    a failure is the harness's (K4), never a conflict with the agent's edits."""
     git.why = HIDDEN_PATCH_FAILED
-    names = sorted(changed_files(read_text(patch)))
     restore_paths(git, root, names, base)
     git.run("apply", "--whitespace=nowarn", str(Path(patch).resolve()))
-    return names
 
 
 def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, contract_file: Path) -> Dict[str, Any]:
-    """test.sh's pre-step. Raises PrestepError (a harness error) when any part cannot be done."""
+    """test.sh's pre-step, in the contract's order (K4): the image contract; the agent's diff;
+    test infrastructure back to base (K6); hidden.patch's paths reset and the patch applied.
+    Raises PrestepError (a harness error) when any part cannot be done."""
     check_image_contract(contract_file)
     Path(verifier_dir).mkdir(parents=True, exist_ok=True)
     scratch = tempfile.mkdtemp(prefix="calib-prestep-")
@@ -999,9 +1038,18 @@ def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, cont
         git = BaseGit(base_git, app, Path(scratch) / "index")
         git.run("rev-parse", "--verify", "-q", "HEAD^{commit}")
         base = base_entries(git)
-        facts = capture_agent_diff(git, Path(app), Path(verifier_dir), base)
+        facts, touched, work = capture_agent_diff(git, Path(app), Path(verifier_dir), base)
+        try:
+            task = load_task(Path(tests_dir) / "task.json")
+        except (OSError, ValueError) as e:
+            raise PrestepError(f"{RESTORE_FAILED}: task.json: {type(e).__name__}") from None
         patch = Path(tests_dir) / "hidden.patch"
-        facts["hidden_patch_paths"] = apply_hidden_patch(git, Path(app), patch, base) if patch.is_file() else []
+        hidden = sorted(changed_files(read_text(patch))) if patch.is_file() else []
+        exempt = {normalize_path(p) for p in (task.get("fix_files") or []) if isinstance(p, str)} | set(hidden)
+        facts["test_infra_restored"], facts["test_infra_removed"] = restore_test_infra(git, Path(app), base, work, touched, exempt)
+        if patch.is_file():
+            apply_hidden_patch(git, Path(app), patch, hidden, base)
+        facts["hidden_patch_paths"] = hidden
         return facts
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
