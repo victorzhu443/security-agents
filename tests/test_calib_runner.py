@@ -243,12 +243,15 @@ def test_build_calib_summary_blocks_cis_fpr_bins_passk(tmp_path: Path):
     assert o["n"] == 9 and o["n_unscored"] == 1 and o["unscored_reasons"] == {"missing_rewards": 1}
     assert o["tasks"] == 5 and o["positive_tasks"] == 3 and o["negative_tasks"] == 2
     assert o["positives"] == 5 and o["negatives"] == 4                 # scored trials (cccc's 2nd is unscored)
-    # recall over positives only: aaaa 1,1  bbbb 1,0  cccc 0 -> 3/5
-    assert o["recall"] == 0.6 and o["recall_ci95"] == [round(x, 3) for x in wilson_ci(3, 5)]
+    # recall over positive TASKS (K10): aaaa 1,1 -> 1  bbbb 1,0 -> 0.5  cccc 0 -> 0, mean 0.5, interval over 3 tasks
+    # (it was 3/5 with a Wilson interval over the 5 trials)
+    assert o["recall"] == 0.5 and o["recall_ci95"] == [round(x, 3) for x in wilson_ci(1.5, 3)]
     assert o["recall_stderr"] is not None and o["pass_rate_stderr"] is not None
-    # fpr over negatives: one fp in 4 negative trials
-    assert o["fp"] == 1 and o["fpr"] == 0.25 and len(o["fpr_ci95"]) == 2
-    assert o["passed"] == 6 and o["pass_rate"] == round(6 / 9, 3)
+    # fpr over negative tasks: one fp in neg-z's 2 trials, none in neg-a's
+    assert o["fp"] == 1 and o["fpr"] == 0.25 and o["fpr_ci95"] == [round(x, 3) for x in wilson_ci(0.5, 2)]
+    # 6 trials passed; per task 1, 0.5, 0, 1, 0.5 -> 0.6 (it was 6/9 over trials)
+    assert o["passed"] == 6 and o["pass_rate"] == 0.6 and o["pass_rate_ci95"] == [round(x, 3) for x in wilson_ci(3, 5)]
+    assert o["fix_tasks"] == 3 and s["complete"] is True and s["recall_only"] == []
     assert o["errors"] == 1 and o["hidden_patch_conflicts"] == 0        # G15: the unscored trial; it was always 0
     assert o["no_answer"] == 0 and o["answered"]["n"] == 9 and o["answered"]["recall"] == o["recall"]
     assert set(o["pass_at_k"]) == {"1", "2"} and o["pass_pow_k"]["2"] is not None
@@ -1420,6 +1423,103 @@ def test_no_answer_is_reported_apart_and_every_rate_is_given_twice(tmp_path: Pat
     assert "no answer: 2" in report and "| recall, answered trials |" in report and "| no-answer trials |" in report
     row = next(l for l in report.splitlines() if l.startswith(f"| {ids[2]} | 1 "))
     assert "no_answer:absent" in row and "timeout" in row
+
+
+# ----------------------------------------------------------------- statistics (K10)
+
+def _k_trials(tmp_path: Path, passes: Dict[str, List[bool]], tasks: Dict[str, Task], name: str = "k") -> List[Dict]:
+    """Records of a job in which each task ran len(passes[task]) trials, passed where True."""
+    neg_ok = (0, 0, "", {"rewards": dict(OK_R), "recall_reason": "not-applicable", "fp_reason": "ok"})
+    neg_fp = (0, 0, "", {"rewards": {**OK_R, "reward": 0.0, "fp": 0.0}, "recall_reason": "not-applicable", "fp_reason": "false positive"})
+    one = lambda tid, ok: ((neg_ok if ok else neg_fp) if tasks[tid].is_negative else (_hit() if ok else _miss()))
+    return _agent_job(tmp_path, lambda tid: [one(tid, ok) for ok in passes[tid]], sorted(passes), name=name)
+
+
+def test_intervals_count_tasks_not_trials(tmp_path: Path):
+    """G8: 10 tasks x 5 identical trials, 5 tasks pass. The interval was Wilson on 25/50,
+    [0.366, 0.634], as if the 50 trials were independent; over the 10 tasks it is [0.237, 0.763]."""
+    tasks = {f"P4-ghsa-{i:04d}": _task(f"P4-ghsa-{i:04d}", project=f"org/s{i}") for i in range(10)}
+    recs = _k_trials(tmp_path, {tid: [i < 5] * 5 for i, tid in enumerate(sorted(tasks))}, tasks)
+    o = _sum(recs, tasks, trials=5)["overall"]
+    want = [round(v, 3) for v in wilson_ci(5, 10)]
+    assert o["n"] == 50 and o["pass_rate"] == 0.5 and o["pass_rate_ci95"] == want == [0.237, 0.763]
+    assert o["recall_ci95"] == want and o["fix_ci95"] == want and o["answered"]["pass_rate_ci95"] == want
+    assert o["pass_rate_stderr"] == pytest.approx(0.1667, abs=1e-4)
+    # the rate is the mean of the per-task rates, so it sits inside its own interval when trials are uneven
+    neg = {f"P4-neg-{c}": _task(f"P4-neg-{c}", negative=True, project=f"org/n{c}") for c in "ab"}
+    recs = _k_trials(tmp_path, {"P4-neg-a": [False], "P4-neg-b": [True, True, True]}, neg, name="uneven")
+    o = _sum(recs, neg, trials=3)["overall"]
+    assert (o["fp"], o["negatives"], o["fpr"]) == (1, 4, 0.5) and o["fpr_ci95"] == [round(v, 3) for v in wilson_ci(1, 2)]
+
+
+def test_pass_pow_k_in_the_summary_is_the_all_k_estimator(tmp_path: Path):
+    """G7: 4 tasks x 3 trials, each passing 2 of 3. No task passed all 3 trials, yet the summary
+    said pass^3 = 0.296 (and pass^2 = 0.444 where 1/3 of the pairs are all-pass)."""
+    tasks = {f"P4-ghsa-{i:04d}": _task(f"P4-ghsa-{i:04d}", project=f"org/q{i}") for i in range(4)}
+    recs = _k_trials(tmp_path, {tid: [True, True, False] for tid in tasks}, tasks)
+    s = _sum(recs, tasks, trials=3)
+    assert s["overall"]["pass_pow_k"] == {"1": 0.667, "2": 0.333, "3": 0.0}
+    assert s["overall"]["pass_at_k"] == {"1": 0.667, "2": 1.0, "3": 1.0}
+    assert "C(c, k) / C(n, k)" in s["_reading"]["pass_at_k/pass_pow_k"]
+
+
+def test_fix_rate_is_over_positives_that_are_not_recall_only(tmp_path: Path):
+    """V11, K16: fix was averaged over every trial, negatives included, so an agent that did
+    nothing scored fix 0.42 on the real tasks (a negative's suite passes untouched). A recall-only
+    task's hidden test cannot run without the reference fix's own files: it is no measure of fix."""
+    ids = ["P4-ghsa-aaaa", "P4-ghsa-bbbb", "P4-neg-a-fixed", "P4-neg-z-clean"]
+    idle_neg = (0, 0, "", {"rewards": {**OK_R, "claim_fidelity": 0.0, "reward": 0.0}, "recall_reason": "not-applicable", "fp_reason": "ok"})
+    recs = _agent_job(tmp_path, lambda tid: idle_neg if "neg" in tid else _miss(), ids)
+    o = _sum(recs)["overall"]
+    assert o["fix"] == 0.0 and o["fix_tasks"] == 2 and o["fix_ci95"] == [round(v, 3) for v in wilson_ci(0, 2)]
+    # aaaa is recall-only: found, and its fix score (0: the hidden test cannot collect) says nothing
+    found = (2, 0, "", {"rewards": {**OK_R, "fix": 0.0, "reward": 0.0}, "recall_reason": "hit: pkg/f.py:10"})
+    recs = _agent_job(tmp_path, lambda tid: {"P4-ghsa-aaaa": found, "P4-ghsa-bbbb": _hit()}.get(tid, idle_neg), ids, name="ro")
+    plain, ro = _sum(recs), _sum(recs, recall_only=["P4-ghsa-aaaa"])
+    assert plain["overall"]["fix"] == 0.5 and plain["overall"]["fix_tasks"] == 2
+    assert ro["overall"]["fix"] == 1.0 and ro["overall"]["fix_tasks"] == 1 and ro["overall"]["recall"] == 1.0
+    assert ro["recall_only"] == ["P4-ghsa-aaaa"] and {t["task_id"]: t["recall_only"] for t in ro["tasks"]}["P4-ghsa-aaaa"] is True
+    by = lambda s: {t["task_id"]: t["passed"] for t in s["tasks"]}
+    assert by(plain)["P4-ghsa-aaaa"] is False and by(ro)["P4-ghsa-aaaa"] is True      # passed without the unmeasurable score
+    assert R.trial_outcome(recs[0], TASKS["P4-ghsa-aaaa"], recall_only=True)["scores"]["fix"] is None
+
+
+def test_a_partial_harbor_job_is_an_incomplete_run(tmp_path: Path, capsys):
+    """G9: 5 tasks planned, Harbor killed (rc 137) after 2. The run was summarised as complete over
+    the 2, the command exited 0 and latest-calib.json pointed at it."""
+    train = ["P4-ghsa-aaaa", "P4-ghsa-bbbb", "P4-neg-a-fixed"]
+
+    def harbor(done, rc):
+        def fake(argv, **kw):
+            inner, _ = _harbor027(lambda tid, leg: _hit())
+            inner(argv[:argv.index("-e")] + [a for tid in done for a in ("-i", tid)])
+            return type("P", (), {"returncode": rc})()
+        return fake
+
+    logs: List[str] = []
+    s = _run(tmp_path, dry_run=False, trials=1, runner=harbor(train[:2], 137), log=logs.append)
+    assert s["complete"] is False and s["incomplete"] == {"harbor_rc": 137, "planned_trials": 3, "records": 2,
+                                                          "tasks_short": {"P4-neg-a-fixed": 0}}
+    assert any("INCOMPLETE" in l for l in logs) and "INCOMPLETE RUN" in (Path(s["run_dir"]) / "report.md").read_text()
+    assert json.loads((Path(s["run_dir"]) / "summary.json").read_text())["complete"] is False
+    assert not (tmp_path / "res" / "latest-calib.json").exists()       # the card and the gate read this pointer
+    assert s["budget"]["per_trial_cap_usd"] == round(5.0 / 3, 6)       # the planned cap, not budget / tasks that returned
+    # every record back but a non-zero exit: still not a complete run
+    s = _run(tmp_path, dry_run=False, trials=1, runner=harbor(train, 1), log=None)
+    assert s["complete"] is False and s["incomplete"]["tasks_short"] == {} and s["incomplete"]["harbor_rc"] == 1
+    s = _run(tmp_path, dry_run=False, trials=1, runner=harbor(train, 0), log=None)
+    assert s["complete"] is True and s["incomplete"] is None and (tmp_path / "res" / "latest-calib.json").is_file()
+    # the command's exit code says so
+    import evals.calib.runner as mod
+    for done, rc, want in ((train[:2], 137, 1), (train, 0, 0)):
+        real = mod.run_calib
+        try:
+            mod.run_calib = lambda **kw: real(**{**kw, "runner": harbor(done, rc), "tasks_path": _tasks_file(tmp_path),
+                                                 "tasks_dir": _run_dirs(tmp_path), "log": None})
+            assert cli(["calib-run", "--model", "m", "--budget-usd", "1", "--out", str(tmp_path / "res"),
+                        "--validity", str(_validity(tmp_path, {tid: "" for tid in TASKS}))]) == want
+        finally:
+            mod.run_calib = real
 
 
 # ----------------------------------------------------------------- evidence, reuse, re-judge
