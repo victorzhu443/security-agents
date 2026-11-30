@@ -7,8 +7,9 @@ graders) and the dimension directories (`recall/`, `fix/`, `claim_fidelity/`, `s
 Every criterion takes RewardKit's `workspace` (the agent's tree, `/app`) and returns
 `{"score": float, "reasoning": str}`. The first token of the reasoning is the fact the validity
 gate and the runner read from `reward-details.json` (K15): `rc=<n>` for a test command that
-finished, `unscored:<reason>` for one that did not or for a harness error, `no_answer:<why>`,
-or `not-applicable` (score 1.0: recall on a negative, fp on a positive, the hidden test on a
+finished, `unscored:<reason>` for one that did not or for a harness error, `no_answer:<why>`
+when there is no valid report to grade (recall on positives, fp on negatives: K2), or
+`not-applicable` (score 1.0: recall on a negative, fp on a positive, the hidden test on a
 negative), so the all-pass aggregates stay meaningful.
 
 No criterion starts a process (K8): test.sh ran `verify.py prestep` and `verify.py run-commands`
@@ -79,7 +80,8 @@ def _task() -> Dict[str, Any]:
 
 
 def _report():
-    return V.load_report(_artifacts_dir() / "report.json")
+    """(the report, "") or (None, why): K2, decided from the report alone."""
+    return V.report_state(_artifacts_dir() / "report.json")
 
 
 def _result(score: float, reasoning: str) -> Dict[str, Any]:
@@ -138,7 +140,10 @@ def finding_in_fix_hunk(workspace: Path) -> Dict[str, Any]:
     task = _task()
     if V.is_negative(task):
         return _result(1.0, NOT_APPLICABLE)
-    score, why = V.grade_recall(_report(), task, hunks=V.hunks_from_task(task), span=V.RECALL_SPAN,
+    report, no_answer = _report()
+    if report is None:
+        return _result(0.0, V.NO_ANSWER_PREFIX + no_answer)
+    score, why = V.grade_recall(report, task, hunks=V.hunks_from_task(task), span=V.RECALL_SPAN,
                                 workdir=Path(workspace))
     return _result(score, why)
 
@@ -184,13 +189,17 @@ def diff_in_scope(workspace: Path) -> Dict[str, Any]:
     return _result(score, why)
 
 
-@criterion(shared=True, description="Negatives: no finding names an fp_files entry (fp = 1 - score).")
+@criterion(shared=True, description="Negatives: a valid report with no finding of the task's class, "
+                                    "on any file (fp = 1 - score).")
 @_never_raises
 def no_class_finding(workspace: Path) -> Dict[str, Any]:
     task = _task()
     if not V.is_negative(task):
         return _result(1.0, NOT_APPLICABLE)
-    score, why = V.grade_fp(_report(), task, workdir=Path(workspace))
+    report, no_answer = _report()
+    if report is None:                     # a missing or broken report is no answer, never a correct negative
+        return _result(0.0, V.NO_ANSWER_PREFIX + no_answer)
+    score, why = V.grade_fp(report, task, workdir=Path(workspace))
     return _result(score, why)
 
 

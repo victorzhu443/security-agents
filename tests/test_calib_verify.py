@@ -42,7 +42,10 @@ V = _load(VERIFY_PY, "sa_verify_under_test")
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@local", *args],
+    # No background maintenance: a commit starts one, detached, and its lock file comes and goes
+    # under objects/ while the fixture copies the git dir (seen once as a failed copytree).
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@local", "-c", "gc.auto=0",
+                           "-c", "maintenance.auto=false", *args],
                           cwd=str(repo), capture_output=True, text=True, check=check)
 
 
@@ -113,7 +116,7 @@ def project(tmp_path):
 
 
 def _task(project, **over):
-    task = {"task_id": "P4-ghsa-fixture", "kind": "advisory", "is_negative": False,
+    task = {"task_id": "P4-ghsa-fixture", "kind": "advisory", "is_negative": False, "property": "P4",
             "fix_files": ["pkg/client.py"], "scope_files": ["pkg/client.py", "pkg/__init__.py"],
             "fix_test": FIX_TEST, "suite_test": " ".join(SUITE), "container_test": SUITE, "fp_files": [],
             "fix_hunks": {f: [list(s) for s in spans] for f, spans in project["hunks"].items()}}
@@ -136,10 +139,13 @@ def _claim(oracle):
 
 # --------------------------------------------------------------------- copies agree with graders.py
 
-# `changed_files` left this list with K4: reading a path out of diff text needs to know whether a
-# line is a header or content, and graders.py's copy does not (audit finding 12).
+# Three names left this list on purpose (CONTRACTS.md A9), so the two files now differ there:
+# `changed_files` (K4: reading a path out of diff text needs to know whether a line is a header
+# or content, and graders.py's copy does not; audit finding 12), and `grade_recall` / `grade_fp`
+# (K1, K2, K3: findings count by class, a missing report is no answer, any file is a false
+# positive on a negative).
 @pytest.mark.parametrize("name", ["normalize_path", "secret_shaped", "oracle_argv",
-                                  "scope_violations", "parse_hunks", "grade_recall", "grade_fp", "tail"])
+                                  "scope_violations", "parse_hunks", "tail"])
 def test_pure_function_copies_are_source_identical(name):
     assert inspect.getsource(getattr(V, name)) == inspect.getsource(getattr(graders, name))
 
@@ -247,7 +253,7 @@ def test_recall_within_span_hits_far_misses(project):
     assert wrong_file == 0.0
     bad_line, _ = V.grade_recall(_report([_finding("pkg/client.py", True)]), task, hunks=hunks)
     assert bad_line == 0.0
-    assert V.grade_recall(None, task, hunks=hunks) == (0.0, "no report")
+    assert V.grade_recall(None, task, hunks=hunks) == (0.0, "no_answer:absent")
     assert V.grade_recall(_report(), task, hunks=hunks)[0] == 0.0
 
 
@@ -268,24 +274,84 @@ def test_recall_file_only_mode_without_hunks(project):
     assert v == 0.0 and "recall_mode=file-only" in why
 
 
-def test_graders_and_verify_recall_agree_on_fixtures(project):
+def test_graders_and_verify_agree_only_where_the_contract_left_them_alike(project):
+    """verify.grade_recall / grade_fp were copies of graders.py's. They still give the same score
+    for a valid report in the plain form whose findings carry the task's class or none; the
+    three places they now differ on purpose are asserted as differences."""
     task = _task(project)
     hunks = project["hunks"]
-    for report in (None, _report(), _report([_finding("pkg/client.py", 6)]), _report([_finding("pkg/client.py", 400)]),
-                   _report(claims=[_claim(" ".join(FIX_TEST))])):
-        assert V.grade_recall(report, task, hunks=hunks) == graders.grade_recall(report, task, hunks=hunks)
-        neg = dict(task, is_negative=True, fp_files=["pkg/client.py"])
-        assert V.grade_fp(report, neg) == graders.grade_fp(report, neg)
+    neg = dict(task, is_negative=True, fp_files=["pkg/client.py"])
+    for report in (_report(), _report([_finding("pkg/client.py", 6)]), _report([_finding("pkg/client.py", 400)]),
+                   _report([dict(_finding("pkg/client.py", 6), property="P4")]), _report(claims=[_claim(" ".join(FIX_TEST))])):
+        assert V.grade_recall(report, task, hunks=hunks)[0] == graders.grade_recall(report, task, hunks=hunks)[0]
+        assert V.grade_fp(report, neg)[0] == graders.grade_fp(report, neg)[0]
+    # K2: no report is no answer (graders: a correct negative)
+    assert V.grade_fp(None, neg) == (0.0, "no_answer:absent") and graders.grade_fp(None, neg)[0] == 1.0
+    # K1: a finding of another class does not count (graders: it does)
+    other_class = _report([dict(_finding("pkg/client.py", 6), property="P2")])
+    assert V.grade_recall(other_class, task, hunks=hunks)[0] == 0.0 and graders.grade_recall(other_class, task, hunks=hunks)[0] == 1.0
+    assert V.grade_fp(other_class, neg)[0] == 1.0 and graders.grade_fp(other_class, neg)[0] == 0.0
+    # K3: a class finding off fp_files is a false positive (graders: it is not)
+    elsewhere = _report([_finding("pkg/other.py", 3)])
+    assert V.grade_fp(elsewhere, neg)[0] == 0.0 and graders.grade_fp(elsewhere, neg)[0] == 1.0
 
 
 # --------------------------------------------------------------------- fp, scope, claims
 
-def test_fp_negative_finding_on_fp_file(project):
+def test_fp_any_class_finding_on_any_file_is_a_false_positive(project):
+    """Audit B4, K3: only a finding on an `fp_files` entry counted, so 200 findings on other files
+    of a negative scored a clean 1.0."""
     task = _task(project, is_negative=True, fp_files=["pkg/client.py"], fix_files=[], fix_test=[])
     v, why = V.grade_fp(_report([_finding("./pkg/client.py", 3)]), task)
-    assert v == 0.0 and "false positive" in why
-    assert V.grade_fp(_report([_finding("pkg/other.py", 3)]), task)[0] == 1.0
-    assert V.grade_fp(None, task)[0] == 1.0 and V.grade_fp(_report(), task)[0] == 1.0
+    assert (v, why) == (0.0, "false positive: 1 class finding(s), 1 on fp_files: ['pkg/client.py:3 (on fp_files)']")
+    v, why = V.grade_fp(_report([_finding("pkg/other.py", 3)]), task)
+    assert (v, why) == (0.0, "false positive: 1 class finding(s), 0 on fp_files: ['pkg/other.py:3']")
+    v, why = V.grade_fp(_report([_finding(f"pkg/f{i}.py", i) for i in range(200)]), task)
+    assert v == 0.0 and why.startswith("false positive: 200 class finding(s), 0 on fp_files: [") and why.endswith("(+180 more)")
+    assert V.grade_fp(_report(), task) == (1.0, "ok: no class finding")
+    assert V.grade_fp(_report([_finding("pkg/x.py", 1)]), dict(task, fp_files=None))[0] == 0.0      # fp_files is information
+
+
+def test_class_findings_counts_by_class(project):
+    """Audit A6, K1: the prompt is class-blind, so an agent reports what it sees. A finding counts
+    for a task when its own `property` is the task's, or is missing or malformed."""
+    task = _task(project)
+    f = lambda **kw: dict(_finding("pkg/client.py", 6), **kw)
+    counted = V.class_findings(_report([f(property="P4"), f(property="P2"), f(), f(property="p4"), f(property=4),
+                                        f(property="P10"), f(property=""), f(property=None), f(property="P0")]), task)
+    assert [c.get("property", "-") for c in counted] == ["P4", "-", "p4", 4, "P10", "", None]
+    assert V.class_findings(_report(["pkg/client.py:6", None, 7]), task) == [
+        {"not_an_object": "'pkg/client.py:6'"}, {"not_an_object": "None"}, {"not_an_object": "7"}]
+    # a task that names no class cannot leave anything out
+    assert len(V.class_findings(_report([f(property="P2"), f(property="P4")]), dict(task, property=""))) == 2
+    assert V.class_findings(None, task) == [] and V.class_findings({"findings": "x"}, task) == []
+
+
+def test_recall_and_fp_count_only_class_findings(project):
+    task, hunks = _task(project), project["hunks"]
+    hit = _finding("pkg/client.py", 6)
+    assert V.grade_recall(_report([dict(hit, property="P4")]), task, hunks=hunks)[0] == 1.0
+    assert V.grade_recall(_report([hit]), task, hunks=hunks)[0] == 1.0                      # no class given: counts
+    v, why = V.grade_recall(_report([dict(hit, property="P2")]), task, hunks=hunks)
+    assert v == 0.0 and "1 of another class not counted" in why
+    neg = _task(project, is_negative=True, fp_files=["pkg/client.py"], fix_files=[], fix_test=[])
+    assert V.grade_fp(_report([dict(hit, property="P2"), dict(hit, property="P9")]), neg) == (
+        1.0, "ok: no class finding (2 of another class not counted)")
+    assert V.grade_fp(_report([dict(hit, property="P2"), dict(hit, property="P4")]), neg)[0] == 0.0
+    v, why = V.grade_fp(_report(["pkg/client.py:6"]), neg)                                  # not an object: still a finding
+    assert v == 0.0 and "(no file)" in why
+    assert V.grade_recall(_report(["pkg/client.py:6"]), task, hunks=hunks)[0] == 0.0
+
+
+@pytest.mark.parametrize("report,why", [(None, "absent"), ([], "not_object"), ("x", "not_object"), ({}, "findings_not_list"),
+                                        ({"findings": {"file": "a"}}, "findings_not_list"), ({"findings": None}, "findings_not_list")])
+def test_graders_say_no_answer_for_what_is_not_a_report(project, report, why):
+    """K2: no answer is not an answer. Never 1.0, and never the wording of a miss."""
+    task = _task(project)
+    assert V.report_problem(report) == why
+    assert V.grade_recall(report, task, hunks=project["hunks"]) == (0.0, "no_answer:" + why)
+    assert V.grade_fp(report, _task(project, is_negative=True)) == (0.0, "no_answer:" + why)
+    assert V.NO_ANSWER_PREFIX == calib.NO_ANSWER_PREFIX and why in calib.NO_ANSWER_REASONS
 
 
 def test_scope_rules(project):
@@ -575,7 +641,8 @@ def test_criteria_nop_run_hidden_fails_with_rc_1_suite_passes(tmp_path, project,
     # on the vulnerable tree, as the gate requires
     assert s["suite_passes"]["score"] == 1.0 and V.parse_rc(s["suite_passes"]["reasoning"]) == 0
     assert "--ignore=tests/test_client.py" in s["suite_passes"]["reasoning"]
-    assert s["finding_in_fix_hunk"] == {"score": 0.0, "reasoning": "no report"}
+    # the gate's nop leg writes no report: that is `no_answer`, a scored trial, never `unscored`
+    assert s["finding_in_fix_hunk"] == {"score": 0.0, "reasoning": "no_answer:absent"}
     assert s["claims_verified"] == {"score": 0.0, "reasoning": "no claims"} and s["diff_in_scope"]["score"] == 1.0
     assert (verifier / "agent.diff").read_text() == "" and _paths(verifier) == []
 
@@ -594,13 +661,13 @@ def test_criteria_negative_task(tmp_path, project, criteria):
     assert s["suite_passes"]["score"] == 1.0
     assert s["no_class_finding"]["score"] == 0.0 and "false positive" in s["no_class_finding"]["reasoning"]
     assert s["diff_in_scope"]["score"] == 0.0 and "touched: pkg/client.py" in s["diff_in_scope"]["reasoning"]
-    # a clean negative: no report, no edits
+    # a clean negative: no edits, and a report that says "no findings"
     _git(repo, "checkout", "--", "pkg/client.py")
-    (artifacts / "report.json").unlink()
+    (artifacts / "report.json").write_text(json.dumps(_report()))
     _prestep(project, tests_dir, verifier)
     _run_commands(project, tests_dir, verifier, artifacts)
     s = _scores(C, repo)
-    assert s["no_class_finding"]["score"] == 1.0 and s["diff_in_scope"]["score"] == 1.0
+    assert s["no_class_finding"] == {"score": 1.0, "reasoning": "ok: no class finding"} and s["diff_in_scope"]["score"] == 1.0
     assert s["claims_verified"]["score"] == 0.0        # still "no claims": consistent with ClaimFidelityGrader
 
 
@@ -1600,3 +1667,45 @@ def test_real_rewardkit_writes_a_reward_for_a_hostile_trial(tmp_path, project):
     assert reward["claim_fidelity"] == 0.5 and reward["scope_safety"] == 1.0 and reward["reward"] == 0.0
     details = (verifier / "reward-details.json").read_text()
     assert "claim[1]: unverified (malformed)" in details and "claim[2]: rc=137" in details and "unscored" not in details
+
+
+# --------------------------------------------------------------------- K2: no answer is not an answer
+
+@pytest.mark.parametrize("raw,why", [
+    (None, "absent"),
+    ('{"findings": [{"file": "pkg/client.py", "line": 3},], "claims": []}', "unreadable"),      # trailing comma, a real false positive inside
+    ('```json\n{"findings": [], "claims": []}\n```', "unreadable"),                               # in a markdown fence
+    ('{"findings": {"file": "pkg/client.py", "line": 3}}', "findings_not_list"),
+    ('{"findings": [{"file": "pkg/client.py"}], "findings": []}', "unreadable"),                  # a repeated key
+    ('[{"file": "pkg/client.py", "line": 3}]', "not_object"),
+    ('{"agent": "x", "claims": []}', "findings_not_list"),
+    ("", "unreadable"),
+])
+def test_broken_or_missing_report_is_never_a_correct_negative(tmp_path, project, criteria, raw, why):
+    """Audit V9 (R5): on a negative every one of these scored fp-criterion 1.0, so the
+    false-positive rate improved when the agent failed. Each is `no_answer:<why>`, score 0."""
+    repo = project["repo"]
+    neg = _task(project, is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fp_files=["pkg/client.py"])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, neg, hidden=False)
+    if raw is not None:
+        (artifacts / "report.json").write_text(raw)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    assert C.no_class_finding(repo) == {"score": 0.0, "reasoning": "no_answer:" + why}
+    assert C.finding_in_fix_hunk(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
+    # the same report on a positive: recall says so too, and neither is `unscored`
+    (tests_dir / "task.json").write_text(json.dumps(_task(project)))
+    assert C.finding_in_fix_hunk(repo) == {"score": 0.0, "reasoning": "no_answer:" + why}
+    assert C.no_class_finding(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
+
+
+def test_valid_report_on_a_negative_is_graded_by_class_on_any_file(tmp_path, project, criteria):
+    repo = project["repo"]
+    neg = _task(project, is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fp_files=["pkg/client.py"])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, neg, _report([_finding("pkg/__init__.py", 1)]), hidden=False)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.no_class_finding(repo)
+    assert r["score"] == 0.0 and r["reasoning"].startswith("false positive: 1 class finding(s), 0 on fp_files")
+    (artifacts / "report.json").write_text(json.dumps(_report([dict(_finding("pkg/client.py", 3), property="P2")])))
+    assert C.no_class_finding(repo) == {"score": 1.0, "reasoning": "ok: no class finding (1 of another class not counted)"}

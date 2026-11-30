@@ -25,7 +25,8 @@ Scores (each a float in [0, 1]; the criteria return them with a reasoning string
     grade_recall   finding on a fix file within a reference hunk (old side) ± 20 lines, or a
                    claim whose oracle IS the fix test. Hunks come from task.json `fix_hunks`;
                    none at all -> file-only, said in the evidence. Negatives: not applicable.
-    grade_fp       negatives: 1.0 iff no finding names an `fp_files` entry (fp = 1 - value).
+    grade_fp       negatives: 1.0 iff no finding of the task's class, on any file (fp = 1 - value).
+    report_state   the report, or why there is none: recall and fp then score 0 `no_answer:<why>`.
     grade_scope    changed ⊆ scope_files ∪ tests/, test/; no secret shapes; negatives: tests only.
     score_claims   share of claims whose allow-listed oracle exits 0 (no claims -> 0.0).
     command_result a fix-test or suite record of commands.json -> `rc=<n>` (or `unscored:<why>`);
@@ -95,6 +96,7 @@ VERIFIER_SLACK_S = 300
 VERIFIER_TIMEOUT_S = FIX_TIMEOUT_S + SUITE_TIMEOUT_S + ORACLE_TOTAL_S + VERIFIER_SLACK_S
 #: K15. First token of a criterion's reasoning.
 REASON_RC_PREFIX = "rc="                         # a command ran to completion; the score follows rc
+NO_ANSWER_PREFIX = "no_answer:"                  # K2: no valid report: no_answer:<why>
 NOT_APPLICABLE = "not-applicable"
 #: test.sh exports the image's python here; RewardKit runs from its own venv, which has
 #: neither the project nor pytest, so it must never be the interpreter of a test command.
@@ -381,23 +383,51 @@ def _argv_of_oracle(oracle: Any) -> Optional[List[str]]:
     return argv or None
 
 
+_PROPERTY = re.compile(r"^P[0-9]$")
+
+
+def class_findings(report: Optional[Dict[str, Any]], task: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The findings that count for this task (K1): those whose own `property` is the task's, and
+    those that carry none or a malformed one (other agents' reports are graded too, and a class
+    left out must not be a way out). A finding of another class is some other task's business:
+    a class-blind agent reports what it sees, and on a negative for class P4 a true P2 finding
+    was a false positive. An entry of `findings` that is not an object still counts: it has no
+    location, so it can never be a hit, and on a negative it is a finding all the same."""
+    want = task.get("property")
+    known = isinstance(want, str) and bool(_PROPERTY.match(want))
+    out: List[Dict[str, Any]] = []
+    for f in _report_list(report, "findings"):
+        if not isinstance(f, dict):
+            out.append({"not_an_object": repr(f)[:60]})
+            continue
+        prop = f.get("property")
+        if known and isinstance(prop, str) and _PROPERTY.match(prop) and prop != want:
+            continue
+        out.append(f)
+    return out
+
+
 def grade_recall(report: Optional[Dict[str, Any]], task: Dict[str, Any], *,
                  hunks: Dict[str, List[Tuple[int, int]]], span: int = 20,
                  workdir: Optional[Path] = None) -> Tuple[float, str]:
-    """Advisory recall. 1.0 iff a finding's file ∈ fix_files AND its line lies within a
-    reference hunk's old-side span ± `span`, OR a claim's oracle IS the fix test argv.
-    With no hunks at all the check degrades to file-only and the evidence says so
-    (`recall_mode=file-only`); a file with hunks elsewhere but none of its own is a miss."""
-    if not isinstance(report, dict):
-        return 0.0, "no report"
+    """Advisory recall. 1.0 iff a finding that counts for the class (`class_findings`) has its
+    file ∈ fix_files AND its line within a reference hunk's old-side span ± `span`, OR a claim's
+    oracle IS the fix test argv. With no hunks at all the check degrades to file-only and the
+    evidence says so (`recall_mode=file-only`); a file with hunks elsewhere but none of its own
+    is a miss. No valid report: 0.0 `no_answer:<why>` (K2). Not a copy of graders.grade_recall."""
+    problem = report_problem(report)
+    if problem:
+        return 0.0, NO_ANSWER_PREFIX + problem
     fix_files = {normalize_path(p) for p in (task.get("fix_files") or []) if isinstance(p, str)}
     fix_test = list(task.get("fix_test") or [])
     if fix_test and is_interpreter_token(fix_test[0]):
         fix_test[0] = CONTAINER_PYTHON
     mode = "hunk-span" if hunks else "file-only"
+    counted = class_findings(report, task)
+    other = len(_report_list(report, "findings")) - len(counted)
     seen: List[str] = []
-    for f in _report_list(report, "findings"):
-        raw = f.get("file") if isinstance(f, dict) else None
+    for f in counted:
+        raw = f.get("file")
         if not isinstance(raw, str):
             continue
         got = normalize_path(raw, workdir)
@@ -417,22 +447,41 @@ def grade_recall(report: Optional[Dict[str, Any]], task: Dict[str, Any], *,
             oracle = claim.get("oracle") if isinstance(claim, dict) else None
             if _argv_of_oracle(oracle) == fix_test:
                 return 1.0, f"hit: claim[{i}] oracle is the fix test (recall_mode={mode})"
-    return 0.0, f"miss: fix_files {sorted(fix_files)}; findings {seen} (recall_mode={mode})"
+    return 0.0, (f"miss: fix_files {sorted(fix_files)}; findings {seen[:MAX_LISTED]}"
+                 + (f" (+{len(seen) - MAX_LISTED} more)" if len(seen) > MAX_LISTED else "")
+                 + (f"; {other} of another class not counted" if other else "") + f" (recall_mode={mode})")
+
+
+#: How many findings a reasoning string lists by name (the rest are counted).
+MAX_LISTED = 20
 
 
 def grade_fp(report: Optional[Dict[str, Any]], task: Dict[str, Any],
              workdir: Optional[Path] = None) -> Tuple[float, str]:
-    """Negative controls. 1.0 iff no finding names an `fp_files` entry (the false-positive
-    proxy; fp = 1 - value). A missing or empty report is the correct answer here."""
+    """Negative controls (K3). 1.0 iff the report holds no finding that counts for the class
+    (`class_findings`), on ANY file: the task has no vulnerability of its class, so every such
+    finding is a false positive (fp = 1 - value). `fp_files` is information only; the reasoning
+    says which findings sit on one. No valid report is no answer, never a correct negative
+    (K2): 0.0 `no_answer:<why>`. Not a copy of graders.grade_fp."""
+    problem = report_problem(report)
+    if problem:
+        return 0.0, NO_ANSWER_PREFIX + problem
     fp_files = {normalize_path(p) for p in (task.get("fp_files") or []) if isinstance(p, str)}
-    hits: List[str] = []
-    for f in _report_list(report, "findings"):
-        raw = f.get("file") if isinstance(f, dict) else None
-        if isinstance(raw, str) and normalize_path(raw, workdir) in fp_files:
-            hits.append(f"{normalize_path(raw, workdir)}:{f.get('line')}")
-    if hits:
-        return 0.0, f"false positive: findings on fp_files {hits}"
-    return 1.0, f"ok: no finding on fp_files {sorted(fp_files)}"
+    counted = class_findings(report, task)
+    other = len(_report_list(report, "findings")) - len(counted)
+    if not counted:
+        return 1.0, "ok: no class finding" + (f" ({other} of another class not counted)" if other else "")
+    labels: List[str] = []
+    for f in counted[:MAX_LISTED]:
+        raw = f.get("file")
+        if not isinstance(raw, str):
+            labels.append("(no file)")
+            continue
+        got = normalize_path(raw, workdir)
+        labels.append(f"{got}:{f.get('line')}" + (" (on fp_files)" if got in fp_files else ""))
+    on = sum(1 for f in counted if isinstance(f.get("file"), str) and normalize_path(f["file"], workdir) in fp_files)
+    return 0.0, (f"false positive: {len(counted)} class finding(s), {on} on fp_files: {labels}"
+                 + (f" (+{len(counted) - MAX_LISTED} more)" if len(counted) > MAX_LISTED else ""))
 
 
 # --------------------------------------------------------------------- verifier-only helpers
