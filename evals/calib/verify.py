@@ -1,13 +1,17 @@
-"""Pure graders of one advisory (calib) task, for the Harbor RewardKit verifier (W-C).
+"""Pure graders of one advisory (calib) task, and the two steps test.sh runs before RewardKit
+scores them (W-Verify; evals/calib/CONTRACTS.md, amendment A9).
 
 STDLIB ONLY. W-B's `build_task` copies this file into every task's `tests/`, next to the
 RewardKit criteria template from `evals/calib/verifier_assets/`; `tests/criteria.py` loads it
 by path and calls the functions below. Inside the verifier container nothing of `evals` is
-importable, so the helpers shared with `evals/agent/graders.py` are COPIED verbatim from it
-(`tests/test_calib_verify.py` pins every copy to its source with `inspect.getsource`). Edit
-graders.py first, then this file.
+importable, so the helpers still shared with `evals/agent/graders.py` (`normalize_path`,
+`secret_shaped`, `oracle_argv`, `scope_violations`, `tail`) are COPIED verbatim from it and
+`tests/test_calib_verify.py` pins each copy to its source with `inspect.getsource`: edit
+graders.py first, then this file. `changed_files`, `grade_recall` and `grade_fp` are this
+file's own since A9. The A9 constants below carry the names and values of the A9 block of
+`evals/calib/__init__.py`.
 
-What the verifier sees (evals/calib/CONTRACTS.md "The Harbor task directory", amendment A1):
+What the verifier sees:
 
     /app                          the agent's tree: Harbor empties /app and uploads the agent's copy,
                                   so everything in it, `/app/.git` included, is the agent's
@@ -44,8 +48,9 @@ The criteria start no process: they read that file.
 """
 from __future__ import annotations
 
-import json
 import collections
+import difflib
+import json
 import os
 import posixpath
 import re
@@ -69,6 +74,8 @@ LOGS_VERIFIER = "/logs/verifier"
 LOGS_ARTIFACTS = "/logs/artifacts"
 REPORT_ARTIFACT = f"{LOGS_ARTIFACTS}/report.json"
 AGENT_DIFF_FILE = f"{LOGS_VERIFIER}/agent.diff"
+#: Not written any more (K4): hidden.patch lands on files reset to base, so it cannot conflict
+#: with the agent's edits. The name stays because evals.calib still exports it.
 HIDDEN_CONFLICT_MARKER = f"{LOGS_VERIFIER}/hidden_patch_conflict"
 #: Written when the pre-step itself failed: a harness error, never the agent's. First word: why.
 VERIFIER_ERROR_MARKER = f"{LOGS_VERIFIER}/verifier_error"
@@ -807,6 +814,8 @@ def run_command(workdir: Path, argv: Sequence[str], timeout_s: float) -> Dict[st
     except subprocess.TimeoutExpired:
         proc.kill()
     reader.join(5)                          # a process that left the group may still hold the pipe: do not wait for it
+    if not reader.is_alive() and proc.stdout is not None:
+        proc.stdout.close()
     text = capture.text()
     rec.update(rc=rc, seconds=round(time.monotonic() - began, 3), passed=tests_passed(text),
                output=output_excerpt(text) + (f"\n[stopped after {timeout_s:g}s]" if rec["timed_out"] else ""))
@@ -1187,7 +1196,6 @@ def synth_diff(rel: str, old: Optional[bytes], new: Optional[bytes], *, mode: st
     """A unified diff of one path written here, not by git: for new files (git would need them in
     an index, and an agent-named path can make `git add` fail) and for the git-steering files
     (compared before git is allowed to read them). `cut`: `new` is only the start of the file."""
-    import difflib
     a, b = c_quote("a/" + rel), c_quote("b/" + rel)
     head = [f"diff --git {a} {b}"]
     if old is None:
@@ -1241,6 +1249,8 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path,
     steering = sorted(p for p in set(base) | set(work) if posixpath.basename(p) in GIT_STEERING_BASENAMES)
     changed_steering: List[str] = []
     for p in steering:
+        if p in base and base[p][0] == "160000":       # a submodule of that name: nothing to read
+            continue
         old = git.run("cat-file", "blob", base[p][1]) if p in base else None
         new = _read_work(root, p, work.get(p), MAX_NEW_FILE_BYTES)
         if old is not None and work.get(p) == "file" and old.replace(b"\r\n", b"\n") == (new or b"").replace(b"\r\n", b"\n"):

@@ -184,8 +184,11 @@ def diff_in_scope(workspace: Path) -> Dict[str, Any]:
     failed = _prestep_error()
     if failed:
         return _harness_error(failed)
+    paths = V.read_paths(_verifier_dir() / "agent.paths")
+    if paths is None:                      # no list and no marker: the pre-step never ran. Not "no edits".
+        return _harness_error("no agent.paths: the pre-step did not run")
     diff = V.read_text(_verifier_dir() / "agent.diff", V.MAX_DIFF_BYTES)
-    score, why = V.grade_scope(diff, task, workdir=Path(workspace), paths=V.read_paths(_verifier_dir() / "agent.paths"))
+    score, why = V.grade_scope(diff, task, workdir=Path(workspace), paths=paths)
     return _result(score, why)
 
 

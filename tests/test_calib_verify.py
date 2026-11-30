@@ -883,6 +883,8 @@ def test_new_file_with_an_awkward_name_is_seen(tmp_path, project, criteria, name
     assert failed == "" and paths == ["pkg/" + name]
     assert r["score"] == 0.0 and r["reasoning"].startswith("touched: pkg/")
     assert V.changed_files(diff) == {"pkg/" + name}                # and the diff text itself still parses to the name
+    facts = json.loads((tmp_path / "logs" / "verifier" / "prestep.json").read_text())
+    assert "check_ignore_failed" not in facts and facts["new_files"] == 1      # git took the name as a name
     assert all(not ln.startswith("line.py") for ln in diff.splitlines())
 
 
@@ -939,6 +941,7 @@ def test_agent_tree_states_cannot_make_the_prestep_fail(tmp_path, project, crite
     r, paths, diff, failed = _scope_after(tmp_path, project, criteria, mutate)
     assert failed == "" and paths == expect
     assert r["score"] == 1.0 and not V.is_unscored(r["reasoning"])
+    assert "check_ignore_failed" not in json.loads((tmp_path / "logs" / "verifier" / "prestep.json").read_text())
 
 
 def test_untouched_tree_gives_an_empty_diff_whatever_the_copy_did(tmp_path, project, criteria):
@@ -1498,6 +1501,10 @@ def test_run_commands_failure_is_reported_not_raised(tmp_path, project, criteria
         assert getattr(C, name)(project["repo"])["reasoning"].startswith("unscored:verifier_error run-commands: ValueError"), name
     (verifier / "commands.json").unlink()
     assert C.suite_passes(project["repo"])["reasoning"].startswith("unscored:verifier_error no commands.json")
+    # the same for the scope criterion: no path list and no marker is a pre-step that never ran, not "no edits"
+    assert C.diff_in_scope(project["repo"])["score"] == 1.0
+    (verifier / "agent.paths").unlink()
+    assert C.diff_in_scope(project["repo"]) == {"score": 0.0, "reasoning": "unscored:verifier_error no agent.paths: the pre-step did not run"}
 
 
 def test_skipped_tests_are_read_from_all_the_output(tmp_path, project, criteria):
