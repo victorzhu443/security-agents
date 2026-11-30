@@ -4,8 +4,10 @@
                            intervals at 0/n or n/n, unlike the normal approximation)
     pass_at_k(n, c, k)     P(at least one of k samples passes), estimated without bias
                            from n samples of which c passed (Chen et al. 2021, Codex)
-    pass_pow_k(p, k)       P(all k samples pass) = p**k — τ-bench's pass^k, the
-                           consistency metric: how reliably, not how often
+    pass_pow_k(p, k)       P(all k samples pass) = p**k: the plug-in form of pass^k, for a
+                           known per-trial pass probability p
+    pass_all_k(n, c, k)    τ-bench's pass^k estimated from n samples of which c passed,
+                           C(c, k) / C(n, k) — the consistency metric: how reliably, not how often
 
 Paired comparisons (evals/calib, Phase 1: two runs on the SAME tasks; the task is the
 unit, k trials of one task are correlated and collapse to one per-task value first):
@@ -63,6 +65,20 @@ def pass_pow_k(p: float, k: int) -> float:
     if not 0.0 <= p <= 1.0 or k < 1:
         raise ValueError(f"need 0 <= p <= 1 and k >= 1, got p={p} k={k}")
     return p ** k
+
+
+def pass_all_k(n: int, c: int, k: int) -> float:
+    """τ-bench pass^k from n samples with c passes: C(c, k) / C(n, k), the share of the k-subsets
+    of the n samples in which every sample passed (unbiased for the all-k probability, as
+    `pass_at_k` is for the at-least-one probability).
+
+    The plug-in `pass_pow_k(c / n, k)` overstates it: a task that passed 2 of 3 trials gives
+    (2/3)**3 = 0.296 for "all 3 pass", where no draw of 3 from those trials is all-pass (0.0)."""
+    if n < 1 or not 0 <= c <= n or k < 1:
+        raise ValueError(f"need n >= 1, 0 <= c <= n and k >= 1, got n={n} c={c} k={k}")
+    if k > n:
+        raise ValueError(f"k={k} exceeds n={n} samples")
+    return math.comb(c, k) / math.comb(n, k)
 
 
 def fmt_ci(value: float, ci: Tuple[float, float]) -> str:

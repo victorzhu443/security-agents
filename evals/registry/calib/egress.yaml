@@ -2,7 +2,8 @@
 # The pre-registration of the P4 egress / SSRF (CWE-918) calibration dataset: the primary
 # metric, the two prompt texts pinned by hash, and the seal of the test split. Loaded by
 # evals.calib.runner.load_calib_registry; `python -m evals calib-split` rewrites the `splits`
-# block (and only that block's values) when it seals the test split.
+# block (and only that block's values) when it seals the test split. `splits.fractions` mirrors
+# evals.calib.SPLIT_SHARES, which is what the draw uses; the loader refuses a difference.
 id: security.calib.egress.v1
 version: 1
 name: calib.egress

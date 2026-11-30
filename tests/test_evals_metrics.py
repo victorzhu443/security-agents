@@ -71,3 +71,25 @@ def test_pass_pow_k_is_consistency_not_coverage():
 
 def test_fmt_ci_shape():
     assert fmt_ci(0.9615, (0.8700, 0.9949)) == "0.96 [0.87, 0.99]"
+
+
+def test_pass_all_k_is_the_all_k_estimator_not_the_plug_in():
+    """G7: p**k with p = c/n says a task that passed 2 of 3 trials passes "all 3" 0.296 of the
+    time. tau-bench's pass^k is C(c, k) / C(n, k): the share of k-subsets of the n trials in which
+    every trial passed."""
+    from itertools import combinations
+    from evals.metrics import pass_all_k
+    assert pass_all_k(3, 2, 3) == 0.0 and pass_all_k(3, 2, 2) == pytest.approx(1 / 3) and pass_all_k(3, 2, 1) == pytest.approx(2 / 3)
+    assert pass_all_k(3, 3, 3) == 1.0 and pass_all_k(5, 0, 1) == 0.0 and pass_all_k(1, 1, 1) == 1.0
+    for n in range(1, 7):                                           # brute force over every subset
+        for c in range(n + 1):
+            trials = [True] * c + [False] * (n - c)
+            for k in range(1, n + 1):
+                subsets = list(combinations(trials, k))
+                assert pass_all_k(n, c, k) == pytest.approx(sum(all(s) for s in subsets) / len(subsets)), (n, c, k)
+    # never above the plug-in for a full set of trials, and equal at k = 1
+    assert pass_all_k(3, 2, 3) < pass_pow_k(2 / 3, 3) and pass_all_k(4, 3, 1) == pass_pow_k(3 / 4, 1)
+    for bad in ((3, 4, 1), (3, 2, 0), (3, 2, 4), (0, 0, 1)):
+        with pytest.raises(ValueError):
+            pass_all_k(*bad)
+    assert pass_pow_k(0.5, 2) == 0.25                                # the old function keeps its meaning for its callers

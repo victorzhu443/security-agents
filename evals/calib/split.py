@@ -1,51 +1,58 @@
 """Splits, seal and contamination bins for the calibration tasks (Phase 1, W-D).
 
-    stratum(task)                 "sub_scenario|library" — the stratification key
-    assign(tasks, seed=...)       task_id -> train | validation | test; grouped by `project`
-                                  (a project never straddles splits), stratified, seeded
+    stratum(task)                 "sub_scenario|library" — the key the balance is reported by
+    assign(tasks, seed=...)       task_id -> train | validation | test: one draw per project
+                                  (`calib.split_of(calib.project_key(repo_url, aliases), seed)`)
+    balance(tasks, assignment)    {stratum: {split: tasks}} — reported, never enforced
     check_balance(tasks)          warnings: a project above 15 % of the positives (A3 cap)
-    dir_hash(task_dir)            "sa-dirtree-sha256-v1" content hash of one Harbor task dir
-    seal_hash(pairs)              the registry's `splits.test_hash` over (task_id, dir_hash)
+    derive(tasks, seed=...)       the tasks with `split`, `anchor` and `contamination` filled in
+    content_hash(task_dir)        sha256 over the four files that are a task's content (SEAL_FILES)
+    seal_for(tasks_dir, ids)      the registry's `splits.test_hash` (the seal)
+    dir_hash(task_dir)            "sa-dirtree-sha256-v1" hash of a whole task dir (manifest digests)
     write_splits(...)             splits/<split>/<task_id> relative symlinks + <split>.dataset.toml
-    manifest_toml(...)            the Harbor-shaped dataset manifest (a sealed record, not what
+    manifest_toml(...)            the Harbor-shaped dataset manifest (a record, not what
                                   `harbor run -p` reads — see CONTRACTS.md "Harbor facts")
     check_seal(registry, ...)     recompute test_hash and compare with the registry entry
     load_cutoffs() / contamination_bin(...)   pre | post | unknown at month granularity
 
-Why the splits are directories of symlinks: `harbor run -p <dir>` treats every valid task
-subdirectory of <dir> as the dataset (a `dataset.toml` given to `-p` is a *package* manifest
-resolved through a registry, not a list of local paths). `splits/<split>/` is therefore what
-`harbor run` reads, and `<split>.dataset.toml` is the publishable record of the same set with
-our own digest algorithm (`[metadata] digest_algorithm`), so nobody mistakes it for a Hub digest.
+Assignment (CONTRACTS.md A9, K9): every task of a project gets `split_of(project key, seed)`,
+a draw against `calib.SPLIT_SHARES` that depends on nothing but the key and the seed. Adding or
+dropping a task therefore moves no other task. The earlier algorithm shuffled the sorted group
+list and filled the largest deficit: on the real 52 tasks, dropping one train task moved up to
+35 others, 31 of them across the test boundary, so any change to the task list broke the seal.
+What the draw gives up is balance: with about 30 projects the split sizes and the strata are as
+uneven as chance makes them, and `balance` reports that instead of hiding it.
 
-Assignment algorithm (deterministic from `seed`):
-  1. group tasks by `project` (a task without one is its own group); a group's stratum is the
-     most common stratum of its positive tasks (ties: lexicographic), or "negative|<stratum>"
-     when it holds negatives only, so negatives are spread over the splits the same way;
-  2. shuffle the sorted group keys with `random.Random(seed)`;
-  3. for each group in that order, pick the split with the largest remaining deficit
-     (target - assigned, in tasks) summed over the stratum and the whole set; ties in SPLITS
-     order. The global term keeps the fractions within one project of the targets; the stratum
-     term keeps every stratum represented in every split where its size allows.
+`split`, `anchor` and `contamination` are not stored (K17): tasks.jsonl is the build's file, and
+`derive` computes the three from the registry's seed and anchor list and the cutoffs file
+whenever tasks are read.
+
+`splits/<split>/` (symlinks) and `<split>.dataset.toml` are the published record of an
+assignment, with our own digest algorithm (`[metadata] digest_algorithm`) so nobody mistakes a
+digest for a Hub digest. `calib-run` does not read them: it names its tasks to Harbor itself.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
-import random
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
 from ..agent.types import SPLITS, Task
-from . import CLASS_DIR, CLASS_NAME, CUTOFFS_FILE, REPO, SPLITS_DIR, TASK_ORG, TASKS_DIR
+from . import (CLASS_DIR, CLASS_NAME, CUTOFFS_FILE, REPO, SPLIT_SHARES, SPLITS_DIR, TASK_ORG, TASKS_DIR, load_aliases,
+               project_key, split_of)
 
 DIGEST_ALGORITHM = "sa-dirtree-sha256-v1"
-DEFAULT_FRACTIONS: Tuple[float, float, float] = (0.5, 0.2, 0.3)
+#: The files that are a task's content, relative to its dir (K9). The seal covers these and the
+#: task ids, nothing else: the ten vendored verifier files are the same in every task dir, and a
+#: verifier fix must not break the seal of a test set nobody touched.
+SEAL_FILES = ("environment/Dockerfile", "solution/reference.patch", "tests/hidden.patch", "task.json")
 #: A3: co-selection caps any project at this share of the positives; `assign` warns past it.
 PROJECT_CAP = 0.15
 _MONTH_RE = re.compile(r"^(\d{4})-(\d{2})")
@@ -57,25 +64,28 @@ def stratum(task: Task) -> str:
     return f"{task.sub_scenario}|{task.library}"
 
 
-def _group_key(task: Task) -> str:
-    return task.project or task.task_id
+def shares() -> List[float]:
+    """`calib.SPLIT_SHARES` in SPLITS order (train, validation, test): the registry's
+    `splits.fractions`, kept in step with the constant the draw really uses."""
+    by = dict(SPLIT_SHARES)
+    return [float(by[s]) for s in SPLITS]
 
 
-def _group_stratum(tasks: Sequence[Task]) -> str:
-    positives = [t for t in tasks if not t.is_negative]
-    pool = positives or list(tasks)
-    counts = Counter(stratum(t) for t in pool)
-    best = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
-    return best if positives else f"negative|{best}"
+def group_key(task: Task, aliases: Optional[Mapping[str, str]] = None) -> str:
+    """The project a task belongs to (K9): `calib.project_key` of its repository URL, so one
+    repository under two names (a renamed organisation) is one project."""
+    return project_key(task.repo_url, load_aliases() if aliases is None else aliases)
 
 
-def check_balance(tasks: Sequence[Task], *, cap: float = PROJECT_CAP) -> List[str]:
+def check_balance(tasks: Sequence[Task], *, cap: float = PROJECT_CAP,
+                  aliases: Optional[Mapping[str, str]] = None) -> List[str]:
     """Warnings for projects holding more than `cap` of the positive tasks (A3 monoculture
     cap). Returns sentences; empty when balanced."""
     positives = [t for t in tasks if not t.is_negative]
     if not positives:
         return []
-    counts = Counter(_group_key(t) for t in positives)
+    aliases = load_aliases() if aliases is None else aliases
+    counts = Counter(group_key(t, aliases) for t in positives)
     out = []
     for proj, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
         share = n / len(positives)
@@ -85,45 +95,38 @@ def check_balance(tasks: Sequence[Task], *, cap: float = PROJECT_CAP) -> List[st
     return out
 
 
-def assign(tasks: Sequence[Task], *, seed: int,
-           fractions: Tuple[float, float, float] = DEFAULT_FRACTIONS) -> Dict[str, str]:
-    """task_id -> split. See the module docstring for the algorithm."""
-    if len(fractions) != len(SPLITS) or abs(sum(fractions) - 1.0) > 1e-9 or min(fractions) < 0:
-        raise ValueError(f"fractions must be {len(SPLITS)} non-negative numbers summing to 1, got {fractions}")
+def assign(tasks: Sequence[Task], *, seed: int, aliases: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """task_id -> split (K9): `split_of(project key, seed)` for every task, positives and
+    negatives alike. No shuffle and no quota, so the split of a task depends on its project and
+    the seed only. `aliases` None reads the selection file's `aliases:` block."""
     ids = [t.task_id for t in tasks]
     if len(set(ids)) != len(ids):
         raise ValueError("duplicate task ids")
-    groups: Dict[str, List[Task]] = defaultdict(list)
+    aliases = load_aliases() if aliases is None else aliases
+    return {t.task_id: split_of(group_key(t, aliases), int(seed)) for t in tasks}
+
+
+def balance(tasks: Sequence[Task], assignment: Mapping[str, str]) -> Dict[str, Dict[str, int]]:
+    """{stratum: {split: tasks}} for an assignment. Reported by `calib-split` and the card; the
+    draw does not balance strata, so an empty cell is a fact to read, not an error."""
+    out: Dict[str, Dict[str, int]] = {}
     for t in tasks:
-        groups[_group_key(t)].append(t)
-    if not groups:
-        return {}
-    group_stratum = {g: _group_stratum(ts) for g, ts in groups.items()}
-    stratum_total: Dict[str, int] = Counter()
-    for g, ts in groups.items():
-        stratum_total[group_stratum[g]] += len(ts)
-    total = len(tasks)
-    assigned_global: Dict[str, int] = {s: 0 for s in SPLITS}
-    assigned_stratum: Dict[str, Dict[str, int]] = {st: {s: 0 for s in SPLITS} for st in stratum_total}
+        row = out.setdefault(stratum(t), {s: 0 for s in SPLITS})
+        if assignment.get(t.task_id) in row:
+            row[assignment[t.task_id]] += 1
+    return dict(sorted(out.items()))
 
-    order = sorted(groups)
-    random.Random(seed).shuffle(order)
 
-    out: Dict[str, str] = {}
-    for g in order:
-        w = len(groups[g])
-        st = group_stratum[g]
-        best, best_score = None, None
-        for s, f in zip(SPLITS, fractions):
-            deficit = (f * total - assigned_global[s]) + (f * stratum_total[st] - assigned_stratum[st][s])
-            if best_score is None or deficit > best_score + 1e-12:
-                best, best_score = s, deficit
-        assert best is not None
-        assigned_global[best] += w
-        assigned_stratum[st][best] += w
-        for t in groups[g]:
-            out[t.task_id] = best
-    return out
+def derive(tasks: Sequence[Task], *, seed: int, aliases: Optional[Mapping[str, str]] = None,
+           anchor: Iterable[str] = (), cutoffs: Optional[Mapping[str, str]] = None) -> List[Task]:
+    """The tasks with `split`, `anchor` and `contamination` computed (K17), whatever the file
+    stored for them: the split from the seed, the anchor flag from the registry's list, the
+    contamination bin per model from the cutoffs."""
+    assignment = assign(tasks, seed=seed, aliases=aliases)
+    anchor, cutoffs = set(anchor), dict(cutoffs or {})
+    return [dataclasses.replace(t, split=assignment[t.task_id], anchor=t.task_id in anchor,
+                                contamination={m: contamination_bin(t.disclosure_date, m, cutoffs) for m in sorted(cutoffs)})
+            for t in tasks]
 
 
 def counts(tasks: Sequence[Task], assignment: Dict[str, str]) -> Dict[str, int]:
@@ -165,10 +168,30 @@ def dir_hash(task_dir: Path) -> str:
     return hashlib.sha256("".join(lines).encode()).hexdigest()
 
 
+def content_hash(task_dir: Path) -> str:
+    """sha256 over the lines "relpath\\0sha256(bytes)\\n" of SEAL_FILES, in that order. A file the
+    task does not have (a negative carries no hidden patch) is the line "relpath\\0absent\\n", so
+    adding it later is a change."""
+    task_dir = Path(task_dir)
+    if not task_dir.is_dir():
+        raise FileNotFoundError(f"task dir {task_dir} does not exist")
+    lines = []
+    for rel in SEAL_FILES:
+        p = task_dir / rel
+        lines.append(f"{rel}\0{_sha256_file(p) if p.is_file() else 'absent'}\n")
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
 def seal_hash(test_tasks: Sequence[Tuple[str, str]]) -> str:
-    """sha256 over the sorted lines "task_id:dir_hash\\n" — the registry's `splits.test_hash`."""
+    """sha256 over the sorted lines "task_id:hash\\n" of (task id, content hash) pairs."""
     lines = sorted(f"{tid}:{h}\n" for tid, h in test_tasks)
     return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def seal_for(tasks_dir: Path, test_ids: Iterable[str]) -> str:
+    """The registry's `splits.test_hash` (K9): the sorted test task ids and, per task, the bytes
+    of its four content files. Raises FileNotFoundError for a test task with no dir."""
+    return seal_hash([(tid, content_hash(Path(tasks_dir) / tid)) for tid in sorted(set(test_ids))])
 
 
 # ----------------------------------------------------------------- manifests and symlinks
@@ -261,28 +284,24 @@ def _registry_path(value: str) -> Path:
 def check_seal(registry: Dict, tasks_dir: Path = TASKS_DIR,
                assignment: Optional[Dict[str, str]] = None) -> Tuple[bool, str]:
     """Recompute `splits.test_hash` over the current test task dirs and compare. The test ids
-    come from `assignment` when given, else from the `split` field of the registry's tasks.jsonl.
-    -> (ok, message)."""
+    come from `assignment` when given, else from the draw (the registry's seed) over the
+    registry's tasks.jsonl; never from a `split` field stored in that file. -> (ok, message)."""
     want = str((registry.get("splits") or {}).get("test_hash") or "")
-    if assignment is not None:
-        test_ids = sorted(tid for tid, s in assignment.items() if s == "test")
-    else:
+    if assignment is None:
         tasks_file = _registry_path(str(registry.get("tasks") or ""))
         if not tasks_file.is_file():
             return False, f"cannot check the seal: {tasks_file} does not exist"
-        test_ids = sorted(t.task_id for t in load_tasks_jsonl(tasks_file) if t.split == "test")
+        assignment = assign(load_tasks_jsonl(tasks_file), seed=int((registry.get("splits") or {}).get("seed") or 0))
+    test_ids = sorted(tid for tid, s in assignment.items() if s == "test")
     if not want:
         return False, f"the test split is not sealed yet (test_hash empty; {len(test_ids)} test task(s))"
-    pairs = []
     for tid in test_ids:
-        d = Path(tasks_dir) / tid
-        if not d.is_dir():
-            return False, f"seal broken: test task dir {d} is missing"
-        pairs.append((tid, dir_hash(d)))
-    got = seal_hash(pairs)
+        if not (Path(tasks_dir) / tid).is_dir():
+            return False, f"seal broken: test task dir {Path(tasks_dir) / tid} is missing"
+    got = seal_for(tasks_dir, test_ids)
     if got != want:
-        return False, f"seal broken: test_hash {want[:12]}… recorded, {got[:12]}… recomputed over {len(pairs)} task(s)"
-    return True, f"seal intact: {want[:12]}… over {len(pairs)} test task(s)"
+        return False, f"seal broken: test_hash {want[:12]}… recorded, {got[:12]}… recomputed over {len(test_ids)} task(s)"
+    return True, f"seal intact: {want[:12]}… over {len(test_ids)} test task(s)"
 
 
 # ----------------------------------------------------------------- contamination

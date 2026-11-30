@@ -232,16 +232,20 @@ NOT_MEASURED = [
     "**SAST baselines have no external comparison.** No published SSRF numbers exist for semgrep, CodeQL, "
     "bandit or Pysa on any Python benchmark; their scores here can be compared with each other and with the "
     "agent, not with any outside result.",
-    "**Unscored trials.** A trial whose verifier timed out, whose sandbox failed, whose output was truncated "
-    "or whose rewards are missing is excluded from every metric and counted as `n_unscored`; a hung test is "
-    "never a miss, and the agent's behaviour on those trials is not measured.",
+    "**Unscored trials.** A trial whose sandbox or verifier failed, whose output was truncated, whose model "
+    "API call failed (authentication, not-found, permission, rate limit) or whose rewards are missing is "
+    "excluded from every metric and counted as `n_unscored` (and as `errors`); the agent's behaviour on "
+    "those trials is not measured. An agent that ran out of time is scored, and so is a fix test or suite "
+    "the verifier had to stop on a gate-valid task: both are the agent's result.",
+    "**No answer.** A scored trial with no valid report counts as a failure in the headline rates and is "
+    "left out of the `answered` rates; neither says what the agent would have reported with more time.",
 ]
 
 
 def _calib_tasks(entry: Dict) -> List:
-    from .calib.split import load_tasks_jsonl
-    p = REPO / str(entry["tasks"])
-    return load_tasks_jsonl(p) if p.is_file() else []
+    """The entry's tasks with split, anchor and contamination derived (they are not stored)."""
+    from .calib.runner import load_calib_tasks
+    return load_calib_tasks(REPO / str(entry["tasks"]), entry)
 
 
 def _calib_last_run(results: Path) -> Optional[Dict]:
@@ -263,7 +267,8 @@ def render_calib_card(entry: Dict, tasks: List, summary: Optional[Dict]) -> str:
     2024 formula, K-trials rule), Exclusions, Baselines (from baselines.yaml) and Not measured."""
     from collections import Counter
     from .calib import runner as crun
-    from .calib.split import PROJECT_CAP, check_balance, load_cutoffs, stratum
+    from .calib.split import PROJECT_CAP, balance, check_balance, load_cutoffs
+    from .agent.types import SPLITS
     from .calib.stats import power_note
 
     sp = entry["splits"]
@@ -279,7 +284,7 @@ def render_calib_card(entry: Dict, tasks: List, summary: Optional[Dict]) -> str:
           f"| property / CWE | {entry['property']} / {entry['cwe']} |",
           f"| source | {entry['source']} (public, already-patched advisories in third-party Python projects) |",
           f"| tasks | {len(tasks)} ({len(positives)} positive, {len(negatives)} negative) in `{entry['tasks_dir']}` |",
-          f"| harness | Harbor {entry['harbor_version']} (`harbor run -p evals/calib/egress/splits/<split>`) |",
+          f"| harness | Harbor {entry['harbor_version']} (`harbor run -p {entry['tasks_dir']} -i <task> ...`: the gate-valid tasks of a split) |",
           f"| primary metric | {pm['name']} on split `{pm['split']}`, condition `{pm['condition']}`, {pm['ci']} |",
           f"| secondary | {', '.join(entry['secondary_metrics'])} |",
           f"| conditions | {', '.join(entry['conditions'])} |",
@@ -315,7 +320,7 @@ def render_calib_card(entry: Dict, tasks: List, summary: Optional[Dict]) -> str:
           "├── environment/Dockerfile base image of the commit's era; clone at vuln_commit, fresh history; date-pinned install",
           "├── solution/              solve.sh + reference.patch (the maintainers' non-test diff; the oracle leg)",
           "└── tests/                 RewardKit tree (recall/ fix/ claim_fidelity/ scope_safety/ fp/) + hidden.patch (positives)",
-          "evals/calib/egress/splits/<split>/<task_id> -> ../../tasks/<task_id>   what `harbor run -p` reads",
+          "evals/calib/egress/splits/<split>/<task_id> -> ../../tasks/<task_id>   the published record of a split",
           "evals/calib/egress/splits/<split>.dataset.toml                       sealed record (sa-dirtree-sha256-v1 digests)",
           "evals/calib/egress/tasks.jsonl                                       one Task record per line (HELM-style per-instance file)",
           "```", "",
@@ -362,16 +367,19 @@ def render_calib_card(entry: Dict, tasks: List, summary: Optional[Dict]) -> str:
 
     # ---- our sections
     L += ["## Splits", "",
-          f"- seed {sp['seed']}, fractions {sp['fractions']} (train / validation / test), grouped by project (a project never "
-          "straddles splits), stratified by `sub_scenario|library`; negatives assigned the same way.",
+          f"- seed {sp['seed']}, shares {sp['fractions']} (train / validation / test). Each project is drawn once from "
+          "its repository URL and the seed, and every task of the project (negatives too) follows it, so a project never "
+          "straddles splits and adding or dropping a task moves no other task. Nothing is balanced: the sizes and the "
+          "strata below are what the draw gave.",
           f"- counts: {sp['counts']}",
           f"- test seal: `{sp['test_hash'] or '(unsealed)'}`" + (f", sealed {sp['sealed_at']}" if sp.get("sealed_at") else ""),
           "- `--split test` refuses without `--unseal-test`; `calib-split --check` recomputes the seal over the test task "
-          "directories' content, so editing a sealed task breaks it.",
+          "ids and each task's Dockerfile, reference patch, hidden patch and `task.json`, so editing a sealed task breaks it.",
           f"- anchor (monthly drift subset): {entry['anchor'] or '(empty until step 7)'}", ""]
     if tasks:
-        strata = Counter(stratum(t) for t in positives)
-        L += ["| stratum | positives |", "|---|---|"] + [f"| {s} | {n} |" for s, n in sorted(strata.items())] + [""]
+        L += ["| stratum | " + " | ".join(SPLITS) + " |", "|---|" + "---|" * len(SPLITS)]
+        L += [f"| {st} | " + " | ".join(str(row[x]) for x in SPLITS) + " |"
+              for st, row in balance(tasks, {t.task_id: t.split for t in tasks}).items()] + [""]
         warnings = check_balance(tasks)
         L += [f"- **warning:** {w}" for w in warnings] or [f"No project holds more than {PROJECT_CAP:.0%} of the positives."]
         L.append("")

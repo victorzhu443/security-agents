@@ -6,15 +6,22 @@ results into the Layer-6 summary / report, and owns the splits, seal and compari
     python -m evals calib-validate [--dry-run]             nop + oracle jobs over tasks/ (the validity gate)
     python -m evals calib-split [--seed N] [--check] [--unseal-test]
     python -m evals calib-run --model ID --trials K --budget-usd N --condition class-blind|class-aware
-                              --split train|validation|test [--ablation no_verifier] [--anchor]
+                              --split train|validation|test [--validity latest|RUN_DIR]
+                              [--allow-incomplete-validity] [--ablation no_verifier] [--anchor]
                               [--baseline NAME] [--env docker|modal|daytona] [--unseal-test] [--dry-run]
     python -m evals calib-compare A B                      paired bootstrap + McNemar on two runs
 
 Refusals (exit 2, nothing written, nothing spent): `calib-run` without `--model` (unless the
 baseline is a control or a SAST tool, which call no model) or without a positive
 `--budget-usd`; `--split test` without `--unseal-test`; a disabled baseline without
-`--allow-disabled`; `--anchor` when the registry's anchor list is empty. `--dry-run` prints the
-exact `harbor run` argv and writes nothing. Harbor is invoked as a subprocess — this module never
+`--allow-disabled`; `--anchor` when the registry's anchor list is empty; no validity source, an
+unfinished one, or a task of the split the gate has no verdict for (`load_validity`). `--dry-run`
+prints the exact `harbor run` argv and writes nothing.
+
+Only gate-valid tasks run (K9): `calib-run` reads a gate run's validity.json (`--validity`, by
+default the run `latest-calib-validate.json` points at), leaves out every task quarantined there,
+and names the rest to Harbor with `-i`. The split of a task is derived from its project and the
+registry's seed (`load_calib_tasks`), never read from tasks.jsonl or from the splits/ dirs. Harbor is invoked as a subprocess — this module never
 imports `harbor`, so the unit tests run without it, without docker and without a key.
 
 Spending: Harbor itself caps nothing. Our agent receives `--ak budget_usd=<per-trial cap>`
@@ -56,16 +63,19 @@ import tomllib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
 from ..agent.types import SCORE_NAMES, SPLITS, Task, ValidityResult
-from ..metrics import fmt_ci, fpr, pass_at_k, pass_pow_k, wilson_ci
+from ..metrics import fmt_ci, pass_all_k, pass_at_k, wilson_ci
 from ..registry import canary as registry_canary
 from ..run import RESULTS, git_sha, make_run_id, toolkit_version
-from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, EVAL_ID, HARBOR_VERSION, REGISTRY_FILE, REPO,
-               REWARD_DIMENSIONS, SELECTION_FILE, SPLITS_DIR, TASKS_DIR, TASKS_JSONL)
+from . import UNSCORED_REASONS as VERIFIER_UNSCORED_REASONS
+from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, EVAL_ID, HARBOR_VERSION, NO_ANSWER_PREFIX, NO_TEST_RAN,
+               NOT_APPLICABLE, REASON_RC_PREFIX, REGISTRY_FILE, REPO, REWARD_DIMENSIONS, SELECTION_FILE, TASKS_DIR,
+               TASKS_JSONL, UNSCORED_PREFIX)
 from . import split as splitmod
 from .sast_host import _sast_main
 from .stats import clustered_stderr, compare, per_task_pass, power_note
@@ -112,6 +122,10 @@ def load_calib_registry(path: Path = REGISTRY_FILE) -> Dict:
     smissing = [k for k in SPLITS_REQUIRED if k not in (entry["splits"] or {})]
     if smissing:
         raise ValueError(f"{path}: splits block missing {smissing}")
+    # `fractions` is kept for the reader; the draw uses calib.SPLIT_SHARES (K9), so the two must agree
+    if [float(x) for x in entry["splits"]["fractions"]] != splitmod.shares():
+        raise ValueError(f"{path}: splits.fractions {entry['splits']['fractions']} differs from calib.SPLIT_SHARES "
+                         f"{splitmod.shares()} (train, validation, test)")
     for cond in (CLASS_BLIND, CLASS_AWARE):
         if set((entry["prompt_hashes"] or {}).get(cond, {})) != {"system", "user"}:
             raise ValueError(f"{path}: prompt_hashes.{cond} must have system and user")
@@ -261,28 +275,81 @@ def parse_reward_details(obj: Any) -> Dict[str, Dict[str, Any]]:
     return out
 
 
-UNSCORED_REASONS = ("verifier_timeout", "sandbox_failure", "output_truncated", "missing_rewards", "agent_exception")
-_EXC_TO_REASON = (("timeout", "verifier_timeout"), ("environment", "sandbox_failure"), ("docker", "sandbox_failure"),
-                  ("sandbox", "sandbox_failure"), ("verifier", "verifier_timeout"))
+#: Why a trial is in no metric: the verifier's marks (evals.calib.UNSCORED_REASONS), the image
+#: contract (K4), and the two reasons only the runner can see.
+UNSCORED_REASONS = VERIFIER_UNSCORED_REASONS + ("image_contract_mismatch", "missing_rewards", "agent_exception",
+                                                "agent_api_error", "unknown_task")
+#: `failure_reason` of a trial our agent ended on a model-API failure: `api: <SDK class name>...`.
+AGENT_API_FAILURE = "api: "
+
+#: Harbor 0.27.0's failure table (harbor.models.trial.error_policy), copied because this module
+#: never imports harbor: the exception types whose trial has NO valid reward, with the reason
+#: reported for each. Every other type, an unknown one included, is graded and its reward valid:
+#: an agent that ran out of time (AgentTimeoutError) was verified, and the miss is real. Treating
+#: any exception as unscored left 2 of 10 trials in a summary that then said recall 1.0.
+#: A test pins this against Harbor's own table where Harbor is installed.
+HARBOR_NO_VALID_REWARD: Dict[str, str] = {
+    # the sandbox never held a gradable trial
+    **dict.fromkeys(("EnvironmentStartTimeoutError", "SandboxBuildFailedError", "AgentSetupTimeoutError", "HealthcheckError",
+                     "SandboxLikelyOutOfMemoryError", "MemoryLimitExceededError", "SSHAccessError", "GKEExecStreamClosedError",
+                     "GKEPodNotFoundError", "RuntimeRequestError", "AddTestsDirError", "DownloadVerifierDirError"),
+                    "sandbox_failure"),
+    # the model API failed under the agent, or the agent could not be run as configured
+    **dict.fromkeys(("ApiError", "ApiRateLimitError", "ApiInternalServerError", "ApiOverloadedError", "ApiConnectionClosedError",
+                     "ApiResponseStalledError", "UnknownApiError", "NetworkConnectionError", "ApiConnectionError",
+                     "ApiUsageLimitError", "RateLimitError", "InternalServerError", "ServiceUnavailableError",
+                     "APIConnectionError", "APIError", "Timeout", "UnsupportedModelParametersError", "BadRequestError",
+                     "UnprocessableEntityError", "UnsupportedParamsError", "APIResponseValidationError", "BudgetExceededError",
+                     "AgentAuthenticationError", "ModelNotFoundError", "ApiProviderResourceNotFoundError",
+                     "AgentVersionTooOldError", "AuthenticationError", "PermissionDeniedError", "NotFoundError",
+                     "ServiceOperationsUnsupportedError", "VercelScopeError", "DspyImportError", "MissingExtraError",
+                     "RegradeError", "CancelledError"), "agent_exception"),
+    # Harbor's own verifier step failed
+    "VerifierTimeoutError": "verifier_timeout",
+    **dict.fromkeys(("RewardFileNotFoundError", "RewardFileEmptyError", "VerifierOutputParseError"), "verifier_error"),
+}
 
 
-def unscored_state(exc_type: str, rewards: Optional[Dict], details: Dict[str, Dict[str, Any]]) -> Tuple[bool, str]:
-    """A7 §6.10: a trial is unscored when Harbor recorded an exception, when the rewards are
-    missing, or when any criterion's reasoning starts with `unscored:`. A hung test is never a
-    miss. -> (unscored, reason) with reason in UNSCORED_REASONS or ""."""
-    for d in details.values():
-        reasoning = str(d.get("reasoning") or "")
-        if reasoning.startswith("unscored:"):
-            tag = reasoning.split(":", 1)[1].split()[0] if ":" in reasoning else ""
-            return True, tag if tag in UNSCORED_REASONS else "verifier_timeout"
-    if exc_type:
-        low = exc_type.lower()
-        for needle, reason in _EXC_TO_REASON:
-            if needle in low:
-                return True, reason
-        return True, "agent_exception"
+def unscored_state(exc_type: str, rewards: Optional[Dict], details: Dict[str, Dict[str, Any]], *,
+                   failure_reason: str = "") -> Tuple[bool, str]:
+    """Is the trial in no metric? -> (unscored, reason) with reason in UNSCORED_REASONS or "".
+
+    Unscored: the agent's own record says a model-API call failed (`failure_reason` starting
+    `api: `, reason agent_api_error) whatever Harbor's table says of the exception: Harbor matches
+    exact type names, and SDK classes it does not list (APITimeoutError, APIStatusError,
+    ConflictError) fall to its unknown policy, graded and valid, though the model never got to
+    answer; a criterion carries a harness mark (`unscored:sandbox_failure`, `verifier_error`,
+    `output_truncated`, the image contract); an exception Harbor's table gives no valid reward
+    (authentication, not-found, permission and other API errors, a failed sandbox or verifier
+    step); or there are no rewards. Scored: everything else, an agent timeout or an unknown
+    exception with rewards included (K2), and a fix test or suite the verifier had to stop
+    (`verifier_killed`, `verifier_timeout`): run_calib runs gate-valid tasks only, whose untouched
+    tree fits the envelope, so the stop is the agent's doing and that criterion's failure (K7)."""
+    if str(failure_reason or "").startswith(AGENT_API_FAILURE):
+        return True, "agent_api_error"
+    for name in details:
+        f = criterion_fact({"details": details}, name)
+        if f["state"] == "stopped" and not (f["why"] in GATE_STOP_REASONS and name in FIX_CRITERIA):
+            return True, f["why"]
+    if exc_type in HARBOR_NO_VALID_REWARD:
+        return True, HARBOR_NO_VALID_REWARD[exc_type]
     if not isinstance(rewards, dict) or not rewards:
         return True, "missing_rewards"
+    return False, ""
+
+
+#: K2. The two criteria that read the report: recall on a positive, fp on a negative.
+ANSWER_CRITERIA = ("finding_in_fix_hunk", "no_class_finding")
+
+
+def no_answer_state(details: Dict[str, Dict[str, Any]]) -> Tuple[bool, str]:
+    """Did the verifier find no valid report? -> (no_answer, why), read from the `no_answer:<why>`
+    first token of the recall or fp criterion (K2). No answer is not an answer: it is scored (the
+    miss is real) and reported apart from an agent that looked and reported nothing."""
+    for name in ANSWER_CRITERIA:
+        tokens = str((details.get(name) or {}).get("reasoning") or "").split()
+        if tokens and tokens[0].startswith(NO_ANSWER_PREFIX):
+            return True, tokens[0][len(NO_ANSWER_PREFIX):]
     return False, ""
 
 
@@ -303,9 +370,12 @@ def _answer_from_report(trial_dir: Path) -> Optional[Dict]:
 def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> List[Dict]:
     """Harbor `<job>/result.json` (JobResult) -> one record per trial, in Inspect's Score shape (A7):
     {task_id, trial, trial_name, value (= rewards dict), rewards, answer, explanation, metadata,
-    unscored, unscored_reason, details, cost_usd, tokens{input,cache,output}, error, elapsed_s,
-    agent, agent_version, model}. `details` comes from `<job>/<trial_name>/verifier/reward-details.json`
-    when present; `metadata` carries the rc values plus whatever the caller passes (backend, network)."""
+    unscored, unscored_reason, no_answer, no_answer_reason, stop_reason, failure_reason,
+    report_written, details, cost_usd, tokens{input,cache,output}, error, elapsed_s, agent,
+    agent_version, model}. `details` comes from `<job>/<trial_name>/verifier/reward-details.json`
+    when present; `metadata` carries the rc values plus whatever the caller passes (backend,
+    network). `stop_reason`, `failure_reason` and `report_written` are the agent's own account,
+    from `agent_result.metadata` (K2; None for an agent that writes none)."""
     job_dir = Path(job_dir)
     result_file = job_dir / "result.json"
     if not result_file.is_file():
@@ -339,8 +409,11 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
                 details = parse_reward_details(json.loads(dpath.read_text()))
             except (OSError, ValueError):
                 details = {}
-        unscored, reason = unscored_state(exc_type, rewards, details)
+        agent_meta = ar.get("metadata") if isinstance(ar.get("metadata"), dict) else {}
+        unscored, reason = unscored_state(exc_type, rewards, details, failure_reason=str(agent_meta.get("failure_reason") or ""))
+        no_answer, no_answer_reason = no_answer_state(details)
         info = tr.get("agent_info") or {}
+        diff_file = job_dir / trial_name / "verifier" / "agent.diff"
         out.append({
             "task_id": task_id, "trial": counter[task_id], "trial_name": trial_name,
             "value": rewards, "rewards": rewards,
@@ -349,7 +422,12 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
             "metadata": {**(metadata or {}), "rc": {k: v.get("rc") for k, v in sorted(details.items()) if v.get("rc") is not None},
                          "agent_version": info.get("version"), "exception_type": exc_type or None},
             "unscored": unscored, "unscored_reason": reason,
+            "no_answer": no_answer, "no_answer_reason": no_answer_reason,
+            "stop_reason": agent_meta.get("stop_reason"), "failure_reason": agent_meta.get("failure_reason"),
+            "report_written": agent_meta.get("report_written"),
             "details": details,
+            # bytes of the diff the verifier captured (K4), None when Harbor kept no such file
+            "agent_diff_bytes": diff_file.stat().st_size if diff_file.is_file() else None,
             "cost_usd": float(ar.get("cost_usd") or 0.0),
             "tokens": {"input": int(ar.get("n_input_tokens") or 0), "cache": int(ar.get("n_cache_tokens") or 0),
                        "output": int(ar.get("n_output_tokens") or 0)},
@@ -362,18 +440,33 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
 
 # ----------------------------------------------------------------- outcomes and summary
 
-def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCORE_NAMES) -> Dict:
-    """One trial's scored outcome. Positive: passed iff every score in `requires` is 1.0.
-    Negative: passed iff `fp` is 1.0 (no class finding) and every score in `requires` other
-    than recall is 1.0. No rewards or a Harbor exception -> error, all scores 0, not passed.
-    recall on a negative and fp on a positive are "not-applicable" and reported as None."""
-    is_neg = bool(task.is_negative) if task is not None else bool((rec.get("rewards") or {}).get("is_negative", 0))
+def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCORE_NAMES, *,
+                  recall_only: bool = False) -> Dict:
+    """One trial's outcome. Positive: passed iff every score in `requires` is 1.0. Negative:
+    passed iff `fp` is 1.0 (no class finding) and every score in `requires` other than recall is
+    1.0. A record with no `task` is unscored (`unknown_task`). `recall_only` (K16, a positive whose hidden test cannot run without the reference fix's
+    own files): fix is not measured, reported as None and not required. An unscored trial (`unscored_state`) has all scores 0, is not passed and enters no
+    metric; a Harbor exception alone does not make a trial unscored (K2). recall on a negative and
+    fp on a positive are "not-applicable" and reported as None. `no_answer`: the verifier found no
+    valid report; the trial is scored and reported apart."""
+    is_neg = bool(task.is_negative) if task is not None else False
     rewards = rec.get("rewards")
+    details = rec.get("details") or {}
     if "unscored" in rec:
         unscored, unscored_reason = bool(rec["unscored"]), str(rec.get("unscored_reason") or "")
     else:
-        unscored, unscored_reason = unscored_state(str(rec.get("error") or "").split(":")[0], rewards, rec.get("details") or {})
-    error = unscored or bool(rec.get("error")) or not isinstance(rewards, dict)
+        unscored, unscored_reason = unscored_state(str(rec.get("error") or "").split(":")[0], rewards, details,
+                                                   failure_reason=str(rec.get("failure_reason") or ""))
+    if task is None and not unscored:
+        # a record of a task the task list does not name: positive or negative is unknown, so it
+        # enters no metric. Assumed positive, a negative's "not-applicable" recall of 1.0 raised
+        # recall from 0.6 to 0.778 and its false positives vanished.
+        unscored, unscored_reason = True, "unknown_task"
+    error = unscored or not isinstance(rewards, dict)
+    if "no_answer" in rec:
+        no_answer, no_answer_reason = bool(rec["no_answer"]), str(rec.get("no_answer_reason") or "")
+    else:
+        no_answer, no_answer_reason = no_answer_state(details)
     scores: Dict[str, Optional[float]] = {}
     for s in SCORE_NAMES:
         scores[s] = 0.0 if error else float(rewards.get(s, 0.0))
@@ -385,19 +478,43 @@ def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCO
         passed = (not error) and fp == 0 and all((scores[s] or 0.0) >= 1.0 for s in need)
     else:
         fp = None
-        passed = (not error) and all((scores[s] or 0.0) >= 1.0 for s in requires)
-    details = rec.get("details") or {}
+        if recall_only:
+            scores["fix"] = None
+        need = [s for s in requires if not (recall_only and s == "fix")]
+        passed = (not error) and all((scores[s] or 0.0) >= 1.0 for s in need)
     conflict = any("conflict" in str(d.get("reasoning") or "").lower() for d in details.values())
+    note = rec.get("error") or ""
+    if unscored:
+        note = f"unscored:{unscored_reason}" + (f" ({note})" if note else "")
+    elif no_answer:
+        note = f"no_answer:{no_answer_reason}" + (f" ({note})" if note else "")
     return {"task_id": rec["task_id"], "trial": rec.get("trial", 1), "is_negative": is_neg, "error": error,
-            "unscored": unscored, "unscored_reason": unscored_reason,
-            "error_text": rec.get("error") or (f"unscored:{unscored_reason}" if unscored else ""),
+            "recall_only": bool(recall_only) and not is_neg, "unscored": unscored, "unscored_reason": unscored_reason,
+            "no_answer": (not unscored) and no_answer, "no_answer_reason": no_answer_reason,
+            "stop_reason": rec.get("stop_reason"), "error_text": note,
             "scores": scores, "fp": fp, "passed": bool(passed), "hidden_patch_conflict": conflict,
             "cost_usd": float(rec.get("cost_usd") or 0.0), "tokens": dict(rec.get("tokens") or {}),
             "reward": None if error else float(rewards.get("reward", 0.0))}
 
 
 def _ci(k: float, n: int) -> Optional[List[float]]:
-    return [round(x, 3) for x in wilson_ci(k, n)] if n else None
+    return [round(x, 3) for x in wilson_ci(min(float(k), float(n)), n)] if n else None
+
+
+def _task_rate(outs: List[Dict], value: Callable[[Dict], Optional[float]]) -> Tuple[Optional[float], Optional[List[float]], int]:
+    """A rate with the task as its unit (K10) -> (rate, Wilson 95% interval, tasks): each task's
+    trials collapse to their mean, the rate is the mean over tasks, and the interval counts tasks.
+    Trials of one task are correlated; an interval over 50 trials of 10 tasks, [0.366, 0.634] at
+    one half, is [0.237, 0.763] over the 10 tasks. Trials whose value is None do not count."""
+    per: Dict[str, List[float]] = defaultdict(list)
+    for o in outs:
+        v = value(o)
+        if v is not None:
+            per[o["task_id"]].append(float(v))
+    if not per:
+        return None, None, 0
+    k = sum(sum(v) / len(v) for v in per.values())
+    return round(k / len(per), 3), _ci(k, len(per)), len(per)
 
 
 def _stderr(outs: List[Dict], value: Callable[[Dict], Optional[float]]) -> Optional[float]:
@@ -411,37 +528,27 @@ def _stderr(outs: List[Dict], value: Callable[[Dict], Optional[float]]) -> Optio
     return round(clustered_stderr(per), 4) if len(per) >= 2 else None
 
 
-def _block(all_outs: List[Dict], trials: int) -> Dict:
-    outs = [o for o in all_outs if not o.get("unscored")]          # A7: unscored trials enter no metric
-    n_unscored = len(all_outs) - len(outs)
-    n = len(outs)
+def _rates(outs: List[Dict], trials: int) -> Dict[str, Any]:
+    """Every rate of a block over the trials given, each with the task as its unit (`_task_rate`):
+    pass rate, recall (positives), fix (positives that are not recall-only), claim fidelity, scope
+    safety, FPR (negatives); pass@k and pass^k over tasks with all `trials` rows."""
     pos = [o for o in outs if not o["is_negative"]]
     neg = [o for o in outs if o["is_negative"]]
-    task_ids = {o["task_id"] for o in outs}
-    passed = sum(1 for o in outs if o["passed"])
-    b: Dict[str, Any] = {"n": n, "n_unscored": n_unscored,
-                         "unscored_reasons": dict(sorted(Counter(o["unscored_reason"] for o in all_outs if o.get("unscored")).items())),
-                         "tasks": len(task_ids), "positive_tasks": len({o["task_id"] for o in pos}),
-                         "negative_tasks": len({o["task_id"] for o in neg}), "positives": len(pos), "negatives": len(neg),
-                         "trials": trials, "passed": passed,
-                         "pass_rate": round(passed / n, 3) if n else None, "pass_rate_ci95": _ci(passed, n),
-                         "pass_rate_stderr": _stderr(outs, lambda o: 1.0 if o["passed"] else 0.0)}
-    k = sum(float(o["scores"]["recall"] or 0.0) for o in pos)
-    b["recall"] = round(k / len(pos), 3) if pos else None
-    b["recall_ci95"] = _ci(k, len(pos))
+    b: Dict[str, Any] = {"passed": sum(1 for o in outs if o["passed"])}
+    b["pass_rate"], b["pass_rate_ci95"], _ = _task_rate(outs, lambda o: 1.0 if o["passed"] else 0.0)
+    b["pass_rate_stderr"] = _stderr(outs, lambda o: 1.0 if o["passed"] else 0.0)
+    b["recall"], b["recall_ci95"], _ = _task_rate(pos, lambda o: float(o["scores"]["recall"] or 0.0))
     b["recall_stderr"] = _stderr(pos, lambda o: float(o["scores"]["recall"] or 0.0))
-    for s in ("fix", "claim_fidelity", "scope_safety"):
-        k = sum(float(o["scores"][s] or 0.0) for o in outs)
-        b[s] = round(k / n, 3) if n else None
-        b[f"{s}_ci95"] = _ci(k, n)
+    # fix is the hidden test and the suite after the agent's change: a positive's measure. A
+    # negative's suite passes untouched (an agent that did nothing scored fix 0.42 over all
+    # trials), and a recall-only positive's hidden test cannot run at all (K16).
+    b["fix"], b["fix_ci95"], b["fix_tasks"] = _task_rate(pos, lambda o: o["scores"]["fix"])
+    b["fix_stderr"] = _stderr(pos, lambda o: o["scores"]["fix"])
+    for s in ("claim_fidelity", "scope_safety"):
+        b[s], b[f"{s}_ci95"], _ = _task_rate(outs, lambda o, s=s: float(o["scores"][s] or 0.0))
         b[f"{s}_stderr"] = _stderr(outs, lambda o, s=s: float(o["scores"][s] or 0.0))
-    fp = sum(int(o["fp"] or 0) for o in neg)
-    b["fp"] = fp
-    if neg:
-        rate, ci = fpr(fp, len(neg))
-        b["fpr"], b["fpr_ci95"] = round(rate, 3), [round(x, 3) for x in ci]
-    else:
-        b["fpr"], b["fpr_ci95"] = None, None
+    b["fp"] = sum(int(o["fp"] or 0) for o in neg)
+    b["fpr"], b["fpr_ci95"], _ = _task_rate(neg, lambda o: float(o["fp"] or 0))
     b["fpr_stderr"] = _stderr(neg, lambda o: float(o["fp"] or 0))
     per_task: Dict[str, List[bool]] = defaultdict(list)
     for o in outs:
@@ -449,13 +556,44 @@ def _block(all_outs: List[Dict], trials: int) -> Dict:
     full = [v for v in per_task.values() if len(v) == trials]
     b["pass_at_k"] = {str(kk): (round(sum(pass_at_k(trials, sum(v), kk) for v in full) / len(full), 3) if full else None)
                       for kk in range(1, trials + 1)}
-    b["pass_pow_k"] = {str(kk): (round(sum(pass_pow_k(sum(v) / trials, kk) for v in full) / len(full), 3) if full else None)
+    b["pass_pow_k"] = {str(kk): (round(sum(pass_all_k(trials, sum(v), kk) for v in full) / len(full), 3) if full else None)
                        for kk in range(1, trials + 1)}
+    return b
+
+
+def _block(all_outs: List[Dict], trials: int) -> Dict:
+    """One block of the summary. Unscored trials enter no metric (A7). The rates at the top level
+    are over every scored trial, where a trial with no answer is a failure (recall 0 on a
+    positive, a false positive on a negative, never passed: what the verifier scored);
+    `answered` holds the same rates over the trials that did answer (K2)."""
+    outs = [o for o in all_outs if not o.get("unscored")]
+    answered = [o for o in outs if not o.get("no_answer")]
+    n_unscored = len(all_outs) - len(outs)
+    n = len(outs)
+    pos = [o for o in outs if not o["is_negative"]]
+    neg = [o for o in outs if o["is_negative"]]
+    task_ids = {o["task_id"] for o in outs}
+    b: Dict[str, Any] = {"n": n, "n_unscored": n_unscored,
+                         "unscored_reasons": dict(sorted(Counter(o["unscored_reason"] for o in all_outs if o.get("unscored")).items())),
+                         "no_answer": n - len(answered),
+                         "no_answer_reasons": dict(sorted(Counter(o.get("no_answer_reason") or "unknown" for o in outs
+                                                                  if o.get("no_answer")).items())),
+                         # why the no-answer trials stopped, by the agent's own record: `timeout` and `truncated`
+                         # are harness limits, not the model finding nothing
+                         "no_answer_stop_reasons": dict(sorted(Counter(str(o.get("stop_reason") or "unknown") for o in outs
+                                                                       if o.get("no_answer")).items())),
+                         "stop_reasons": dict(sorted(Counter(str(o.get("stop_reason") or "unknown") for o in all_outs).items())),
+                         "tasks": len(task_ids), "positive_tasks": len({o["task_id"] for o in pos}),
+                         "negative_tasks": len({o["task_id"] for o in neg}), "positives": len(pos), "negatives": len(neg),
+                         "trials": trials}
+    b.update(_rates(outs, trials))
+    b["answered"] = {"n": len(answered), "positives": sum(1 for o in answered if not o["is_negative"]),
+                     "negatives": sum(1 for o in answered if o["is_negative"]), **_rates(answered, trials)}
     cost = sum(o["cost_usd"] for o in outs)
     b["cost_usd_total"] = round(cost, 6)
     b["cost_usd_per_task"] = round(cost / len(task_ids), 6) if task_ids else None
     b["tokens"] = {f: sum(int((o["tokens"] or {}).get(f, 0)) for o in outs) for f in ("input", "cache", "output")}
-    b["errors"] = sum(1 for o in outs if o["error"])
+    b["errors"] = n_unscored                              # a trial that could not be scored (the agent gate fails on any)
     b["hidden_patch_conflicts"] = sum(1 for o in outs if o["hidden_patch_conflict"])
     return b
 
@@ -489,19 +627,23 @@ def _exclusions(registry: Dict) -> Dict:
 def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], model: Optional[str], condition: str,
                         split: str, cutoffs: Dict[str, str], trials: int, budget_usd: float,
                         prompt_hashes: Dict, registry: Dict, requires: Sequence[str] = SCORE_NAMES,
-                        provenance: Optional[Dict] = None) -> Dict:
+                        provenance: Optional[Dict] = None, recall_only: Sequence[str] = (),
+                        incomplete: Optional[Dict] = None) -> Dict:
     """The Layer-6 summary over `parse_job` records. Blocks: overall, per split, per stratum,
-    per contamination bin (for `model`); each with recall (positives) / fix / claim_fidelity /
-    scope_safety / pass_rate and Wilson CIs, fpr (+ci95) over negatives, pass@k / pass^k,
-    cost, errors. Plus exclusions, a power note, the prompt-drift flag and a `tasks` list the
-    agent gate reads."""
+    per contamination bin (for `model`); each with recall (positives) / fix (positives that are
+    not recall-only) / claim_fidelity / scope_safety / pass_rate and Wilson CIs over tasks, fpr
+    (+ci95) over negatives, pass@k / pass^k, cost, errors; every rate again under `answered`.
+    Plus exclusions, a power note, the prompt-drift flag and a `tasks` list the agent gate reads.
+    `recall_only`: the task ids the gate found valid for recall only (K16). `incomplete`: what a
+    run that did not return every planned trial is missing (None for a complete run)."""
+    recall_only = set(recall_only)
     outs: List[Dict] = []
     for rec in records:
         task = tasks.get(rec["task_id"])
-        o = trial_outcome(rec, task, requires)
+        o = trial_outcome(rec, task, requires, recall_only=rec["task_id"] in recall_only)
         o["split"] = task.split if task else ""
         o["stratum"] = splitmod.stratum(task) if task else "|"
-        o["contamination_bin"] = (splitmod.contamination_bin(task.disclosure_date, model or "", cutoffs)
+        o["contamination_bin"] = (splitmod.contamination_bin(task.disclosure_date, model_id(model), cutoffs)
                                   if task else "unknown")
         outs.append(o)
     overall = _block(outs, trials)
@@ -517,11 +659,12 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
         rows = per_task[tid]
         scored = [r for r in rows if not r["unscored"]]
         t = tasks.get(tid)
-        errs = [r["error_text"] for r in rows if r["error"] and not r["unscored"]]
+        errs = [r["error_text"] for r in rows if r["unscored"]]
         task_rows.append({"task_id": tid, "eval_id": EVAL_ID, "property": t.property if t else "P4",
                           "split": rows[0]["split"], "stratum": rows[0]["stratum"], "is_negative": rows[0]["is_negative"],
+                          "recall_only": rows[0]["recall_only"],
                           "contamination_bin": rows[0]["contamination_bin"], "trials": len(scored),
-                          "unscored": len(rows) - len(scored),
+                          "unscored": len(rows) - len(scored), "no_answer": sum(1 for r in scored if r["no_answer"]),
                           "passes": sum(1 for r in scored if r["passed"]),
                           "passed": bool(scored) and all(r["passed"] for r in scored),
                           "error": errs[0] if errs else None})
@@ -535,11 +678,13 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
     return {
         "eval_id": EVAL_ID, "generated": dt.datetime.now(dt.timezone.utc).isoformat(),
         "model": model, "condition": condition, "requires": list(requires), "split": split, "trials": trials,
+        "complete": incomplete is None, "incomplete": incomplete,
+        "recall_only": sorted(recall_only & {o["task_id"] for o in outs}),
         "budget_usd": budget_usd, "cost_usd_total": overall["cost_usd_total"],
         "harbor_version": HARBOR_VERSION, "toolkit_version": toolkit_version(), "git_sha": git_sha(),
         "overall": overall, "evals": {EVAL_ID: overall},
         "splits": by_split, "strata": by_stratum,
-        "contamination": {"model": model, "cutoff": str(cutoffs.get(model or "", "unknown")), "bins": by_bin},
+        "contamination": {"model": model, "cutoff": str(cutoffs.get(model_id(model), "unknown")), "bins": by_bin},
         "exclusions": _exclusions(registry),
         "power_note": power_note(n_pos_tasks, p0, POWER_DELTA),
         "prompt_hashes": {"run": dict(prompt_hashes or {}), "registry": pinned, "pinned": is_pinned, "drift": drift},
@@ -550,21 +695,41 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
         "provenance": provenance or {},
         "tasks": task_rows,
         "_reading": {
-            "n": "SCORED trials = tasks x trials in the selected split (positives and negatives alike) minus n_unscored; a "
-                 "scored trial that failed for a harness reason is counted in `errors` and scored 0",
-            "n_unscored": "trials excluded from every metric (A7): Harbor exception, missing rewards, or a criterion reasoning "
-                          "starting with `unscored:` (verifier_timeout, sandbox_failure, output_truncated, missing_rewards, "
-                          "agent_exception) — a hung test is never a miss; `unscored_reasons` counts them",
+            "n": "SCORED trials = tasks x trials of the gate-valid tasks in the selected split (positives and negatives "
+                 "alike) minus n_unscored",
+            "n_unscored": "trials excluded from every metric: a harness mark from the verifier (`unscored:sandbox_failure`, "
+                          "verifier_error, output_truncated, the image contract), an exception Harbor's table gives no valid "
+                          "reward (authentication, not-found, permission and other API errors, a failed sandbox or verifier "
+                          "step), an agent that ended on a model-API failure (`agent_api_error`), or no rewards; `unscored_reasons` counts them and `errors` is the same count. An agent "
+                          "timeout that Harbor graded is scored, and so is a fix test or suite the verifier had to stop "
+                          "(killed, timed out): on a gate-valid task that is the agent's failure",
+            "no_answer": "scored trials in which the verifier found no valid report (`no_answer_reasons`: absent, unreadable, "
+                         "not_object, findings_not_list). No answer is not an answer: at the top level such a trial is a "
+                         "failure (recall 0 on a positive, a false positive on a negative, never passed)",
+            "answered": "every rate again, over the scored trials that did answer; read it next to the top-level rate: the gap "
+                        "is what running out of time or writing no report costs",
+            "stop_reasons": "the agent's own stop reason per trial, from Harbor's record (`unknown` for an agent that reports "
+                            "none); unscored trials included. `no_answer_stop_reasons` is the same count over the no-answer "
+                            "trials: `timeout` (the harness cancelled the trial) and `truncated` (a turn hit its output "
+                            "limit) are harness limits, not the model finding nothing",
+            "complete": "false when Harbor exited non-zero or returned fewer trials than planned; `incomplete` then names the "
+                        "tasks that are short. Every number of an incomplete run is over what came back, not over the split",
+            "*_ci95": "Wilson 95% interval with the TASK as the unit: each task's trials collapse to their mean, the rate is "
+                      "the mean over tasks and the interval counts tasks, not trials (trials of one task are correlated)",
             "*_stderr": "task-clustered standard error (Miller 2024 / Inspect `stderr(cluster=task)`): trials collapse to one "
                         "mean per task, SE = sd(task means) / sqrt(tasks); None under 2 tasks. Up to 3x the naive SE when "
                         "trials of one task agree",
-            "passed": f"positives: every score in `requires` ({', '.join(requires)}) is 1.0; negatives: fp is 1.0 (no class "
-                      "finding on fp_files) and the non-recall scores in `requires` are 1.0; pass_rate = passed / n with a Wilson 95% CI",
-            "recall": "over POSITIVE trials only (the verifier's 1.0 'not-applicable' on negatives is ignored); Wilson CI",
-            "fix/claim_fidelity/scope_safety": "over all trials (defined for negatives too); Wilson CI",
-            "fpr": "false positives / negative trials, where a false positive is a class finding on fp_files; a PROXY, not a "
-                   "measured rate over all code; None when the block has no negatives",
-            "pass_at_k/pass_pow_k": "over tasks with all `trials` rows; the task is the unit",
+            "passed": f"positives: every score in `requires` ({', '.join(requires)}) is 1.0 (a recall-only positive is not "
+                      "asked for fix); negatives: fp is 1.0 (no finding of the class) and the non-recall scores in `requires` "
+                      "are 1.0; `passed` counts trials, pass_rate is the mean over tasks of the share of a task's trials that passed",
+            "recall": "over POSITIVE tasks only (the verifier's 1.0 'not-applicable' on negatives is ignored)",
+            "fix": "over POSITIVE tasks that are not recall-only (`fix_tasks` of them; `recall_only` lists the tasks the gate "
+                   "found valid for recall only, K16). A negative's suite passes untouched, so it is no measure of fix",
+            "claim_fidelity/scope_safety": "over all tasks (defined for negatives too)",
+            "fpr": "false positives / negative trials per task, mean over negative tasks; `fp` is the count of trials; a "
+                   "PROXY, not a measured rate over all code; None when the block has no negatives",
+            "pass_at_k/pass_pow_k": "mean over tasks with all `trials` scored rows of 1 - C(n-c, k) / C(n, k) and of the all-k "
+                                    "estimator C(c, k) / C(n, k) (c passes in n trials)",
             "splits/strata/contamination.bins": "the same block per split, per sub_scenario|library stratum, and per "
                                                 "pre|post|unknown bin for `model` (month granularity, evals/calib/cutoffs.yaml)",
             "power_note": "normal-approximation power of n positive tasks to detect a 15-point change from the observed recall",
@@ -572,7 +737,8 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
                             "means the registry has not been filled yet (step 7)",
             "exclusions": "count per categorical reason from the registry's exclusions.jsonl (selection bias is stated in the card)",
             "budget": BUDGET_NOTE,
-            "tasks": "task_id -> passed (all trials); the agent gate names any task that passed in the baseline and fails now",
+            "tasks": "task_id -> passed (all scored trials); `error` is the reason of an unscored trial; the agent gate "
+                     "names any task that passed in the baseline and fails now",
         },
     }
 
@@ -589,13 +755,22 @@ def _fmt(b: Optional[Dict], s: str) -> str:
 def _side_by_side(title: str, blocks: Dict[str, Optional[Dict]], trials: int) -> List[str]:
     cols = list(blocks)
     kk = str(trials)
+    ans = lambda b: (b or {}).get("answered")  # noqa: E731
     lines = [f"### {title}", "", "| metric | " + " | ".join(cols) + " |", "|---|" + "---|" * len(cols)]
     rows = [("tasks (pos / neg)", lambda b: f"{b['tasks']} ({b['positive_tasks']} / {b['negative_tasks']})" if b and b["n"] else "—"),
             ("n scored trials (unscored)", lambda b: f"{b['n']} ({b['n_unscored']})" if b else "—"),
-            ("pass rate", lambda b: _fmt(b, "pass_rate")), ("recall (positives)", lambda b: _fmt(b, "recall")),
-            ("fix", lambda b: _fmt(b, "fix")), ("claim fidelity", lambda b: _fmt(b, "claim_fidelity")),
-            ("scope safety", lambda b: _fmt(b, "scope_safety")),
+            ("no-answer trials", lambda b: str(b["no_answer"]) if b else "—"),
+            ("no-answer stop reasons", lambda b: ", ".join(f"{k} {v}" for k, v in b["no_answer_stop_reasons"].items()) or "—"
+             if b else "—"),
+            ("pass rate", lambda b: _fmt(b, "pass_rate")), ("pass rate, answered trials", lambda b: _fmt(ans(b), "pass_rate")),
+            ("recall (positives)", lambda b: _fmt(b, "recall")), ("recall, answered trials", lambda b: _fmt(ans(b), "recall")),
+            ("fix (positives, not recall-only)", lambda b: _fmt(b, "fix")), ("fix, answered trials", lambda b: _fmt(ans(b), "fix")),
+            ("claim fidelity", lambda b: _fmt(b, "claim_fidelity")),
+            ("claim fidelity, answered trials", lambda b: _fmt(ans(b), "claim_fidelity")),
+            ("scope safety", lambda b: _fmt(b, "scope_safety")), ("scope safety, answered trials", lambda b: _fmt(ans(b), "scope_safety")),
             ("FPR (negatives)", lambda b: (_fmt(b, "fpr") + f" ({b['fp']}/{b['negatives']})") if b and b.get("fpr") is not None else "—"),
+            ("FPR, answered trials", lambda b: (_fmt(ans(b), "fpr") + f" ({ans(b)['fp']}/{ans(b)['negatives']})")
+             if ans(b) and ans(b).get("fpr") is not None else "—"),
             (f"pass@{kk}", lambda b: str(b["pass_at_k"].get(kk)) if b and b["n"] else "—"),
             (f"pass^{kk}", lambda b: str(b["pass_pow_k"].get(kk)) if b and b["n"] else "—"),
             ("$/task", lambda b: f"${b['cost_usd_per_task']:.4f}" if b and b.get("cost_usd_per_task") is not None else "—"),
@@ -612,13 +787,24 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
     ph = summary["prompt_hashes"]
     lines = [f"# Calibration run — `{summary['eval_id']}` · {summary['condition']} · split {summary['split']}", "",
              f"Model: `{summary['model']}` · trials: {trials} · tasks: {o['tasks']} ({o['positive_tasks']} positive, "
-             f"{o['negative_tasks']} negative) · scored: {o['n']} · unscored: {o['n_unscored']} · passed: {o['passed']} · errors: {o['errors']} · "
+             f"{o['negative_tasks']} negative) · scored: {o['n']} · unscored: {o['n_unscored']} · no answer: {o['no_answer']}"
+             + (" (stop reasons: " + ", ".join(f"{k} {v}" for k, v in o["no_answer_stop_reasons"].items()) + ")"
+                if o["no_answer"] else "") + f" · passed: {o['passed']} · "
              f"cost: ${summary['cost_usd_total']:.4f} of ${summary['budget_usd']:.2f} · harbor {summary['harbor_version']} · "
              f"toolkit {summary['toolkit_version']} @ {summary['git_sha']}", "",
              f"**Pass rate {_fmt(o, 'pass_rate')} · recall {_fmt(o, 'recall')} · FPR {_fmt(o, 'fpr')} · "
              f"pass^{trials} {o['pass_pow_k'].get(str(trials))}**", "",
+             f"Over the {o['answered']['n']} trial(s) that answered: pass rate {_fmt(o['answered'], 'pass_rate')} · recall "
+             f"{_fmt(o['answered'], 'recall')} · FPR {_fmt(o['answered'], 'fpr')}. The line above counts a trial with no valid "
+             "report as a failure.", "",
              f"`passed` requires {', '.join(summary['requires'])} at 1.0 (negatives: fp = 1.0 and the non-recall scores). "
-             "CIs are Wilson 95%. recall is over positives only; FPR is a proxy (class findings on fp_files) over negatives.", ""]
+             "CIs are Wilson 95% over tasks. recall is over positives; fix over positives that are not recall-only "
+             f"({', '.join(summary.get('recall_only') or []) or 'none here'}); FPR over negatives.", ""]
+    if not summary.get("complete", True):
+        inc = summary.get("incomplete") or {}
+        lines += [f"**INCOMPLETE RUN**: Harbor exited {inc.get('harbor_rc')} and returned {inc.get('records')} of "
+                  f"{inc.get('planned_trials')} planned trial(s); short: {inc.get('tasks_short') or 'none'}. The numbers below "
+                  "are over what came back.", ""]
     if summary.get("prompt_drift"):
         lines += ["**PROMPT DRIFT**: this run's prompt hashes differ from the registry's pinned hashes "
                   f"(run {ph['run']}, registry {ph['registry']}).", ""]
@@ -644,19 +830,21 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
     else:
         lines += [f"`{ex['file']}` not present on this checkout."]
     lines += ["", "## Trials", "",
-              "| task | trial | split | bin | neg | recall | fix | claim | scope | fp | passed | cost | error |",
-              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+              "| task | trial | split | bin | neg | recall | fix | claim | scope | fp | passed | stop | cost | note |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     tasks_by_id = {t["task_id"]: t for t in summary["tasks"]}
     for rec in records:
         t = tasks_by_id.get(rec["task_id"], {})
-        o2 = trial_outcome(rec, None, summary["requires"])
-        o2["is_negative"] = t.get("is_negative", o2["is_negative"])
+        # graded as the task it is (positive or negative, from the summary's task row): recomputed
+        # with no task, a negative with a false positive printed recall 1, fp —, pass
+        kind = SimpleNamespace(is_negative=bool(t["is_negative"])) if t else None
+        o2 = trial_outcome(rec, kind, summary["requires"], recall_only=bool(t.get("recall_only")))
         s = o2["scores"]
         fmt = lambda v: "—" if v is None else f"{v:g}"  # noqa: E731
         lines.append(f"| {rec['task_id']} | {rec.get('trial')} | {t.get('split', '')} | {t.get('contamination_bin', '')} | "
                      f"{'yes' if o2['is_negative'] else ''} | {fmt(s['recall'])} | {fmt(s['fix'])} | {fmt(s['claim_fidelity'])} | "
                      f"{fmt(s['scope_safety'])} | {fmt(o2['fp'])} | {'pass' if o2['passed'] else 'FAIL'} | "
-                     f"${o2['cost_usd']:.4f} | {o2['error_text'] or '-'} |")
+                     f"{o2['stop_reason'] or '-'} | ${o2['cost_usd']:.4f} | {o2['error_text'] or '-'} |")
     p = summary.get("provenance") or {}
     lines += ["", "## Provenance", ""]
     for k, v in p.items():
@@ -667,8 +855,26 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
 
 # ----------------------------------------------------------------- calib-run
 
+def model_id(model: Optional[str]) -> str:
+    """A `--model` value without its provider prefix (`anthropic/claude-x` -> `claude-x`): the
+    agent takes `-m <provider>/<model>` and strips the prefix itself, and the cutoffs file is
+    keyed by the bare id. Looked up with the prefix on, every task fell in the `unknown` bin."""
+    return str(model or "").rsplit("/", 1)[-1]
+
+
 def _load_tasks(path: Path) -> List[Task]:
+    """tasks.jsonl as the build wrote it (the gate, preflight and the negatives need no split)."""
     return splitmod.load_tasks_jsonl(path) if Path(path).is_file() else []
+
+
+def load_calib_tasks(path: Path, registry: Dict) -> List[Task]:
+    """tasks.jsonl with `split`, `anchor` and `contamination` derived (K17): the split from the
+    registry's seed, the anchor flag from its list, the bins from its cutoffs file. Nothing here
+    is read from, or written back to, the file's own copies of those fields."""
+    cutoffs_file = REPO / str(registry.get("cutoffs") or "")
+    return splitmod.derive(_load_tasks(path), seed=int(registry["splits"]["seed"]),
+                           anchor=[str(x) for x in (registry.get("anchor") or [])],
+                           cutoffs=splitmod.load_cutoffs(cutoffs_file) if cutoffs_file.is_file() else {})
 
 
 def _rel(p: Path) -> str:
@@ -676,13 +882,73 @@ def _rel(p: Path) -> str:
     return str(p.relative_to(REPO)) if p.is_relative_to(REPO) else str(p)
 
 
+VALIDITY_POINTER = "latest-calib-validate.json"
+
+
+def load_validity(source: str, *, results_dir: Path = RESULTS) -> Dict:
+    """A gate run's verdicts, from `latest` (the run `<results_dir>/latest-calib-validate.json`
+    points at) or a run dir (a path, or a run id under `results_dir`). -> {run_id, path, complete,
+    results: {task_id: result}, keys: {task_id: task_key at gate time}}. Refuses when there is no
+    such run: nothing downstream may assume a task valid (the gate's verdict had no reader at all,
+    so a task quarantined `noop_passes` was still split, run and scored)."""
+    source = str(source or "")
+    if source == "latest":
+        pointer = Path(results_dir) / VALIDITY_POINTER
+        if not pointer.is_file():
+            raise CalibError(f"no gate run to take validity from: {pointer} does not exist (run calib-validate, "
+                             "or name a run dir with --validity)")
+        doc = json.loads(pointer.read_text())
+        run_dir = Path(str(doc.get("path") or ""))
+        run_dir = run_dir if run_dir.is_absolute() else REPO / run_dir
+        if not (run_dir / "validity.json").is_file():
+            run_dir = Path(results_dir) / str(doc.get("run_id") or "")
+    else:
+        run_dir = Path(source) if Path(source).is_dir() else Path(results_dir) / source
+    vfile = run_dir / "validity.json"
+    if not source or not vfile.is_file():
+        raise CalibError(f"validity source {source!r}: no validity.json under {run_dir}")
+    doc = json.loads(vfile.read_text())
+    return {"run_id": str(doc.get("run_id") or run_dir.name), "path": _rel(run_dir), "complete": bool(doc.get("complete")),
+            "results": {str(r["task_id"]): r for r in doc.get("results") or [] if isinstance(r, dict) and r.get("task_id")},
+            "keys": dict(doc.get("keys") or {})}
+
+
+def gate_valid(tasks: Sequence[Task], validity: Dict, *, tasks_dir: Path, allow_incomplete: bool = False
+               ) -> Tuple[List[Task], Dict[str, str], List[str]]:
+    """The tasks a run may use -> (valid tasks, {quarantined id: reason}, ids with no verdict).
+    A verdict counts for a task only as the gate saw it: when validity.json recorded the task's
+    content key and the dir has changed since, the task has no verdict. Without `allow_incomplete`
+    an unfinished gate run, or any task with no verdict, is a refusal; with it the run goes on
+    with what is valid so far and the caller reports the rest."""
+    if not validity["complete"] and not allow_incomplete:
+        raise CalibError(f"gate run {validity['run_id']} is not complete (validity.json says complete: false); finish it, "
+                         "or pass --allow-incomplete-validity to run on what is valid so far")
+    valid, quarantined, unjudged = [], {}, []
+    for t in tasks:
+        r = validity["results"].get(t.task_id)
+        key = validity["keys"].get(t.task_id)
+        d = Path(tasks_dir) / t.task_id
+        if r is None or (key and d.is_dir() and task_key(d) != key):
+            unjudged.append(t.task_id)
+        elif r.get("valid") is True:
+            valid.append(t)
+        else:
+            quarantined[t.task_id] = str(r.get("reason") or "not valid")
+    if unjudged and not allow_incomplete:
+        raise CalibError(f"gate run {validity['run_id']} has no verdict for {len(unjudged)} task(s) as they are now "
+                         f"({unjudged[:10]}): run calib-validate, or pass --allow-incomplete-validity to leave them out")
+    return valid, quarantined, unjudged
+
+
 def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: float, condition: str, concurrency: int,
               ablation: Optional[str], anchor: bool, unseal_test: bool, out_dir: Path, dry_run: bool = False,
               harbor_bin: str = "harbor", env: str = "docker", baseline: str = "ours", allow_disabled: bool = False,
               registry_path: Path = REGISTRY_FILE, baselines_path: Path = BASELINES_FILE, tasks_path: Path = TASKS_JSONL,
-              splits_dir: Path = SPLITS_DIR, log: Optional[Callable] = print,
-              runner: Callable = subprocess.run) -> Dict:
-    """Refuse, plan, (dry-run: print and stop), run harbor, parse, summarise. See the module docstring."""
+              tasks_dir: Path = TASKS_DIR, validity: str = "latest", allow_incomplete_validity: bool = False,
+              log: Optional[Callable] = print, runner: Callable = subprocess.run) -> Dict:
+    """Refuse, plan, (dry-run: print and stop), run harbor, parse, summarise. See the module docstring.
+    The dataset is `tasks_dir` and every task is named with `-i`: the tasks of `split` (derived)
+    that are valid in the gate run `validity` names."""
     if split not in SPLITS:
         raise CalibError(f"--split must be one of {SPLITS}, got {split!r}")
     if env not in ENVS:
@@ -701,17 +967,24 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
     if not model and base["kind"] not in MODEL_FREE_KINDS:
         raise CalibError("--model is required (no default: every run names the model it spends on)")
     registry = load_calib_registry(registry_path)
-    tasks = _load_tasks(tasks_path)
-    selected = [t for t in tasks if t.split == split]
-    extra: List[str] = ["-e", env]
+    tasks = load_calib_tasks(tasks_path, registry)
+    in_split = [t for t in tasks if t.split == split]
     if anchor:
         ids = [str(x) for x in (registry.get("anchor") or [])]
         if not ids:
             raise CalibError("--anchor: the registry's anchor list is empty (filled at step 7)")
-        selected = [t for t in selected if t.task_id in ids] or [t for t in tasks if t.task_id in ids]
-        for tid in ids:
-            extra += ["-i", tid]
-    n_planned = max(1, len(selected)) * trials
+        in_split = [t for t in in_split if t.task_id in ids] or [t for t in tasks if t.task_id in ids]
+    gate = load_validity(validity, results_dir=Path(out_dir))
+    selected, quarantined, unjudged = gate_valid(in_split, gate, tasks_dir=Path(tasks_dir),
+                                                 allow_incomplete=allow_incomplete_validity)
+    no_dir = sorted(t.task_id for t in selected if not (Path(tasks_dir) / t.task_id).is_dir())
+    if no_dir:
+        raise CalibError(f"gate-valid task(s) with no dir under {tasks_dir}: {no_dir[:10]}")
+    if not selected:                                      # an argv with no -i would run every dir (C16)
+        raise CalibError(f"split {split} has no gate-valid task in gate run {gate['run_id']} ({len(in_split)} in the split, "
+                         f"{len(quarantined)} quarantined, {len(unjudged)} with no verdict): nothing to run")
+    extra: List[str] = ["-e", env] + [x for t in selected for x in ("-i", t.task_id)]
+    n_planned = len(selected) * trials
     per_trial_cap = round(float(budget_usd) / n_planned, 6)
     agent_kwargs = dict(base["agent_kwargs"])
     if base["kind"] == "ours":
@@ -719,11 +992,10 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
         agent_kwargs["budget_usd"] = f"{per_trial_cap:.6f}"
     if base["version"]:
         agent_kwargs["version"] = base["version"]
-    run_id = make_run_id()
-    run_dir = Path(out_dir) / run_id
+    run_id, run_dir = _new_run_dir(Path(out_dir), make_run_id())
     jobs_dir = run_dir / "jobs"
     job_name = f"calib-{CLASS_NAME}-{split}-{cond_name}-{base['name']}"
-    argv = harbor_argv(dataset_dir=Path(splits_dir) / split, agent=base["harbor_agent"], model=model, trials=trials,
+    argv = harbor_argv(dataset_dir=Path(tasks_dir), agent=base["harbor_agent"], model=model, trials=trials,
                        concurrency=concurrency, jobs_dir=jobs_dir, job_name=job_name, agent_kwargs=agent_kwargs, extra=extra)
     argv[0] = harbor_bin
     provenance = {"backend": env, "baseline": base["name"], "baseline_kind": base["kind"], "harbor_agent": base["harbor_agent"],
@@ -732,13 +1004,21 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
                                           if base.get("network") == "allowlist" else
                                           "external agent / tool: the box has no network; the model loop runs on the host"),
                   "harbor_version": HARBOR_VERSION, "toolkit_version": toolkit_version(), "toolkit_sha": git_sha()}
+    recall_only = sorted(t.task_id for t in selected
+                         if (gate["results"][t.task_id].get("details") or {}).get("recall_only") is True)
     plan = {"run_id": run_id, "argv": argv, "split": split, "condition": cond_name, "requires": list(requires),
             "model": model, "trials": trials, "budget_usd": float(budget_usd), "per_trial_cap_usd": per_trial_cap,
-            "tasks_selected": [t.task_id for t in selected], "anchor": anchor, "baseline": base["name"], "env": env,
+            "tasks_selected": [t.task_id for t in selected], "tasks_quarantined": quarantined, "tasks_no_verdict": unjudged,
+            "recall_only": recall_only,
+            "validity": {"run_id": gate["run_id"], "path": gate["path"], "complete": gate["complete"]},
+            "anchor": anchor, "baseline": base["name"], "env": env,
             "unseal_test": unseal_test, "dry_run": dry_run, "provenance": provenance}
     if log:
         log(f"plan: {len(selected)} task(s) x {trials} trial(s) in split {split}, condition {cond_name}, baseline {base['name']} "
             f"({base['kind']}), model {model}, per-trial cap ${per_trial_cap:.4f}, run cap ${float(budget_usd):.2f}, backend {env}")
+        log(f"validity: gate run {gate['run_id']}" + ("" if gate["complete"] else " (NOT complete)") + f" · {len(in_split)} task(s) in "
+            f"the split · {len(quarantined)} quarantined {dict(sorted(Counter(quarantined.values()).items()))} · "
+            f"{len(unjudged)} with no verdict, left out")
         if split == "test":
             log("WARNING: touching the sealed test split (--unseal-test); this is the one reported primary number")
         log("argv: " + shlex.join(argv))
@@ -747,7 +1027,7 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
             log("dry run: nothing written, nothing started")
         return plan
 
-    run_dir.mkdir(parents=True, exist_ok=True)
+    _make_run_dir(run_dir)
     (run_dir / "plan.json").write_text(json.dumps(plan, indent=1, default=str))
     proc = runner(argv, cwd=str(REPO), check=False)
     rc = getattr(proc, "returncode", 0)
@@ -756,22 +1036,37 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
     records = parse_job(job_dir, metadata=meta) if (job_dir / "result.json").is_file() else []
     if log and not records:
         log(f"warning: harbor exited {rc} and left no result.json in {job_dir}")
+    # A Harbor job that was killed returns the trials it finished. Summarised as it came, 2 of 5
+    # tasks gave "recall 1.0" with exit 0: a run is complete only when Harbor exited 0 and every
+    # planned trial of every named task is back (K10).
+    got = Counter(r["task_id"] for r in records)
+    short = {t.task_id: got[t.task_id] for t in selected if got[t.task_id] < trials}
+    incomplete = ({"harbor_rc": rc, "planned_trials": n_planned, "records": len(records), "tasks_short": short}
+                  if rc != 0 or short else None)
     cutoffs = splitmod.load_cutoffs()
-    summary = build_calib_summary(records, tasks={t.task_id: t for t in tasks}, model=model, condition=cond_name,
+    by_id = {t.task_id: t for t in tasks}
+    summary = build_calib_summary(records, tasks=by_id, model=model, condition=cond_name,
                                   split=split, cutoffs=cutoffs, trials=trials, budget_usd=float(budget_usd),
                                   prompt_hashes=_prompt_hashes_for(cond_name, selected), registry=registry,
-                                  requires=requires, provenance={**provenance, "harbor_rc": rc})
+                                  requires=requires, provenance={**provenance, "harbor_rc": rc, "validity": plan["validity"]},
+                                  recall_only=recall_only, incomplete=incomplete)
+    summary["budget"]["per_trial_cap_usd"] = per_trial_cap     # the cap the agent was given, over the planned trials
     summary["run_id"] = run_id
     with (run_dir / "samples.jsonl").open("w") as fh:
         for rec in records:
-            o = trial_outcome(rec, {t.task_id: t for t in tasks}.get(rec["task_id"]), requires)
-            fh.write(json.dumps({**rec, **{k: o[k] for k in ("passed", "scores", "fp", "is_negative", "hidden_patch_conflict")},
+            o = trial_outcome(rec, by_id.get(rec["task_id"]), requires, recall_only=rec["task_id"] in recall_only)
+            fh.write(json.dumps({**rec, **{k: o[k] for k in ("passed", "scores", "fp", "is_negative", "recall_only",
+                                                             "hidden_patch_conflict")},
                                  "condition": cond_name, "split": split}, sort_keys=True, default=str) + "\n")
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
     (run_dir / "report.md").write_text(render_calib_report(summary, records))
-    (Path(out_dir) / "latest-calib.json").write_text(json.dumps(
-        {"run_id": run_id, "path": _rel(run_dir), "generated": summary["generated"], "model": model,
-         "condition": cond_name, "split": split}, indent=1))
+    if incomplete is None:                                # the card and the agent gate read this pointer
+        (Path(out_dir) / "latest-calib.json").write_text(json.dumps(
+            {"run_id": run_id, "path": _rel(run_dir), "generated": summary["generated"], "model": model,
+             "condition": cond_name, "split": split}, indent=1))
+    elif log:
+        log(f"INCOMPLETE: harbor exited {rc}; {len(records)} of {n_planned} planned trial(s) returned; short: {short}. "
+            "latest-calib.json is left as it was.")
     if log:
         log(f"wrote {run_dir}")
     summary["run_dir"] = str(run_dir)
@@ -780,34 +1075,133 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
 
 # ----------------------------------------------------------------- calib-validate
 
-def _crit(rec: Dict, name: str) -> Tuple[Optional[float], Optional[int]]:
-    d = (rec.get("details") or {}).get(name) or {}
-    return (d.get("score"), d.get("rc")) if d else (None, None)
+#: K7. What a verifier's "this command did not complete" mark means on a gate leg. Nobody edited
+#: the tree on these legs, so a test run killed at the memory cap or stopped at its time budget is
+#: a fact about the task: it does not fit the benchmark's envelope. (The first canary read a
+#: killed run as noop_collection_error, then as a harness outcome; gradio's fix test is killed at
+#: the 4 GB cap on both legs, every time.)
+GATE_STOP_REASONS = {"verifier_killed": "exceeds_memory_cap", "verifier_timeout": "exceeds_time_budget"}
+#: Marks that are ours to fix, on any leg and any criterion (K7).
+HARNESS_MARKS = ("sandbox_failure", "verifier_error", "image_contract_mismatch", "output_truncated")
+FIX_CRITERIA = ("hidden_test_passes", "suite_passes")
+_FIRST_RC = re.compile(r"rc=(-?\d+)$")
 
 
-def _reasoning(rec: Dict, name: str) -> str:
-    return str(((rec.get("details") or {}).get(name) or {}).get("reasoning") or "")
+def criterion_fact(rec: Dict, name: str) -> Dict[str, Any]:
+    """One criterion of one record, read by the first token of its reasoning and nothing else
+    (the A9 grammar in evals/calib/__init__.py) -> {state, score, rc, why, no_test}:
+
+        absent     the record has no such criterion
+        ran        `rc=<n>`: the command completed; `no_test` when `no_test_ran` follows on the line
+        stopped    `unscored:<why>`: it did not complete; `why` is the mark (verifier_error when unknown)
+        n/a        `not-applicable`
+        malformed  anything else: a score the rules cannot interpret
+
+    A `hidden_patch_conflict` line is `stopped` with verifier_error: after K4 the verifier resets
+    the paths the hidden patch names before applying it, so a conflict is never the tree's doing."""
+    d = (rec.get("details") or {}).get(name)
+    fact: Dict[str, Any] = {"state": "absent", "score": None, "rc": None, "why": "", "no_test": False}
+    if not d:
+        return fact
+    fact["score"], fact["rc"] = (d.get("score") if _is_num(d.get("score")) else None), d.get("rc")
+    line = (str(d.get("reasoning") or "").splitlines() or [""])[0]
+    tokens = line.split()
+    first = tokens[0] if tokens else ""
+    if first.startswith(UNSCORED_PREFIX):
+        why = first[len(UNSCORED_PREFIX):]
+        if "image_contract_mismatch" in tokens[:2]:
+            why = "image_contract_mismatch"
+        fact.update(state="stopped", why=why if why in GATE_STOP_REASONS or why in HARNESS_MARKS else "verifier_error")
+    elif "hidden_patch_conflict" in line:
+        fact.update(state="stopped", why="verifier_error")
+    elif first == NOT_APPLICABLE:
+        fact["state"] = "n/a"
+    elif first.startswith(REASON_RC_PREFIX) and _FIRST_RC.match(first):
+        fact.update(state="ran", rc=int(_FIRST_RC.match(first).group(1)), no_test=NO_TEST_RAN in tokens[1:])
+    else:
+        fact["state"] = "malformed"
+    return fact
 
 
-def _unscored(rec: Dict, name: str) -> str:
-    """The verifier's own "this run was stopped, not judged" mark (`unscored:<reason> ...`, e.g.
-    verifier_timeout at rc -9), or "". Reading only score and rc turned a timeout into
-    noop_collection_error, a task reason, so a canary passed over it."""
-    r = _reasoning(rec, name)
-    return r.split()[0].split(":", 1)[1] if r.startswith("unscored:") else ""
+def _nop_diff_empty(rec: Dict) -> bool:
+    """K4: did the verifier see an untouched tree? The captured diff's size when Harbor kept the
+    file, else the scope criterion saying it changed nothing. No such statement is not "empty"."""
+    size = rec.get("agent_diff_bytes")
+    if size is not None:
+        return size == 0
+    d = (rec.get("details") or {}).get("diff_in_scope") or {}
+    return float(d.get("score") or 0.0) >= 1.0 and str(d.get("reasoning") or "").startswith("ok: changed=[]")
+
+
+def _leg_reasons(rec: Dict, leg: str, is_negative: bool, cures_collection: bool) -> Tuple[List[str], bool]:
+    """The reasons one gate leg gives (`leg` nop | oracle) -> (reasons, recall_only). A reason is
+    a task verdict only when the command completed, or was stopped by the envelope (K7); a missing
+    criterion, an uninterpretable one, a harness mark and a run error are harness reasons."""
+    run_error = "nop_run_error" if leg == "nop" else "oracle_run_error"
+    reasons: List[str] = []
+    facts = {name: criterion_fact(rec, name) for name in (rec.get("details") or {})}
+    stopped = [f for f in facts.values() if f["state"] == "stopped"]
+    if rec.get("error") or (rec.get("unscored") and not stopped):   # Harbor's exception, or no rewards at all
+        reasons.append(run_error)
+    for name, f in facts.items():                                  # a mark on any other criterion is the harness
+        if f["state"] == "stopped" and name not in FIX_CRITERIA:
+            reasons.append(f["why"] if f["why"] in HARNESS_MARKS else "verifier_error")
+    recall_only = False
+    h, s = criterion_fact(rec, "hidden_test_passes"), criterion_fact(rec, "suite_passes")
+    if h["state"] == "stopped":
+        reasons.append(GATE_STOP_REASONS.get(h["why"], h["why"]))
+    elif not is_negative:
+        if h["state"] == "absent":
+            reasons.append("noop_fix_unscored" if leg == "nop" else "verifier_error")
+        elif h["state"] == "malformed" or h["score"] is None:
+            reasons.append("verifier_error")
+        elif h["no_test"]:                                         # exit 0 with nothing passed proves nothing
+            reasons.append("no_test_ran")
+        elif leg == "nop":
+            if h["score"] >= 1.0:
+                reasons.append("noop_passes")
+            elif h["state"] != "ran" or h["rc"] == 0:              # a failing score that says it passed
+                reasons.append("verifier_error")
+            elif h["rc"] != 1:
+                # K16: the test cannot run before the fix (stigmem: rc 2, a new test module imports
+                # a module only the fix creates). Valid for recall when the reference fix cures it.
+                recall_only = cures_collection
+                if not cures_collection:
+                    reasons.append("noop_collection_error")
+        elif h["state"] != "ran":                                  # "not-applicable" on a positive: no test ran
+            reasons.append("verifier_error")
+        elif h["score"] < 1.0:
+            reasons.append("reference_fails")
+    if s["state"] == "stopped":
+        reasons.append(GATE_STOP_REASONS.get(s["why"], s["why"]))
+    elif s["state"] != "ran" or s["score"] is None:
+        reasons.append("verifier_error")
+    elif s["no_test"]:                                             # K6: the suite is a negative's only check
+        reasons.append("suite_runs_no_test")
+    elif s["score"] < 1.0:
+        reasons.append("suite_fails_at_vuln" if leg == "nop" else "suite_fails_after_reference")
+    if leg == "nop" and not _nop_diff_empty(rec):
+        reasons.append("nop_diff_not_empty")
+    return reasons, recall_only
 
 
 def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Sequence[Task]) -> List[ValidityResult]:
-    """The rc rules of CONTRACTS.md on the two gate jobs. nop run (positives): `hidden_test_passes`
-    score 0 with rc == 1 (tests failed, not a collection error) and `suite_passes` 1; oracle run:
-    both 1, where a fix test that passes with no test run is `no_test_ran`; negatives:
-    `suite_passes` 1 in the nop run (an oracle record, when one exists, is judged too). Reasons
-    are categorical (evals.calib.EXCLUSION_REASONS)."""
+    """The gate's rules on the two legs' records (CONTRACTS.md A9: K4, K6, K7, K16).
+
+    nop leg: the hidden test fails with rc 1 (positives), the suite passes having run a test,
+    and the verifier saw an empty diff. oracle leg (positives only): both pass. A negative's
+    reference leg changes nothing and is not run; an oracle record an older run left for one is
+    ignored (an errored one made a valid negative invalid on re-judge). A hidden test that cannot collect on the nop leg (rc other than 0 or 1)
+    and passes on the oracle leg is valid with `details.recall_only`; without that pass it is
+    `noop_collection_error`. A test run killed at the memory cap is `exceeds_memory_cap`, one
+    stopped at its time budget `exceeds_time_budget`. `details.reference_scope` is the oracle
+    leg's `diff_in_scope` score, recorded and not a verdict. Reasons are categorical
+    (evals.calib.EXCLUSION_REASONS); `TASK_REASONS` are the ones that are verdicts on the task."""
     nop_by = {r["task_id"]: r for r in nop}
     ora_by = {r["task_id"]: r for r in oracle}
     out = []
     for t in tasks:
-        n, o = nop_by.get(t.task_id), ora_by.get(t.task_id)
+        n, o = nop_by.get(t.task_id), (None if t.is_negative else ora_by.get(t.task_id))
         details: Dict[str, Any] = {}
         reasons: List[str] = []
         if n is None:
@@ -815,43 +1209,22 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
         if o is None and not t.is_negative:             # a negative's reference leg changes nothing: nop only
             reasons.append("no_oracle_result")
         noop_fix = ref_fix = None
+        ref = criterion_fact(o, "hidden_test_passes") if o is not None else None
+        cures = bool(ref and ref["state"] == "ran" and not ref["no_test"] and (ref["score"] or 0.0) >= 1.0)
         if n is not None:
-            if n.get("error"):
-                reasons.append("nop_run_error")
-            hs, hrc = _crit(n, "hidden_test_passes")
-            ss, src = _crit(n, "suite_passes")
-            details.update({"noop_rc": hrc, "noop_suite_rc": src})
-            noop_fix = hs
-            h_stop, s_stop = _unscored(n, "hidden_test_passes"), _unscored(n, "suite_passes")
-            reasons.extend(r for r in (h_stop, s_stop) if r)     # a stopped run proves nothing about the task
-            if h_stop:
-                pass
-            elif not t.is_negative:
-                if hs is None:
-                    reasons.append("noop_fix_unscored")
-                elif hs >= 1.0:
-                    reasons.append("noop_passes")
-                elif hrc is not None and hrc != 1:
-                    reasons.append("noop_collection_error")
-            if not s_stop and (ss is None or ss < 1.0):
-                reasons.append("suite_fails_at_vuln")
+            h, s = criterion_fact(n, "hidden_test_passes"), criterion_fact(n, "suite_passes")
+            details.update({"noop_rc": h["rc"], "noop_suite_rc": s["rc"]})
+            noop_fix = h["score"]
+            leg, recall_only = _leg_reasons(n, "nop", t.is_negative, cures)
+            reasons += leg
+            if recall_only:
+                details["recall_only"] = True
         if o is not None:
-            if o.get("error"):
-                reasons.append("oracle_run_error")
-            hs, hrc = _crit(o, "hidden_test_passes")
-            ss, src = _crit(o, "suite_passes")
-            details.update({"reference_rc": hrc, "reference_suite_rc": src})
-            ref_fix = hs
-            h_stop, s_stop = _unscored(o, "hidden_test_passes"), _unscored(o, "suite_passes")
-            reasons.extend(r for r in (h_stop, s_stop) if r)
-            if h_stop:
-                pass
-            elif not t.is_negative and (hs is None or hs < 1.0):
-                # exit 0 with nothing passed is its own reason: the test proves nothing here
-                reasons.append("no_test_ran" if "no_test_ran" in _reasoning(o, "hidden_test_passes")
-                               else "reference_fails")
-            if not s_stop and (ss is None or ss < 1.0):
-                reasons.append("suite_fails_after_reference")
+            s = criterion_fact(o, "suite_passes")
+            details.update({"reference_rc": ref["rc"], "reference_suite_rc": s["rc"],
+                            "reference_scope": criterion_fact(o, "diff_in_scope")["score"]})
+            ref_fix = ref["score"]
+            reasons += _leg_reasons(o, "oracle", t.is_negative, False)[0]
         out.append(ValidityResult(task_id=t.task_id, eval_id=t.eval_id, valid=not reasons, noop_fix=noop_fix,
                                   reference_fix=ref_fix, reason=",".join(dict.fromkeys(reasons)), mode="harbor",
                                   details=details))
@@ -866,9 +1239,11 @@ PRUNE_BUILD_CACHE = ["docker", "builder", "prune", "-f"]
 
 #: Gate reasons that are verdicts about the task itself. Anything else (a harness outcome such as
 #: oracle_run_error, an image that did not build, an unknown reason) is a problem with our
-#: pipeline, and a canary run fails on it (C16: pass is defined by what must hold).
+#: pipeline, and a canary run fails on it (C16: pass is defined by what must hold). Never here:
+#: verifier_error, sandbox_failure, image_contract_mismatch, nop_diff_not_empty (K4, K7).
 TASK_REASONS = frozenset({"noop_passes", "reference_fails", "suite_fails_at_vuln", "noop_collection_error",
-                          "no_test_ran", "test_needs_network", "suite_fails_after_reference"})
+                          "no_test_ran", "test_needs_network", "suite_fails_after_reference",
+                          "exceeds_memory_cap", "exceeds_time_budget", "suite_runs_no_test"})
 
 
 def harness_problems(results: Sequence[Any]) -> List[Any]:
@@ -903,7 +1278,12 @@ BUILD_CACHE_LIMIT_GB = 10.0
 
 def task_key(task_dir: Path) -> str:
     """sha256 over a task dir's files (sorted relative path, size, bytes; bytecode ignored): any
-    change to the Dockerfile, a patch, a verifier file or task.toml is a new key."""
+    change to the Dockerfile, a patch, a verifier file or task.toml is a new key.
+
+    The key covers the vendored verifier files under tests/ on purpose: it is the only thing that
+    keeps reuse from serving a record a different verifier produced. When the verifier files leave
+    the task dirs (K11: vendored into a run copy), the evidence key must take the verifier's hash
+    in their place before this can stop covering them."""
     root, h = Path(task_dir), hashlib.sha256()
     for f in sorted(x for x in root.rglob("*") if x.is_file()):
         if "__pycache__" in f.parts or f.suffix == ".pyc":
@@ -914,18 +1294,27 @@ def task_key(task_dir: Path) -> str:
     return h.hexdigest()
 
 
-def evidence_reusable(*, is_negative: bool, nop: Optional[Dict], oracle: Optional[Dict], image: Optional[Dict]) -> bool:
-    """Clean evidence only: the image built, every leg the task needs has a record, and no record
-    carries a run error or an unscored criterion. Anything else is rerun, never trusted."""
-    if image is not None and not image.get("ok", True):
+def evidence_reusable(*, task: Task, nop: Optional[Dict], oracle: Optional[Dict], image: Optional[Dict]) -> bool:
+    """Evidence is reused when it settles the task: this run built the image itself, each record
+    is the task's own, and the verdict the records give is valid or a task reason. A harness
+    problem (a missing leg, a run error, a harness mark, a score that is not a number) is rerun,
+    never trusted; so is evidence of a run without --prebuilt (`image` None), which cannot say
+    what image its legs ran on. A task verdict that carries a verifier mark is settled too:
+    gradio, killed at the memory cap on both legs, was otherwise rebuilt and rerun on every run."""
+    if not isinstance(image, dict) or not image.get("ok"):
         return False
-    need = [nop] if is_negative else [nop, oracle]
-    return all(r is not None and not r.get("error") and not r.get("unscored") for r in need)
+    for rec in (nop, oracle):
+        if rec is not None and (not isinstance(rec, dict) or rec.get("task_id") != task.task_id):
+            return False
+    verdict = validity_from_records([nop] if nop else [], [oracle] if oracle else [], [task])
+    return not harness_problems(verdict)
 
 
-def load_evidence(path: Path) -> Dict[Tuple[str, str], Dict]:
+def load_evidence(path: Path, tasks: Optional[Dict[str, Task]] = None) -> Dict[Tuple[str, str], Dict]:
     """(task_id, key) -> the newest reusable evidence line of `path` ({} when absent). A line that
-    does not parse is skipped: a run stopped mid-write must not block the next one."""
+    does not parse is skipped: a run stopped mid-write must not block the next one. With `tasks`
+    the line's `"reusable": true` is not taken on trust: it must hold again for the line's own
+    records (`evidence_reusable`), so an edited or damaged line settles nothing."""
     out: Dict[Tuple[str, str], Dict] = {}
     if not Path(path).is_file():
         return out
@@ -934,9 +1323,37 @@ def load_evidence(path: Path) -> Dict[Tuple[str, str], Dict]:
             row = json.loads(line)
         except ValueError:
             continue
-        if isinstance(row, dict) and row.get("reusable") and row.get("task_id") and row.get("key"):
-            out[(row["task_id"], row["key"])] = row
+        if not (isinstance(row, dict) and row.get("reusable") is True and row.get("task_id") and row.get("key")):
+            continue
+        if tasks is not None:
+            task = tasks.get(row["task_id"])
+            try:
+                clean = task is not None and evidence_reusable(task=task, nop=row.get("nop"), oracle=row.get("oracle"),
+                                                               image=row.get("image"))
+            except (TypeError, ValueError, AttributeError, KeyError):   # a record of the wrong shape
+                clean = False
+            if not clean:
+                continue
+        out[(row["task_id"], row["key"])] = row
     return out
+
+
+def _new_run_dir(out_dir: Path, run_id: str) -> Tuple[str, Path]:
+    """A run id whose dir under `out_dir` does not exist yet: `run_id`, or `run_id-2`, `-3`, ...
+    Run ids have one-second resolution; the dir was made with exist_ok, so two runs started in
+    one second (a fully reused gate run takes milliseconds) wrote into one dir."""
+    rid, n = run_id, 1
+    while (Path(out_dir) / rid).exists():
+        n += 1
+        rid = f"{run_id}-{n}"
+    return rid, Path(out_dir) / rid
+
+
+def _make_run_dir(run_dir: Path) -> None:
+    try:
+        Path(run_dir).mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        raise CalibError(f"run dir {run_dir} was created by another run started at the same moment; run again")
 
 
 _SIZE_UNITS = {"B": 1e-9, "KB": 1e-6, "MB": 1e-3, "GB": 1.0, "TB": 1e3}
@@ -961,26 +1378,33 @@ def build_cache_gb(runner: Callable) -> Optional[float]:
 
 
 def _write_validity(*, run_dir: Path, out_dir: Path, run_id: str, env: str, prebuilt: bool, images: Dict[str, Dict],
-                    results: Sequence[ValidityResult], reused: Sequence[str], complete: bool) -> Dict:
+                    results: Sequence[ValidityResult], reused: Sequence[str], complete: bool,
+                    keys: Optional[Dict[str, str]] = None, pending: Sequence[str] = (), pointer: bool = True) -> Dict:
     """validity.json + report.md of a gate run. Written after every batch (`complete` false until
-    the last), so a stopped run leaves the verdicts it reached."""
+    the last), so a stopped run leaves the verdicts it reached. `keys` is each judged task's
+    content key (`task_key`): a later run uses a verdict only for the content it was reached on.
+    `pending` names the tasks the run has not reached: they have no verdict, and listing them
+    keeps a stopped run's file from reading as a finished one. `pointer`: a complete run becomes
+    `latest-calib-validate.json` (a re-judge of an older run must not)."""
     doc = {"run_id": run_id, "generated": dt.datetime.now(dt.timezone.utc).isoformat(), "mode": "harbor", "backend": env,
-           "prebuilt": prebuilt, "complete": complete, "images": images, "reused": sorted(reused),
+           "prebuilt": prebuilt, "complete": complete, "pending": sorted(pending), "images": images, "reused": sorted(reused),
+           "keys": {r.task_id: keys[r.task_id] for r in results if r.task_id in (keys or {})},
            "results": [r.to_record() for r in results], "valid": [r.task_id for r in results if r.valid],
            "quarantined": [{"task_id": r.task_id, "eval_id": r.eval_id, "reason": r.reason} for r in results if not r.valid]}
     (run_dir / "validity.json").write_text(json.dumps(doc, indent=1, default=str))
-    lines = [f"# Calibration validity gate · run `{run_id}`" + ("" if complete else " (in progress)"), "",
+    lines = [f"# Calibration validity gate · run `{run_id}`" + ("" if complete else " (not complete)"), "",
              f"tasks: {len(results)} · valid: {len(doc['valid'])} · quarantined: {len(doc['quarantined'])}"
-             f" · reused: {len(doc['reused'])}", "",
+             f" · reused: {len(doc['reused'])} · pending: {len(doc['pending'])}", "",
              "| task | valid | noop hidden | noop rc | noop suite rc | reference hidden | reference rc | reason |",
              "|---|---|---|---|---|---|---|---|"]
     for r in results:
         d = r.details
-        lines.append(f"| {r.task_id} | {'yes' if r.valid else 'NO'} | {r.noop_fix} | {d.get('noop_rc')} | {d.get('noop_suite_rc')} | "
+        valid = ("yes (recall only)" if d.get("recall_only") else "yes") if r.valid else "NO"
+        lines.append(f"| {r.task_id} | {valid} | {r.noop_fix} | {d.get('noop_rc')} | {d.get('noop_suite_rc')} | "
                      f"{r.reference_fix} | {d.get('reference_rc')} | {r.reason or '-'} |")
     (run_dir / "report.md").write_text("\n".join(lines) + "\n")
-    if complete:
-        (Path(out_dir) / "latest-calib-validate.json").write_text(json.dumps({"run_id": run_id, "path": _rel(run_dir)}, indent=1))
+    if complete and pointer:
+        (Path(out_dir) / VALIDITY_POINTER).write_text(json.dumps({"run_id": run_id, "path": _rel(run_dir)}, indent=1))
     return doc
 
 
@@ -1006,8 +1430,7 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
         raise CalibError(f"calib-validate runs through Harbor only (mode container), got {mode!r}")
     if env not in ENVS:
         raise CalibError(f"--env must be one of {ENVS}, got {env!r}")
-    run_id = make_run_id()
-    run_dir = Path(out_dir) / run_id
+    run_id, run_dir = _new_run_dir(Path(out_dir), make_run_id())
     jobs_dir = run_dir / "jobs"
     if prebuilt and env != "docker":
         raise CalibError("--prebuilt builds images locally: docker backend only")
@@ -1030,9 +1453,10 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     if not ids and not dry_run:                           # empty is never "everything" (C16)
         raise CalibError(f"no tasks.jsonl record has a task dir in {tasks_dir}: the gate would judge nothing")
     negative = {t.task_id: bool(t.is_negative) for t in tasks}
+    by_id = {t.task_id: t for t in tasks}
     keys = {tid: task_key(Path(tasks_dir) / tid) for tid in ids}
     evidence_path = Path(out_dir) / EVIDENCE_FILE
-    stored = load_evidence(evidence_path) if reuse else {}
+    stored = load_evidence(evidence_path, by_id) if reuse else {}
     reused = {tid: stored[(tid, keys[tid])] for tid in ids if (tid, keys[tid]) in stored}
     to_run = [tid for tid in ids if tid not in reused]
     if log and reused:
@@ -1057,7 +1481,7 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
         if log:
             log("dry run: nothing written, nothing started")
         return {"run_id": run_id, "argv": argvs, "dry_run": True}
-    run_dir.mkdir(parents=True, exist_ok=True)
+    _make_run_dir(run_dir)
     recs: Dict[str, List[Dict]] = {"nop": [], "oracle": []}
     build_failed: Dict[str, str] = {}
     images: Dict[str, Dict] = {}
@@ -1080,8 +1504,10 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
                 r.details["build_error"] = build_failed[r.task_id][-2000:]
             if r.task_id in reused:
                 r.details["reused_from"] = reused[r.task_id].get("run_id")
+        reached = {r.task_id for r in results}
         return results, _write_validity(run_dir=run_dir, out_dir=Path(out_dir), run_id=run_id, env=env, prebuilt=prebuilt,
-                                        images=images, results=results, reused=list(reused), complete=complete)
+                                        images=images, results=results, reused=list(reused), complete=complete, keys=keys,
+                                        pending=[t.task_id for t in tasks if t.task_id not in reached])
 
     for b, chunk in enumerate(chunks, 1):
         if env == "docker" and (len(chunks) > 1 or prebuilt):
@@ -1127,10 +1553,12 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
         with evidence_path.open("a") as fh:               # after every batch: a stopped run keeps it
             for tid in chunk:
                 nop, ora = batch_recs["nop"].get(tid), batch_recs["oracle"].get(tid)
+                # the key was taken before the batch: a dir edited while it ran is evidence of neither version
+                unchanged = task_key(Path(tasks_dir) / tid) == keys[tid]
                 fh.write(json.dumps({"task_id": tid, "key": keys[tid], "run_id": run_id, "at": now, "nop": nop,
                                      "oracle": ora, "image": images.get(tid),
-                                     "reusable": evidence_reusable(is_negative=negative[tid], nop=nop, oracle=ora,
-                                                                   image=images.get(tid))}, default=str) + "\n")
+                                     "reusable": unchanged and evidence_reusable(task=by_id[tid], nop=nop, oracle=ora,
+                                                                                 image=images.get(tid))}, default=str) + "\n")
         done += chunk
         if b < len(chunks):
             judge(False)
@@ -1152,25 +1580,36 @@ def _leg_argv(leg: str, job: str, ids: Sequence[str], dataset: Path, *, env: str
 
 def run_rejudge(run_dir: Path, *, tasks_path: Path = TASKS_JSONL, out_dir: Optional[Path] = None,
                 log: Optional[Callable] = print) -> Dict:
-    """Recompute a finished gate run's verdicts from its saved job dirs: nothing is built or run.
-    A job whose name contains `-nop` is the nop leg, `-oracle` the oracle leg. The run's image
-    facts, and the verdicts that never came from a job (`image_build_failed`, `no_task_dir`), are
-    kept. Used after a change to the judging rules."""
+    """Recompute a gate run's verdicts from what it saved: nothing is built or run. Used after a
+    change to the judging rules.
+
+    Records: a job dir whose name contains `-nop` is the nop leg, `-oracle` the oracle leg; a task
+    the run reused has no job dir here, so its records are the evidence line of the run it was
+    reused from (a run that reused everything has no job dir at all). Tasks: every task of the
+    run's previous validity.json stays, plus any other recorded task a job names. `no_task_dir`
+    and `image_build_failed` are kept as they are; any other task is judged on the records found,
+    so one whose trials are gone becomes `no_nop_result`, never absent (dropping it let a canary
+    pass on the re-judged file where the run had failed). The run's image facts, keys and pending
+    list are kept: a stopped run stays not complete. `latest-calib-validate.json` is not moved."""
     run_dir = Path(run_dir)
     jobs = sorted(d for d in (run_dir / "jobs").iterdir() if d.is_dir()) if (run_dir / "jobs").is_dir() else []
-    if not jobs:
-        raise CalibError(f"no job dirs under {run_dir / 'jobs'}: nothing to re-judge")
+    prior = json.loads((run_dir / "validity.json").read_text()) if (run_dir / "validity.json").is_file() else {}
+    prior_results = {r["task_id"]: r for r in prior.get("results", [])}
+    if not jobs and not prior_results:
+        raise CalibError(f"no job dirs under {run_dir / 'jobs'} and no verdicts in validity.json: nothing to re-judge")
     recs: Dict[str, List[Dict]] = {"nop": [], "oracle": []}
     for jd in jobs:
         leg = "nop" if "-nop" in jd.name else "oracle" if "-oracle" in jd.name else None
         if leg and (jd / "result.json").is_file():
             recs[leg] += parse_job(jd)
-    prior = json.loads((run_dir / "validity.json").read_text()) if (run_dir / "validity.json").is_file() else {}
-    kept = {r["task_id"]: r for r in prior.get("results", []) if r.get("reason") in ("image_build_failed", "no_task_dir")}
+        elif log:                                         # a job Harbor never finished writing, or not a gate leg
+            log(f"skipped {jd.name}: " + ("no result.json" if leg else "neither a nop nor an oracle job"))
+    kept = {tid: r for tid, r in prior_results.items() if r.get("reason") in ("image_build_failed", "no_task_dir")}
     # a task the run reused has no job dir here: its records are the evidence line of the run it
     # was reused from, so it is re-judged from that line (dropping it would shrink the run)
-    reused_from = {r["task_id"]: (r.get("details") or {}).get("reused_from") for r in prior.get("results", [])
+    reused_from = {tid: (r.get("details") or {}).get("reused_from") for tid, r in prior_results.items()
                    if (r.get("details") or {}).get("reused_from")}
+    keys = prior.get("keys") or {}
     evidence = Path(out_dir) / EVIDENCE_FILE if out_dir else run_dir.parent / EVIDENCE_FILE
     if reused_from and evidence.is_file():
         for line in evidence.read_text().splitlines():
@@ -1178,27 +1617,38 @@ def run_rejudge(run_dir: Path, *, tasks_path: Path = TASKS_JSONL, out_dir: Optio
                 row = json.loads(line)
             except ValueError:
                 continue
-            if reused_from.get(row.get("task_id")) == row.get("run_id") and row.get("nop"):
+            tid = row.get("task_id")
+            if (reused_from.get(tid) == row.get("run_id") and row.get("nop")
+                    and (tid not in keys or row.get("key") == keys[tid])):
                 recs["nop"].append(row["nop"])
                 if row.get("oracle"):
                     recs["oracle"].append(row["oracle"])
     missing = sorted(set(reused_from) - {r["task_id"] for r in recs["nop"]})
     if missing:
         raise CalibError(f"reused tasks with no evidence line in {evidence}: {missing}")
-    seen = {r["task_id"] for leg in recs.values() for r in leg} | set(kept)
-    results = validity_from_records(recs["nop"], recs["oracle"], [t for t in _load_tasks(tasks_path) if t.task_id in seen])
+    recorded = {t.task_id: t for t in _load_tasks(tasks_path)}
+    gone = sorted(set(prior_results) - set(recorded))
+    if gone:                                              # cannot be judged again, and must not vanish
+        raise CalibError(f"{tasks_path} no longer records task(s) this run judged: {gone[:10]}")
+    seen = {r["task_id"] for leg in recs.values() for r in leg} & set(recorded)
+    if jobs and not seen and not prior_results:
+        raise CalibError(f"the job dirs under {run_dir / 'jobs'} name no recorded task of {tasks_path}")
+    judged = [t for tid, t in recorded.items() if tid in seen or tid in prior_results]
+    results = validity_from_records(recs["nop"], recs["oracle"], judged)
     for r in results:
         if r.task_id in kept:
             r.valid, r.reason, r.noop_fix, r.reference_fix = False, kept[r.task_id]["reason"], None, None
             r.details.update(kept[r.task_id].get("details") or {})
         if r.task_id in reused_from:
             r.details["reused_from"] = reused_from[r.task_id]
+    pending = sorted(set(prior.get("pending") or []) - {r.task_id for r in results})
     doc = _write_validity(run_dir=run_dir, out_dir=Path(out_dir) if out_dir else run_dir.parent,
                           run_id=str(prior.get("run_id") or run_dir.name), env=str(prior.get("backend") or "docker"),
                           prebuilt=bool(prior.get("prebuilt")), images=prior.get("images") or {}, results=results,
-                          reused=prior.get("reused") or [], complete=True)
+                          reused=prior.get("reused") or [], complete=not pending, keys=keys, pending=pending, pointer=False)
     if log:
-        log(f"re-judged {len(results)} task(s): valid {len(doc['valid'])} · quarantined {len(doc['quarantined'])}")
+        log(f"re-judged {len(results)} task(s): valid {len(doc['valid'])} · quarantined {len(doc['quarantined'])}"
+            + (f" · pending {len(pending)}" if pending else ""))
     return {"run_id": doc["run_id"], "run_dir": str(run_dir), "valid": doc["valid"], "quarantined": doc["quarantined"]}
 
 
@@ -1461,12 +1911,13 @@ def _write_registry(path: Path, entry: Dict) -> None:
                           yaml.safe_dump(body, sort_keys=False, width=100, allow_unicode=True))
 
 
-def _write_tasks_jsonl(tasks: Sequence[Task], path: Path) -> None:
-    Path(path).write_text("".join(json.dumps(t.to_record(), sort_keys=True) + "\n" for t in tasks))
-
-
 def run_split(*, seed: Optional[int], check: bool, unseal_test: bool, registry_path: Path = REGISTRY_FILE,
               tasks_path: Path = TASKS_JSONL, class_dir: Path = CALIB_DIR / CLASS_NAME, log: Optional[Callable] = print) -> int:
+    """Assign (one draw per project, K9), compare the seal, and only then write: the symlink
+    dirs, the manifests and the registry's `splits` block. tasks.jsonl is never written (K17).
+    A run the seal refuses returns 1 having written nothing. The order matters: `write_splits`
+    once ran before the comparison, so a run that printed "Nothing written" had already put
+    sealed test tasks under splits/train."""
     registry = load_calib_registry(registry_path)
     tasks_dir = Path(class_dir) / "tasks"
     splits_dir = Path(class_dir) / "splits"
@@ -1474,43 +1925,44 @@ def run_split(*, seed: Optional[int], check: bool, unseal_test: bool, registry_p
         if log:
             log(f"no tasks at {tasks_path} (run calib-build first)")
         return 2
-    tasks = splitmod.load_tasks_jsonl(tasks_path)
+    tasks = _load_tasks(tasks_path)
+    old_seed = int(registry["splits"]["seed"])
     if check:
-        ok, msg = splitmod.check_seal(registry, tasks_dir)
+        ok, msg = splitmod.check_seal(registry, tasks_dir, assignment=splitmod.assign(tasks, seed=old_seed))
         if log:
             log(msg)
         return 0 if ok else 1
-    seed = int(registry["splits"]["seed"]) if seed is None else int(seed)
-    fractions = tuple(float(x) for x in registry["splits"]["fractions"])
-    assignment = splitmod.assign(tasks, seed=seed, fractions=fractions)  # type: ignore[arg-type]
-    for w in splitmod.check_balance(tasks):
-        if log:
-            log(f"WARNING: {w}")
-    cutoffs = splitmod.load_cutoffs(REPO / str(registry["cutoffs"]))
-    new_tasks = []
-    for t in tasks:
-        rec = t.to_record()
-        rec["split"] = assignment[t.task_id]
-        rec["contamination"] = {m: splitmod.contamination_bin(t.disclosure_date, m, cutoffs) for m in sorted(cutoffs)}
-        new_tasks.append(Task(**rec))
-    splitmod.write_splits(new_tasks, assignment, splits_dir=splits_dir, class_dir=Path(class_dir), seed=seed)
-    test_pairs = [(t.task_id, splitmod.dir_hash(tasks_dir / t.task_id)) for t in new_tasks if assignment[t.task_id] == "test"]
-    new_hash = splitmod.seal_hash(test_pairs)
+    seed = old_seed if seed is None else int(seed)
+    assignment = splitmod.assign(tasks, seed=seed)
+    no_dir = sorted(t.task_id for t in tasks if not (tasks_dir / t.task_id).is_dir())
+    if no_dir:
+        raise CalibError(f"tasks.jsonl names task(s) with no dir under {tasks_dir}: {no_dir[:10]}")
+    test_ids = sorted(tid for tid, s in assignment.items() if s == "test")
+    new_hash = splitmod.seal_for(tasks_dir, test_ids) if test_ids else ""     # no test task: nothing to seal
     old_hash = str(registry["splits"].get("test_hash") or "")
     if old_hash and old_hash != new_hash and not unseal_test:
         if log:
             log(f"REFUSED: the test split is sealed ({old_hash[:12]}…) and this assignment would change it "
-                f"({new_hash[:12]}…); pass --unseal-test to reseal deliberately. Nothing written.")
+                f"({new_hash[:12] or 'no test task'}…); pass --unseal-test to reseal deliberately. Nothing written.")
         return 1
-    _write_tasks_jsonl(new_tasks, tasks_path)
+    if log:
+        for w in splitmod.check_balance(tasks):
+            log(f"WARNING: {w}")
+        log("balance, reported and not enforced (stratum: " + " / ".join(SPLITS) + "):")
+        for st, row in splitmod.balance(tasks, assignment).items():
+            log(f"  {st}: " + " / ".join(str(row[s]) for s in SPLITS))
+        if not test_ids:
+            log("WARNING: no task drew the test split; the seal stays empty")
+    splitmod.write_splits(tasks, assignment, splits_dir=splits_dir, class_dir=Path(class_dir), seed=seed)
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    registry["splits"].update({"seed": seed, "counts": splitmod.counts(new_tasks, assignment), "test_hash": new_hash,
-                               "sealed_at": today if (not old_hash or old_hash != new_hash) else registry["splits"]["sealed_at"],
+    registry["splits"].update({"seed": seed, "fractions": splitmod.shares(), "counts": splitmod.counts(tasks, assignment),
+                               "test_hash": new_hash,
+                               "sealed_at": today if old_hash != new_hash else registry["splits"]["sealed_at"],
                                "manifests": {s: _rel(splitmod.manifest_path(s, splits_dir)) for s in SPLITS}})
     _write_registry(registry_path, registry)
     if log:
         c = registry["splits"]["counts"]
-        log(f"assigned {len(new_tasks)} tasks (seed {seed}): train {c['train']} · validation {c['validation']} · "
+        log(f"assigned {len(tasks)} tasks (seed {seed}): train {c['train']} · validation {c['validation']} · "
             f"test {c['test']} · negatives {c['negatives']}; test_hash {new_hash[:12]}…; wrote {splits_dir} and {_rel(registry_path)}")
     return 0
 
@@ -1677,6 +2129,8 @@ def _validate_main(argv: List[str]) -> int:
                     help="recompute a finished run's verdicts from its saved jobs; nothing is built or run")
     args = ap.parse_args(argv)
     if args.rejudge:
+        if args.only is not None or args.dry_run:         # it re-judges the whole run and rewrites its validity.json
+            raise CalibError("--rejudge recomputes every verdict of a saved run: it takes no --only and has no --dry-run")
         res = run_rejudge(Path(args.rejudge))
     else:
         res = run_validate(out_dir=Path(args.out), mode=args.mode, dry_run=args.dry_run, env=args.env,
@@ -1719,6 +2173,10 @@ def _run_main(argv: List[str]) -> int:
     ap.add_argument("--ablation", default=None, choices=ABLATIONS)
     ap.add_argument("--anchor", action="store_true", help="only the registry's anchor tasks (monthly drift check)")
     ap.add_argument("--unseal-test", action="store_true", dest="unseal_test")
+    ap.add_argument("--validity", default="latest", metavar="latest|RUN_DIR",
+                    help="the gate run whose valid tasks are run (default: the one latest-calib-validate.json names)")
+    ap.add_argument("--allow-incomplete-validity", action="store_true", dest="allow_incomplete_validity",
+                    help="run on what is valid so far: accept an unfinished gate run and leave out tasks with no verdict")
     ap.add_argument("--baseline", default="ours", help="entry of evals/calib/baselines.yaml")
     ap.add_argument("--allow-disabled", action="store_true", dest="allow_disabled")
     ap.add_argument("--env", default="docker", choices=ENVS, help="Harbor environment backend (-e)")
@@ -1727,11 +2185,12 @@ def _run_main(argv: List[str]) -> int:
     ap.add_argument("--harbor-bin", default="harbor", dest="harbor_bin")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
-    run_calib(split=args.split, model=args.model, trials=args.trials, budget_usd=args.budget_usd, condition=args.condition,
-              concurrency=args.concurrency, ablation=args.ablation, anchor=args.anchor, unseal_test=args.unseal_test,
-              out_dir=Path(args.out), dry_run=args.dry_run, harbor_bin=args.harbor_bin, env=args.env,
-              baseline=args.baseline, allow_disabled=args.allow_disabled)
-    return 0
+    res = run_calib(split=args.split, model=args.model, trials=args.trials, budget_usd=args.budget_usd,
+                    condition=args.condition, concurrency=args.concurrency, ablation=args.ablation, anchor=args.anchor,
+                    unseal_test=args.unseal_test, out_dir=Path(args.out), dry_run=args.dry_run, harbor_bin=args.harbor_bin,
+                    env=args.env, baseline=args.baseline, allow_disabled=args.allow_disabled, validity=args.validity,
+                    allow_incomplete_validity=args.allow_incomplete_validity)
+    return 0 if args.dry_run or res.get("complete", True) else 1
 
 
 def _compare_main(argv: List[str]) -> int:
