@@ -3,7 +3,7 @@
     harbor run -p evals/calib/egress/splits/train -a evals.agent.harbor_agent:SecurityAgent \
         -m anthropic/claude-sonnet-5-5 --ak condition=class-blind --ak budget_usd=0.50 -k 3 -n 4
 
-`SecurityAgent` keeps OUR model loop (`evals.agent.loop.run_trial`: six argv tools, strict
+`SecurityAgent` keeps OUR model loop (`evals.agent.loop.run_trial`: seven argv tools, strict
 schemas, `prices.yaml` cost, BudgetGuard) and runs it on the HOST, outside the box; every tool
 reaches the sandbox through `HarborEnv`, a pure adapter from our `Env.exec(argv)` to Harbor's
 `BaseEnvironment.exec(shell string, cwd=/app)` via `shlex.join`. The agent never reads `/tests`:
@@ -17,7 +17,9 @@ nothing. The model is required too (`-m`; loop refuses an unpriced one).
 
 Outputs: `/logs/artifacts/report.json` (uploaded from a temp file; the separate verifier reads
 it), `<logs_dir>/trajectory.json` (ATIF v1.8, `to_atif`), and `AgentContext` tokens / cost /
-metadata (condition, stop reason, prompt hashes).
+metadata (condition, stop reason, failure reason, whether a report was delivered, prompt hashes),
+filled for every way a trial ends. A trial the API failed leaves `run` as the SDK's exception; an
+agent timeout stops the loop thread too (`SecurityAgent.run`).
 
 `SastAgent` (amendment A4) wraps a static analyser as a baseline: runs `--ak invocation=…` in
 /app, downloads its output, converts it with `--ak adapter=module:function` (W-D's
@@ -200,6 +202,8 @@ class HarborEnv:
         try:
             r = self._await(self.environment.exec(cmd, cwd=self.cwd, timeout_sec=timeout_s), timeout_s)
         except concurrent.futures.CancelledError:
+            if not self._cancelled():             # not our abort: the event loop itself is going away
+                raise
             return ExecResult(124, "", "cancelled: the trial was stopped", time.monotonic() - t0, timed_out=True)
         except (asyncio.TimeoutError, TimeoutError):
             return ExecResult(124, "", f"timeout after {timeout_s}s", time.monotonic() - t0, timed_out=True)

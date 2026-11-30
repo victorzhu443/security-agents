@@ -481,6 +481,30 @@ def test_harbor_env_refuses_to_start_a_command_after_cancel():
     assert len(fake.execs) == 1                       # nothing reached the sandbox
 
 
+def test_harbor_env_only_absorbs_a_cancellation_the_trial_asked_for():
+    import concurrent.futures
+    import threading
+    cancel = threading.Event()
+    env = ha.HarborEnv(FakeEnvironment(), cancel=cancel)
+
+    def loop_going_away(value, timeout_s=None):
+        value.close()
+        raise concurrent.futures.CancelledError()
+
+    env._await = loop_going_away
+    with pytest.raises(concurrent.futures.CancelledError):          # not the trial's cancel: not a tool timeout
+        env.exec(["ls"])
+
+    def aborted(value, timeout_s=None):
+        value.close()
+        cancel.set()
+        raise concurrent.futures.CancelledError()
+
+    env._await = aborted
+    r = env.exec(["ls"])
+    assert r.timed_out and r.returncode == 124 and "cancelled" in r.stderr
+
+
 def test_trajectory_and_context_written_even_when_the_loop_raises(tmp_path):
     class Boom:
         messages = SimpleNamespace(stream=lambda **kw: (_ for _ in ()).throw(RuntimeError("kaboom")))
