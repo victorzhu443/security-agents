@@ -255,6 +255,8 @@ def _sealable(tmp_path: Path, n: int = 24):
     jl.write_text("".join(json.dumps(t.to_record(), sort_keys=True) + "\n" for t in tasks))
     reg = yaml.safe_load(REGISTRY_FILE.read_text())
     reg["tasks"] = str(jl)
+    # the fixture starts unsealed whatever the real registry holds (it is sealed once the split is made)
+    reg["splits"].update({"test_hash": "", "sealed_at": "", "counts": {"train": 0, "validation": 0, "test": 0, "negatives": 0}})
     regp = tmp_path / "egress.yaml"
     regp.write_text(yaml.safe_dump(reg, sort_keys=False))
     return class_dir, jl, regp, tasks

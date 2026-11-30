@@ -792,7 +792,9 @@ def test_registry_entry_has_every_readme_field():
     fields = {m.group(1) for m in re.finditer(r"^\| `([a-z_]+)(?:\.[a-z_]+)?` \|", readme, re.M)}
     assert fields <= set(e), fields - set(e)
     assert e["id"] == EVAL_ID and e["tasks"] == "evals/calib/egress/tasks.jsonl" and e["harbor_version"] == "0.27.0"
-    assert e["splits"]["test_hash"] == "" and e["splits"]["counts"] == {"train": 0, "validation": 0, "test": 0, "negatives": 0}
+    # unsealed (empty hash, zero counts) or sealed (a sha256 and the counts it was sealed with)
+    assert re.fullmatch(r"|[0-9a-f]{64}", e["splits"]["test_hash"]) and set(e["splits"]["counts"]) == {"train", "validation", "test", "negatives"}
+    assert (e["splits"]["test_hash"] == "") == (sum(e["splits"]["counts"].values()) == 0)
     assert e["splits"]["fractions"] == [0.5, 0.2, 0.3] and e["anchor"] == []
     assert e["primary_metric"] == {"name": "class_blind_recall_and_fpr", "split": "test", "condition": "class-blind", "ci": "wilson95"}
     assert e["conditions"] == ["class-blind", "class-aware", "class-blind+no_verifier"]
