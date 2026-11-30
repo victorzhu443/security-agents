@@ -874,13 +874,13 @@ def test_semgrep_bandit_pysa_adapters():
     _check_report(rep, "semgrep")
     assert rep["findings"] == [{"id": "python.requests.security.disabled-cert-validation", "file": "pkg/a.py", "line": 3,
                                 "evidence": "python.requests.security.disabled-cert-validation: cert validation off",
-                                "status": "open", "severity": "medium"}]
+                                "status": "open", "severity": "medium", "property": "P0"}]
     bd = {"results": [{"test_id": "B310", "test_name": "blacklist", "filename": "./pkg/b.py", "line_number": 12,
                        "issue_severity": "MEDIUM", "issue_text": "Audit url open"}]}
     rep = sast.bandit_to_report(bd)
     _check_report(rep, "bandit")
     assert rep["findings"][0] == {"id": "B310", "file": "pkg/b.py", "line": 12, "evidence": "B310: blacklist",
-                                  "status": "open", "severity": "medium"}
+                                  "status": "open", "severity": "medium", "property": "P4"}
     py = [{"code": 5001, "name": "Server-side request forgery", "path": "pkg/c.py", "line": 9}, "junk"]
     rep = sast.pysa_to_report(py)
     _check_report(rep, "pysa")
@@ -888,6 +888,35 @@ def test_semgrep_bandit_pysa_adapters():
     assert sast.pysa_to_report({"issues": py})["findings"] == rep["findings"]
     assert sast.semgrep_to_report({})["findings"] == [] and sast.bandit_to_report({"results": []})["findings"] == []
     assert set(sast.ADAPTERS) == {"sarif", "semgrep", "bandit", "pysa"}
+
+
+def test_every_sast_finding_carries_its_class_from_a_rule_map():
+    """K1: the adapters stamped the report P4 and gave findings no class, so with "a finding
+    without a class counts" every semgrep or bandit hit, whatever it was about, was a P4 finding."""
+    sg = {"results": [
+        {"check_id": "python.django.security.injection.ssrf.ssrf-injection-requests", "path": "a.py", "start": {"line": 1}},
+        {"check_id": "rules.outbound-fetch", "path": "a.py", "start": {"line": 2},
+         "extra": {"metadata": {"cwe": ["CWE-918: Server-Side Request Forgery (SSRF)"]}}},
+        {"check_id": "python.requests.security.disabled-cert-validation", "path": "a.py", "start": {"line": 3},
+         "extra": {"metadata": {"cwe": ["CWE-295: Improper Certificate Validation"]}}},
+        {"check_id": "python.lang.security.audit.eval-detected", "path": "a.py", "start": {"line": 4}}]}
+    assert [f["property"] for f in sast.semgrep_to_report(sg)["findings"]] == ["P4", "P4", "P0", "P0"]
+    bd = {"results": [{"test_id": tid, "test_name": "n", "filename": "b.py", "line_number": i}
+                      for i, tid in enumerate(("B310", "B113", "B501", "B608"), 1)]}
+    assert [f["property"] for f in sast.bandit_to_report(bd)["findings"]] == ["P4", "P2", "P9", "P0"]
+    sarif = {"runs": [{"tool": {"driver": {"rules": [{"id": "py/url-fetch", "properties": {"tags": ["security", "external/cwe/cwe-918"]}}]}},
+                       "results": [{"ruleId": rule, "locations": [{"physicalLocation": {"artifactLocation": {"uri": "c.py"},
+                                                                                         "region": {"startLine": i}}}]}
+                                   for i, rule in enumerate(("py/full-ssrf", "py/url-fetch", "py/sql-injection"), 1)]}]}
+    assert [f["property"] for f in sast.sarif_to_report(sarif, tool="codeql")["findings"]] == ["P4", "P4", "P0"]
+    py = [{"code": 5001, "name": "Server-side request forgery", "path": "c.py", "line": 9},
+          {"code": 5002, "name": "Possible shell injection", "path": "c.py", "line": 10}]
+    assert [f["property"] for f in sast.pysa_to_report(py)["findings"]] == ["P4", "P0"]
+    for rep in (sast.semgrep_to_report(sg), sast.bandit_to_report(bd), sast.pysa_to_report(py)):
+        assert all(re.fullmatch(r"P[0-9]", f["property"]) for f in rep["findings"])
+    assert sast.rule_property("semgrep", "x", cwes=["cwe-918"]) == "P4" and sast.rule_property("bandit", "B999") == "P0"
+    assert sast.rule_property("semgrep", "python.lang.pssrfx") == "P0"            # a token, not a substring
+    assert set(sast.BANDIT_CLASSES.values()) | set(sast.CWE_CLASSES.values()) <= {f"P{i}" for i in range(10)}
 
 
 # ----------------------------------------------------------------- card
