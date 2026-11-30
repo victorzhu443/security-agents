@@ -50,7 +50,8 @@ Decisions recorded here (the brief asked for each to be documented):
 * **PR resolution** is `gh api repos/<owner>/<repo>/pulls/<n>` (the user's own `gh` login),
   cached as one JSON file per PR under `--gh-cache DIR` (never committed). An unauthenticated
   or rate-limited `gh` stops further calls for the run and the gap is reported in the funnel
-  (`pr_unresolved`); nothing retries or routes around it.
+  (`pr_unresolved`); nothing retries or routes around it. Only an answer is cached (the pull
+  request's record, or a 404); a timeout or a connection error is asked again on the next run.
 * **`dedupe` key**: `(project, fix_commit)` when `fix_commit` is set; `(project, sorted fix_refs)`
   when the record has refs but no single commit (two advisories naming the same PR); records
   with no refs are never collapsed. The earliest `disclosure_date` (then lowest id) is kept.
@@ -461,10 +462,17 @@ def candidate_from_osv(adv: dict, *, ecosystem: str = "PyPI", source: str = "osv
 PRResolver = Callable[[str], str]
 
 
+#: gh's way of saying the pull request does not exist: an answer, unlike any other failure.
+_GH_NOT_FOUND = re.compile(r"HTTP 404|Not Found", re.I)
+
+
 class GhPRResolver:
     """`gh api repos/<owner>/<repo>/pulls/<n>`, one cached JSON file per PR under `cache_dir`.
     Uses the user's own `gh` login; an auth or rate-limit failure disables further calls for
-    this instance (`disabled_reason`) — no retries, no other route."""
+    this instance (`disabled_reason`) — no retries, no other route. Only an answer is cached:
+    the pull request's record, or that there is none (404). A timeout, a connection or server
+    error and unparseable output are asked again on the next run; a timeout used to be written
+    to the cache, and the pull request then had no merge commit until the cache was cleared."""
 
     def __init__(self, cache_dir: Path, *, runner: Optional[Callable[[Sequence[str]], Tuple[int, str, str]]] = None) -> None:
         self.cache_dir = Path(cache_dir)
@@ -497,6 +505,8 @@ class GhPRResolver:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except ValueError:
                 data = None
+            if not isinstance(data, dict) or ("error" in data and not _GH_NOT_FOUND.search(str(data["error"]))):
+                data = None                         # a failure an earlier run cached as the answer
         if data is None:
             if self.disabled_reason:
                 return ""
@@ -508,10 +518,14 @@ class GhPRResolver:
             if rc != 0 and any(s in low for s in ("rate limit", "authentication", "not logged", "401", "403", "command not found")):
                 self.disabled_reason = (err or f"gh exit {rc}").strip().splitlines()[0][:200]
                 return ""
+            if rc != 0 and not _GH_NOT_FOUND.search(err or ""):
+                return ""                           # no answer (timeout, connection, server error): ask again
             try:
                 data = json.loads(out) if rc == 0 else {"error": (err or f"gh exit {rc}").strip()[:500]}
             except ValueError:
-                data = {"error": f"unparseable gh output (rc {rc})"}
+                return ""
+            if not isinstance(data, dict):
+                return ""
             path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
         if data.get("merged") is True and isinstance(data.get("merge_commit_sha"), str):
             return data["merge_commit_sha"].lower()

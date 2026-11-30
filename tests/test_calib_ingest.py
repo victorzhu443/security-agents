@@ -352,3 +352,32 @@ def test_the_selection_file_lists_the_renamed_repositories():
     assert keys["litellm"] == {"berriai/litellm"}                        # two spellings need no alias: the key is lowercased
     # no other distribution is filed under two repositories (the one left is a misattributed record, excluded as such)
     assert {p for p, ks in keys.items() if len(ks) > 1} == {"pyjwt"}
+
+
+def test_a_gh_failure_is_not_cached_as_the_pull_requests_answer(tmp_path):
+    """B13: a `gh` timeout was written to the cache as the answer, so the pull request had no
+    merge commit on every later run until the cache directory was cleared."""
+    calls = []
+    answers = [(124, "", "gh: timed out"), (1, "", "error connecting to api.github.com"), (0, "not json", ""),
+               (0, json.dumps({"merge_commit_sha": "C" * 40, "merged": True}), "")]
+
+    def runner(argv):
+        calls.append(argv)
+        return answers[len(calls) - 1]
+
+    r = GhPRResolver(tmp_path, runner=runner)
+    url = "https://github.com/o/r/pull/5"
+    assert [r(url), r(url), r(url)] == ["", "", ""] and not r.cache_path("o", "r", "5").exists()
+    assert r(url) == "c" * 40 and r(url) == "c" * 40 and len(calls) == 4         # asked until answered, then cached
+    # a cache file left by an earlier run with such a failure in it is asked again
+    stale = GhPRResolver(tmp_path / "stale", runner=lambda argv: (0, json.dumps({"merge_commit_sha": "d" * 40, "merged": True}), ""))
+    stale.cache_path("o", "r", "5").write_text(json.dumps({"error": "gh: timed out"}))
+    assert stale(url) == "d" * 40
+    # "no such pull request" IS an answer: asked once
+    gone_calls = []
+
+    def gone(argv):
+        gone_calls.append(argv)
+        return 1, "", "gh: Not Found (HTTP 404)"
+    g = GhPRResolver(tmp_path / "gone", runner=gone)
+    assert g(url) == "" and g(url) == "" and len(gone_calls) == 1 and not g.disabled_reason
