@@ -63,6 +63,7 @@ import tomllib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import yaml
@@ -277,7 +278,7 @@ def parse_reward_details(obj: Any) -> Dict[str, Dict[str, Any]]:
 #: Why a trial is in no metric: the verifier's marks (evals.calib.UNSCORED_REASONS), the image
 #: contract (K4), and the two reasons only the runner can see.
 UNSCORED_REASONS = VERIFIER_UNSCORED_REASONS + ("image_contract_mismatch", "missing_rewards", "agent_exception",
-                                                "agent_api_error")
+                                                "agent_api_error", "unknown_task")
 #: `failure_reason` of a trial our agent ended on a model-API failure: `api: <SDK class name>...`.
 AGENT_API_FAILURE = "api: "
 
@@ -443,12 +444,12 @@ def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCO
                   recall_only: bool = False) -> Dict:
     """One trial's outcome. Positive: passed iff every score in `requires` is 1.0. Negative:
     passed iff `fp` is 1.0 (no class finding) and every score in `requires` other than recall is
-    1.0. `recall_only` (K16, a positive whose hidden test cannot run without the reference fix's
+    1.0. A record with no `task` is unscored (`unknown_task`). `recall_only` (K16, a positive whose hidden test cannot run without the reference fix's
     own files): fix is not measured, reported as None and not required. An unscored trial (`unscored_state`) has all scores 0, is not passed and enters no
     metric; a Harbor exception alone does not make a trial unscored (K2). recall on a negative and
     fp on a positive are "not-applicable" and reported as None. `no_answer`: the verifier found no
     valid report; the trial is scored and reported apart."""
-    is_neg = bool(task.is_negative) if task is not None else bool((rec.get("rewards") or {}).get("is_negative", 0))
+    is_neg = bool(task.is_negative) if task is not None else False
     rewards = rec.get("rewards")
     details = rec.get("details") or {}
     if "unscored" in rec:
@@ -456,6 +457,11 @@ def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCO
     else:
         unscored, unscored_reason = unscored_state(str(rec.get("error") or "").split(":")[0], rewards, details,
                                                    failure_reason=str(rec.get("failure_reason") or ""))
+    if task is None and not unscored:
+        # a record of a task the task list does not name: positive or negative is unknown, so it
+        # enters no metric. Assumed positive, a negative's "not-applicable" recall of 1.0 raised
+        # recall from 0.6 to 0.778 and its false positives vanished.
+        unscored, unscored_reason = True, "unknown_task"
     error = unscored or not isinstance(rewards, dict)
     if "no_answer" in rec:
         no_answer, no_answer_reason = bool(rec["no_answer"]), str(rec.get("no_answer_reason") or "")
@@ -637,7 +643,7 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
         o = trial_outcome(rec, task, requires, recall_only=rec["task_id"] in recall_only)
         o["split"] = task.split if task else ""
         o["stratum"] = splitmod.stratum(task) if task else "|"
-        o["contamination_bin"] = (splitmod.contamination_bin(task.disclosure_date, model or "", cutoffs)
+        o["contamination_bin"] = (splitmod.contamination_bin(task.disclosure_date, model_id(model), cutoffs)
                                   if task else "unknown")
         outs.append(o)
     overall = _block(outs, trials)
@@ -678,7 +684,7 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
         "harbor_version": HARBOR_VERSION, "toolkit_version": toolkit_version(), "git_sha": git_sha(),
         "overall": overall, "evals": {EVAL_ID: overall},
         "splits": by_split, "strata": by_stratum,
-        "contamination": {"model": model, "cutoff": str(cutoffs.get(model or "", "unknown")), "bins": by_bin},
+        "contamination": {"model": model, "cutoff": str(cutoffs.get(model_id(model), "unknown")), "bins": by_bin},
         "exclusions": _exclusions(registry),
         "power_note": power_note(n_pos_tasks, p0, POWER_DELTA),
         "prompt_hashes": {"run": dict(prompt_hashes or {}), "registry": pinned, "pinned": is_pinned, "drift": drift},
@@ -829,8 +835,10 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
     tasks_by_id = {t["task_id"]: t for t in summary["tasks"]}
     for rec in records:
         t = tasks_by_id.get(rec["task_id"], {})
-        o2 = trial_outcome(rec, None, summary["requires"], recall_only=bool(t.get("recall_only")))
-        o2["is_negative"] = t.get("is_negative", o2["is_negative"])
+        # graded as the task it is (positive or negative, from the summary's task row): recomputed
+        # with no task, a negative with a false positive printed recall 1, fp —, pass
+        kind = SimpleNamespace(is_negative=bool(t["is_negative"])) if t else None
+        o2 = trial_outcome(rec, kind, summary["requires"], recall_only=bool(t.get("recall_only")))
         s = o2["scores"]
         fmt = lambda v: "—" if v is None else f"{v:g}"  # noqa: E731
         lines.append(f"| {rec['task_id']} | {rec.get('trial')} | {t.get('split', '')} | {t.get('contamination_bin', '')} | "
@@ -846,6 +854,13 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
 
 
 # ----------------------------------------------------------------- calib-run
+
+def model_id(model: Optional[str]) -> str:
+    """A `--model` value without its provider prefix (`anthropic/claude-x` -> `claude-x`): the
+    agent takes `-m <provider>/<model>` and strips the prefix itself, and the cutoffs file is
+    keyed by the bare id. Looked up with the prefix on, every task fell in the `unknown` bin."""
+    return str(model or "").rsplit("/", 1)[-1]
+
 
 def _load_tasks(path: Path) -> List[Task]:
     """tasks.jsonl as the build wrote it (the gate, preflight and the negatives need no split)."""

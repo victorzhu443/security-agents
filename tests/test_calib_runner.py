@@ -1484,6 +1484,47 @@ def test_an_api_failure_under_the_agent_is_unscored_whatever_harbor_calls_it(tmp
     assert "no answer: 2 (stop reasons: timeout 1, truncated 1)" in report
 
 
+def test_the_trials_table_grades_a_negative_as_a_negative(tmp_path: Path):
+    """G13: the report recomputed each row with no task, so a negative with a false positive
+    printed recall 1, fp —, pass while summary.json had it failing."""
+    s, recs = _summary(tmp_path)
+    report = R.render_calib_report({**s, "run_id": "r"}, recs)
+    row = [c.strip() for c in next(l for l in report.splitlines() if l.startswith("| P4-neg-z-clean | 1 ")).split("|")]
+    head = [c.strip() for c in next(l for l in report.splitlines() if l.startswith("| task | trial ")).split("|")]
+    cell = dict(zip(head, row))
+    assert (cell["neg"], cell["recall"], cell["fp"], cell["passed"]) == ("yes", "—", "1", "FAIL")
+    clean = dict(zip(head, [c.strip() for c in next(l for l in report.splitlines() if l.startswith("| P4-neg-z-clean | 2 ")).split("|")]))
+    assert (clean["fp"], clean["passed"]) == ("0", "pass")
+    by = {t["task_id"]: t for t in s["tasks"]}
+    assert by["P4-neg-z-clean"]["passes"] == 1                      # the table and the summary agree
+
+
+def test_the_cutoff_is_looked_up_without_the_provider_prefix(tmp_path: Path):
+    """G14: the agent asks for `-m <provider>/<model>` and strips the prefix itself; the runner
+    looked the cutoff up with the prefix on, so every task fell in the `unknown` bin, silently."""
+    plain, _ = _summary(tmp_path, model="claude-fable-5-1")
+    prefixed, _ = _summary(tmp_path, model="anthropic/claude-fable-5-1")
+    bins = lambda s: {k: v["tasks"] for k, v in s["contamination"]["bins"].items()}
+    assert bins(plain) == {"pre": 3, "post": 2, "unknown": 0} == bins(prefixed)
+    assert prefixed["contamination"]["cutoff"] == "2026-06" and prefixed["model"] == "anthropic/claude-fable-5-1"
+    assert bins(_summary(tmp_path, model="other/no-such-model")[0]) == {"pre": 0, "post": 0, "unknown": 5}
+    assert R.model_id("anthropic/claude-fable-5-1") == "claude-fable-5-1" and R.model_id(None) == "" and R.model_id("m") == "m"
+
+
+def test_a_record_of_an_unknown_task_is_never_scored_as_a_positive(tmp_path: Path):
+    """G18: a record whose task is not in tasks.jsonl was treated as a positive. With the
+    negatives missing from the task list, recall moved from 0.6 to 0.778 and FPR became None."""
+    recs = R.parse_job(write_job(tmp_path / "job"))
+    known = {k: v for k, v in TASKS.items() if not k.startswith("P4-neg")}
+    full, part = _sum(recs, trials=2)["overall"], _sum(recs, known, trials=2)["overall"]
+    assert part["recall"] == full["recall"] and part["positives"] == full["positives"] == 5
+    assert (part["negatives"], part["fpr"]) == (0, None) and part["tasks"] == 3
+    assert part["n_unscored"] == full["n_unscored"] + 4 and part["unscored_reasons"]["unknown_task"] == 4
+    o = R.trial_outcome({"task_id": "P4-who", "rewards": dict(OK_R), "unscored": False}, None)
+    assert o["unscored"] and o["unscored_reason"] == "unknown_task" and not o["passed"] and o["scores"]["recall"] == 0.0
+    assert "unknown_task" in R.UNSCORED_REASONS
+
+
 # ----------------------------------------------------------------- statistics (K10)
 
 def _k_trials(tmp_path: Path, passes: Dict[str, List[bool]], tasks: Dict[str, Task], name: str = "k") -> List[Dict]:
