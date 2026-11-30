@@ -10,9 +10,12 @@
 #    names to base and applies the patch. Every git call is in verify.py's BaseGit: --git-dir the
 #    base, --work-tree /app, a private index, no user or system config, no hooks. A pre-step that
 #    cannot finish is a harness error: the marker /logs/verifier/verifier_error, first word why.
-# 2. RewardKit scores every dimension directory here (recall/ fix/ claim_fidelity/ scope_safety/
-#    fp/) and writes /logs/verifier/reward.json + reward-details.json. RewardKit is baked into
-#    the image at /opt/rewardkit (uvx would need the network).
+# 2. `verify.py run-commands`: the fix test, the suite and the report's claim oracles, one at a
+#    time in that order, each under its budget -> /logs/verifier/commands.json (K8).
+# 3. RewardKit scores every dimension directory here (recall/ fix/ claim_fidelity/ scope_safety/
+#    fp/) and writes /logs/verifier/reward.json + reward-details.json. Its criteria read the
+#    files above and run nothing. RewardKit is baked into the image at /opt/rewardkit (uvx would
+#    need the network).
 #
 # The paths are the container's; each can be named by an environment variable so the unit tests
 # run this file with bash against temp dirs (as criteria.py does for its own dirs).
@@ -36,6 +39,11 @@ export CALIB_PROJECT_PYTHON="$(command -v python)"
 rc=$?
 if [ "$rc" -ne 0 ] && [ ! -s "$VERIFIER/verifier_error" ]; then
   echo "prestep_crashed: verify.py prestep exited $rc" > "$VERIFIER/verifier_error"
+fi
+# K8: the fix test, the suite, then the claim oracles, one at a time, each under its budget;
+# the results go to /logs/verifier/commands.json and no criterion starts a process.
+if [ ! -e "$VERIFIER/verifier_error" ]; then
+  "$VPY" -I "$TESTS/verify.py" run-commands || echo "verifier: run-commands exited $?" >&2
 fi
 # No network here: without this LiteLLM (a RewardKit dependency) retries a price-table download
 # three times, about 90 s of every verifier run (measured from test-stdout timestamps).

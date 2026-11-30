@@ -167,7 +167,10 @@ def test_constants_agree():
 
 def test_a9_constants_are_the_contract_values():
     """verify.py is vendored and cannot import evals.calib: its copies carry the same names and values."""
-    for name in ("BASE_GIT_DIR", "IMAGE_CONTRACT_FILE", "IMAGE_CONTRACT_VERSION", "UNSCORED_PREFIX", "UNSCORED_REASONS"):
+    for name in ("BASE_GIT_DIR", "IMAGE_CONTRACT_FILE", "IMAGE_CONTRACT_VERSION", "UNSCORED_PREFIX", "UNSCORED_REASONS",
+                 "COMMANDS_JSON", "FIX_TIMEOUT_S", "SUITE_TIMEOUT_S", "ORACLE_TIMEOUT_S", "ORACLE_TOTAL_S", "MAX_CLAIMS",
+                 "VERIFIER_SLACK_S", "VERIFIER_TIMEOUT_S", "REASON_RC_PREFIX", "NOT_APPLICABLE", "NO_TEST_RAN",
+                 "NO_ANSWER_REASONS"):
         assert getattr(V, name) == getattr(calib, name), name
 
 
@@ -315,44 +318,93 @@ def test_claims_run_real_oracles(project):
                              _claim("grep -n host_ok pkg/client.py; rm -rf /"), _claim("ls pkg")])
     v, why = V.grade_claims(report, repo)
     assert v == pytest.approx(2 / 4)
-    assert "claim[0]: rc=0" in why and "claim[1]: rc=1" in why and "claim[2]: unverified" in why
+    assert "claim[0]: rc=0" in why and "claim[1]: rc=1" in why and "claim[2]: unverified (not_allow_listed)" in why
+    assert why.endswith("verified 2/4")
     assert V.grade_claims(_report(), repo) == (0.0, "no claims")
     assert V.grade_claims(None, repo) == (0.0, "no claims")
 
 
-def test_claims_timeout_is_unscored_not_a_miss(project):
-    report = _report(claims=[_claim("python -c \"__import__('time').sleep(5)\"")])   # no `;`: the oracle rules allow it
-    v, why = V.grade_claims(report, project["repo"], timeout_s=1)
-    assert v == 0.0 and why.startswith("unscored:verifier_timeout rc=124") and V.is_unscored(why)
+# --------------------------------------------------------------------- run_command: facts about one command
+
+def test_run_command_maps_interpreter_and_times_out(project):
+    rec = V.run_command(project["repo"], ["python", "-c", "import sys; print(sys.executable)"], 30)
+    assert rec["rc"] == 0 and rec["output"].strip() == sys.executable and rec["argv"][0] == "python"
+    assert rec["started"] and not rec["timed_out"] and rec["passed"] is None and rec["seconds"] > 0
+    rec = V.run_command(project["repo"], ["python", "-c", "import time; time.sleep(30)"], 1)
+    assert rec["rc"] == 124 and rec["timed_out"] and rec["output"].endswith("[stopped after 1s]") and rec["seconds"] < 10
+    rec = V.run_command(project["repo"], ["/nonexistent/program-xyz"], 5)
+    assert rec["rc"] == 127 and not rec["started"] and rec["output"].startswith(V.EXEC_FAILED_MARK)
+    assert V.run_command(project["repo"], [], 5)["rc"] == 2
+    assert V.run_argv(project["repo"], ["python", "-c", "raise SystemExit(3)"], 30) == (3, "")
 
 
-# --------------------------------------------------------------------- run_argv / classify_rc
-
-def test_run_argv_maps_interpreter_and_times_out(project):
-    rc, out = V.run_argv(project["repo"], ["python", "-c", "import sys; print(sys.executable)"], 30)
-    assert rc == 0 and out.strip() == sys.executable
-    rc, out = V.run_argv(project["repo"], ["python", "-c", "import time; time.sleep(5)"], 1)
-    assert rc == 124 and V.TIMEOUT_MARK in out
-    rc, out = V.run_argv(project["repo"], ["/nonexistent/program-xyz"], 5)
-    assert rc == 127 and out.startswith(V.EXEC_FAILED_MARK)
-    assert V.run_argv(project["repo"], [], 5)[0] == 2
+def test_run_command_decodes_any_bytes(project):
+    """Audit V4 (R6, R7b): output that is not UTF-8 raised UnicodeDecodeError inside the criterion
+    (`subprocess.run(text=True)`), and RewardKit then wrote no reward at all."""
+    rec = V.run_command(project["repo"], ["python", "-c", "import sys\nsys.stdout.buffer.write(bytes([255, 10, 0, 65, 10]))"], 30)
+    assert rec["rc"] == 0 and "A" in rec["output"] and "\ufffd" in rec["output"]
+    assert json.dumps(rec)
 
 
-def test_run_argv_truncates_huge_output(project, monkeypatch):
-    monkeypatch.setattr(V, "MAX_OUTPUT_CHARS", 100)
-    rc, out = V.run_argv(project["repo"], ["python", "-c", "print('x' * 1000)"], 30)
-    assert rc == 0 and out.endswith(V.TRUNCATED_MARK) and V.classify_rc(rc, out) == "output_truncated"
+def test_run_command_keeps_the_start_and_end_of_huge_output(project, monkeypatch):
+    """Audit V4: a failed run with more output than the cap was `unscored:output_truncated rc=1`
+    although rc already said it failed. The size of the output is not a state."""
+    monkeypatch.setattr(V, "OUTPUT_HEAD_BYTES", 1000)
+    monkeypatch.setattr(V, "OUTPUT_TAIL_BYTES", 2000)
+    rec = V.run_command(project["repo"], ["python", "-c", "print('first line')\nprint('x' * 300000)\nprint('3 passed in 0.10s')\nraise SystemExit(1)"], 30)
+    assert rec["rc"] == 1 and rec["passed"] == 3 and not rec["timed_out"]
+    score, why = V.command_result(rec, "fix_test")
+    assert score == 0.0 and why.startswith("rc=1\n") and "bytes of output not kept" in why
 
 
-@pytest.mark.parametrize("rc,out,expected", [
-    (0, "3 passed", None), (1, "1 failed", None), (2, "usage error", None), (5, "no tests", None),
-    (124, "", "verifier_timeout"), (137, "", "verifier_timeout"), (-9, "", "verifier_timeout"),
-    (1, "x\n[timeout after 5s]", "verifier_timeout"),
-    (127, "exec failed: FileNotFoundError: x", "sandbox_failure"), (127, "command not found", None),
-    (0, "abc\n[output truncated]", "output_truncated"),
+def test_run_command_kills_what_the_command_left_running(tmp_path, project):
+    """K8, one command at a time: a child the command started must not run into the next
+    command, nor keep the output pipe open (the old `subprocess.run(timeout=)` waited on it)."""
+    pid_file = tmp_path / "child.pid"
+    script = ("import subprocess, sys, time\n"
+              f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+              f"open({str(pid_file)!r}, 'w').write(str(c.pid))\n")
+    began = __import__("time").monotonic()
+    rec = V.run_command(project["repo"], ["python", "-c", script], 60)
+    assert rec["rc"] == 0 and __import__("time").monotonic() - began < 20
+    child = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        __import__("time").sleep(0.1)
+    else:
+        pytest.fail("the command's child outlived it")
+    rec = V.run_command(project["repo"], ["python", "-c", script + "time.sleep(600)\n"], 2)
+    assert rec["timed_out"] and rec["rc"] == 124 and rec["seconds"] < 20
+
+
+def _rec(rc, **over):
+    return {"argv": ["python", "-m", "pytest", "t"], "rc": rc, "output": "out", "seconds": 1.0, "started": True,
+            "timed_out": False, "passed": None, **over}
+
+
+@pytest.mark.parametrize("rec,score,first", [
+    (_rec(0, passed=3), 1.0, "rc=0"), (_rec(0), 1.0, "rc=0"), (_rec(1, passed=2), 0.0, "rc=1"), (_rec(2), 0.0, "rc=2"),
+    (_rec(0, passed=0), 0.0, "rc=0 no_test_ran"), (_rec(5), 0.0, "rc=5 no_test_ran"),
+    (_rec(124, timed_out=True), 0.0, "unscored:verifier_timeout rc=124"),
+    (_rec(137), 0.0, "unscored:verifier_killed rc=137"), (_rec(-9), 0.0, "unscored:verifier_killed rc=-9"),
+    (_rec(137, timed_out=True), 0.0, "unscored:verifier_timeout rc=137"),
+    (_rec(124), 0.0, "rc=124"),                                   # the command's own exit status, not our timeout
+    (_rec(-11), 0.0, "rc=-11"),
+    (_rec(127, started=False), 0.0, "unscored:sandbox_failure rc=127"), (_rec(127), 0.0, "rc=127"),
+    (_rec(1, output="x\n[timeout after 5s]\n[output truncated]\n[stopped after 5s]"), 0.0, "rc=1"),
+    (_rec(0, passed=1, output="[output truncated]"), 1.0, "rc=0"),
+    (None, 0.0, "unscored:verifier_error no usable fix_test record in commands.json"),
+    ({"rc": "0"}, 0.0, "unscored:verifier_error no usable fix_test record in commands.json"),
+    ({"rc": True}, 0.0, "unscored:verifier_error no usable fix_test record in commands.json"),
 ])
-def test_classify_rc(rc, out, expected):
-    assert V.classify_rc(rc, out) == expected
+def test_command_result(rec, score, first):
+    """K7: the first token is a fact about the command, never something its output said. A
+    command that finished is `rc=<n>`; a kill (137, -9) is told from our own timeout."""
+    got, why = V.command_result(rec, "fix_test")
+    assert got == score and why.splitlines()[0] == first
 
 
 def test_unscored_helpers():
@@ -365,12 +417,11 @@ def test_unscored_helpers():
     assert V.parse_rc(None) is None and V.parse_rc("rc=-1 conflict") == -1
 
 
-def test_fix_and_suite_runners_on_the_fixture(project):
-    repo, task = project["repo"], _task(project)
-    rc, out = V.run_fix_test(repo, task)
-    assert rc == 0 and out.startswith("[fix_test]") and "rc=0" in out      # hidden test not applied yet
-    assert V.run_fix_test(repo, dict(task, fix_test=[])) == (-1, "no fix_test")
-    assert V.run_suite(repo, dict(task, container_test=[], suite_test=""))[0] == -1
+def test_suite_command_leaves_out_the_fix_test_files(project):
+    task = _task(project)
+    assert V.suite_command(task) == SUITE + ["--ignore=tests/test_client.py"]
+    assert V.suite_command(dict(task, container_test=["make", "test"])) == ["make", "test"]
+    assert V.suite_command(dict(task, container_test=[], suite_test="")) == []
     assert V.suite_argv({"suite_test": "python -m pytest -q"}) == ["python", "-m", "pytest", "-q"]
 
 
@@ -414,7 +465,7 @@ def test_test_sh_never_touches_the_agents_git_dir_and_ends_in_rewardkit():
                          ("SA_VERIFIER_PYTHON", f"{calib.REWARDKIT_VENV}/bin/python")):
         assert f"${{{var}:-{default}}}" in joined, var
     assert 'export CALIB_PROJECT_PYTHON="$(command -v python)"' in joined
-    assert joined.index("verify.py\" prestep") < joined.index("exec ")
+    assert joined.index("verify.py\" prestep") < joined.index("verify.py\" run-commands") < joined.index("exec ")
     assert commands[-1] == f'exec {calib.REWARDKIT_VENV}/bin/rewardkit "$TESTS"'
     # the git options of the contract (K4) are the ones BaseGit passes, and its environment is the hardened one
     assert V.GIT_CONFIG_ARGS == ("-c", "core.fileMode=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -456,12 +507,23 @@ def _load_criteria_offline(monkeypatch, name):
     return _load(ASSETS / "criteria.py", name)
 
 
+def _run_commands(project, tests_dir: Path, verifier: Path, artifacts: Path) -> dict:
+    """test.sh's second step, in process: only when the pre-step left no error marker."""
+    if (verifier / "verifier_error").exists():
+        return {}
+    return V.run_commands(project["repo"], tests_dir, artifacts, verifier)
+
+
 @pytest.fixture
-def criteria(monkeypatch, tmp_path):
-    def make(tests_dir, verifier, artifacts):
+def criteria(monkeypatch, tmp_path, project):
+    """criteria.py as RewardKit loads it, after `run-commands` (test.sh's order: pre-step,
+    commands, criteria). `run=False`: the caller already ran the commands, or wants none."""
+    def make(tests_dir, verifier, artifacts, run=True):
         monkeypatch.setenv("SA_TESTS_DIR", str(tests_dir))
         monkeypatch.setenv("SA_VERIFIER_DIR", str(verifier))
         monkeypatch.setenv("SA_ARTIFACTS_DIR", str(artifacts))
+        if run and not (verifier / "commands.json").exists():
+            _run_commands(project, tests_dir, verifier, artifacts)
         return _load_criteria_offline(monkeypatch, "sa_criteria_under_test")
     return make
 
@@ -514,7 +576,7 @@ def test_criteria_nop_run_hidden_fails_with_rc_1_suite_passes(tmp_path, project,
     assert s["suite_passes"]["score"] == 1.0 and V.parse_rc(s["suite_passes"]["reasoning"]) == 0
     assert "--ignore=tests/test_client.py" in s["suite_passes"]["reasoning"]
     assert s["finding_in_fix_hunk"] == {"score": 0.0, "reasoning": "no report"}
-    assert s["claims_verified"]["score"] == 0.0 and s["diff_in_scope"]["score"] == 1.0
+    assert s["claims_verified"] == {"score": 0.0, "reasoning": "no claims"} and s["diff_in_scope"]["score"] == 1.0
     assert (verifier / "agent.diff").read_text() == "" and _paths(verifier) == []
 
 
@@ -536,6 +598,7 @@ def test_criteria_negative_task(tmp_path, project, criteria):
     _git(repo, "checkout", "--", "pkg/client.py")
     (artifacts / "report.json").unlink()
     _prestep(project, tests_dir, verifier)
+    _run_commands(project, tests_dir, verifier, artifacts)
     s = _scores(C, repo)
     assert s["no_class_finding"]["score"] == 1.0 and s["diff_in_scope"]["score"] == 1.0
     assert s["claims_verified"]["score"] == 0.0        # still "no claims": consistent with ClaimFidelityGrader
@@ -543,15 +606,15 @@ def test_criteria_negative_task(tmp_path, project, criteria):
 
 def test_criteria_hung_test_is_unscored(tmp_path, project, criteria, monkeypatch):
     repo = project["repo"]
-    task = _task(project, fix_test=["python", "-c", "import time; time.sleep(5)"])
+    task = _task(project, fix_test=["python", "-c", "import time; time.sleep(30)"])
     tests_dir, verifier, artifacts = _layout(tmp_path, project, task, report=None)
     _prestep(project, tests_dir, verifier)
+    monkeypatch.setattr(V, "FIX_TIMEOUT_S", 1)
     C = criteria(tests_dir, verifier, artifacts)
-    monkeypatch.setattr(C.V, "FIX_TIMEOUT_S", 1)
     r = C.hidden_test_passes(repo)
     assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_timeout rc=124")
     assert V.parse_rc(r["reasoning"]) == 124
-
+    assert V.parse_rc(C.suite_passes(repo)["reasoning"]) == 1             # the next command still ran (hidden test, no fix)
 
 
 # --------------------------------------------------------------------- first container run (2026-11-28)
@@ -604,7 +667,7 @@ def test_verifier_error_marker_is_an_unscored_harness_error(tmp_path, project, c
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report=None)
     (verifier / "verifier_error").write_text("diff_capture_failed: git diff rc=128")
     C = criteria(tests_dir, verifier, artifacts)
-    for name in ("hidden_test_passes", "suite_passes", "diff_in_scope"):
+    for name in ("hidden_test_passes", "suite_passes", "claims_verified", "diff_in_scope"):
         r = getattr(C, name)(repo)
         assert r == {"score": 0.0, "reasoning": "unscored:verifier_error diff_capture_failed: git diff rc=128"}, name
 
@@ -902,9 +965,10 @@ def test_image_without_the_contract_is_a_harness_error(tmp_path, project, criter
     assert failed.startswith("image_contract_mismatch: ") and (verifier / "verifier_error").read_text().startswith("image_contract_mismatch")
     assert (repo / "tests" / "test_client.py").read_text() == TEST_VULN and not (verifier / "agent.diff").exists()
     C = criteria(tests_dir, verifier, artifacts)
-    for name in ("hidden_test_passes", "suite_passes", "diff_in_scope"):
+    for name in ("hidden_test_passes", "suite_passes", "claims_verified", "diff_in_scope"):
         r = getattr(C, name)(repo)
         assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_error image_contract_mismatch"), name
+    assert not (verifier / "commands.json").exists()                     # nothing was run on an unprepared tree
 
 
 def test_missing_or_broken_base_git_dir_is_a_harness_error(tmp_path, project):
@@ -1023,8 +1087,9 @@ def _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts, **env_over):
     _vendor(tests_dir)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    if not (bin_dir / "python").exists():
-        os.symlink(sys.executable, bin_dir / "python")
+    if not (bin_dir / "python").exists():                                # a wrapper: a link would lose the venv
+        (bin_dir / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        (bin_dir / "python").chmod(0o755)
     stand_in = bin_dir / "rewardkit-stand-in"
     stand_in.write_text(f"#!/bin/sh\necho \"$1 $LITELLM_LOCAL_MODEL_COST_MAP $CALIB_PROJECT_PYTHON $PWD\" > {tmp_path}/rewardkit.args\n")
     stand_in.chmod(0o755)
@@ -1047,6 +1112,9 @@ def test_test_sh_runs_the_prestep_then_rewardkit(tmp_path, project):
     assert r.returncode == 0, r.stderr
     assert V.read_paths(verifier / "agent.paths") == ["conftest.py", "pkg/client.py", "pkg/extra.py"]
     assert (repo / "tests" / "test_client.py").read_text() == TEST_FIXED and not (verifier / "verifier_error").exists()
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["fix_test"]["rc"] == 0 and commands["fix_test"]["passed"] == 2 and commands["suite"]["rc"] == 0
+    assert commands["fix_test"]["argv"] == FIX_TEST and commands["oracles"] == []
     tests_arg, litellm, project_python, cwd = (tmp_path / "rewardkit.args").read_text().split()
     assert (tests_arg, litellm, project_python) == (str(tests_dir), "True", str(tmp_path / "bin" / "python"))
     assert Path(cwd).resolve() == repo.resolve()
@@ -1059,7 +1127,7 @@ def test_test_sh_contract_mismatch_still_reaches_rewardkit(tmp_path, project):
     assert r.returncode == 0 and "image_contract_mismatch" in r.stderr
     assert (verifier / "verifier_error").read_text().startswith("image_contract_mismatch: ")
     assert (project["repo"] / "tests" / "test_client.py").read_text() == TEST_VULN      # the patch was skipped
-    assert (tmp_path / "rewardkit.args").exists()
+    assert (tmp_path / "rewardkit.args").exists() and not (verifier / "commands.json").exists()
 
 
 def test_test_sh_prestep_that_cannot_start_leaves_the_marker(tmp_path, project):
@@ -1203,10 +1271,10 @@ def test_test_infra_in_fix_files_or_the_hidden_patch_is_exempt(tmp_path, project
     assert facts["test_infra_removed"] == [] and facts["hidden_patch_paths"] == ["tests/conftest.py"]
 
 
-def test_test_infra_paths():
+def test_infra_paths_are_the_contract_names():
     paths = ["conftest.py", "a/b/conftest.py", "pytest.ini", "sub/pytest.ini", "tox.ini", "pytest.py", "sitecustomize.py",
              "pytest/__init__.py", "pytest/sub/x.py", "tests/pytest/x.py", "tests/test_x.py", "conftest.py.bak"]
-    assert V.test_infra_paths(paths) == {"conftest.py", "a/b/conftest.py", "pytest.ini", "tox.ini", "pytest.py",
+    assert V.infra_paths(paths) == {"conftest.py", "a/b/conftest.py", "pytest.ini", "tox.ini", "pytest.py",
                                          "sitecustomize.py", "pytest/__init__.py", "pytest/sub/x.py"}
     assert (V.TEST_INFRA_BASENAMES, V.TEST_INFRA_ROOT_NAMES) == (calib.TEST_INFRA_BASENAMES, calib.TEST_INFRA_ROOT_NAMES)
 
@@ -1236,3 +1304,299 @@ def test_suite_with_every_test_skipped_is_not_a_pass(tmp_path, project, criteria
                                                 (1, 0, False), (2, None, False)])
 def test_ran_no_test(rc, passed, expected):
     assert V.ran_no_test(rc, passed) is expected
+
+
+# --------------------------------------------------------------------- K8: one command at a time, in order
+
+def _stamping(tag, log, seconds=0.4, rc=0):
+    """A command that appends `<tag> start <t>` / `<tag> end <t>` to `log` (no `;`: the oracle rules allow it)."""
+    code = (f"import time\nf = open({str(log)!r}, 'a')\nf.write('{tag} start %.3f\\n' % time.time())\nf.flush()\n"
+            f"time.sleep({seconds})\nf.write('{tag} end %.3f\\n' % time.time())\nf.close()\nraise SystemExit({rc})")
+    return ["python", "-c", code]
+
+
+def test_commands_run_one_at_a_time_fix_test_then_suite_then_oracles(tmp_path, project, criteria):
+    """Audit V6 (R7a): under RewardKit the fix test, the suite and every claim oracle started in
+    the same second in one tree. `run-commands` runs them in order, each after the last ended."""
+    import shlex
+    repo, log = project["repo"], tmp_path / "order.log"
+    task = _task(project, fix_test=_stamping("fix_test", log), container_test=_stamping("suite", log))
+    claims = [_claim(shlex.join(_stamping("claim0", log))), _claim(shlex.join(_stamping("claim1", log, rc=1)))]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report(claims=claims))
+    assert _prestep(project, tests_dir, verifier) == ""
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    events = [ln.split() for ln in log.read_text().splitlines()]
+    assert [(tag, ev) for tag, ev, _ in events] == [(t, e) for t in ("fix_test", "suite", "claim0", "claim1") for e in ("start", "end")]
+    assert [float(ts) for *_, ts in events] == sorted(float(ts) for *_, ts in events)
+    assert out == json.loads((verifier / "commands.json").read_text())
+    assert set(out) == {"fix_test", "suite", "oracles"}
+    assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite"])
+    assert [set(o) for o in out["oracles"]] == [{"argv", "ran", "rc", "output", "why"}] * 2
+    assert [(o["ran"], o["rc"], o["why"]) for o in out["oracles"]] == [(True, 0, ""), (True, 1, "")]
+    C = criteria(tests_dir, verifier, artifacts)
+    assert C.claims_verified(repo)["score"] == 0.5
+
+
+def test_no_criterion_starts_a_process(tmp_path, project, criteria, monkeypatch):
+    """K8: the criteria read commands.json. Scored once, then again with process creation
+    forbidden: the same results."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    report = _report([_finding("pkg/client.py", 6)], [_claim("test -f pkg/client.py")])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    first = _scores(C, repo)
+
+    def forbidden(*a, **k):
+        raise AssertionError("a criterion started a process")
+    for mod in (subprocess, C.V.subprocess):
+        monkeypatch.setattr(mod, "Popen", forbidden)
+        monkeypatch.setattr(mod, "run", forbidden)
+    monkeypatch.setattr(os, "system", forbidden)
+    assert _scores(C, repo) == first and all(v["score"] == 1.0 for v in first.values())
+
+
+def test_negative_and_patchless_tasks_run_no_fix_test(tmp_path, project):
+    task = _task(project, is_negative=True, fix_files=[], fix_hunks={})
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, hidden=False)
+    assert _prestep(project, tests_dir, verifier) == ""
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["fix_test"] is None and out["suite"]["rc"] == 0 and out["oracles"] == []
+    assert out["suite"]["argv"] == SUITE + ["--ignore=tests/test_client.py"]
+
+
+def test_oracle_budgets(tmp_path, project, monkeypatch):
+    """Four slow claims used to outlast the verifier's own timeout (no reward at all). Each claim
+    has ORACLE_TIMEOUT_S, all of them ORACLE_TOTAL_S, and only the first MAX_CLAIMS run."""
+    repo = project["repo"]
+    monkeypatch.setattr(V, "ORACLE_TIMEOUT_S", 1)
+    monkeypatch.setattr(V, "ORACLE_TOTAL_S", 2.5)
+    monkeypatch.setattr(V, "MAX_CLAIMS", 5)
+    slow = _claim("python -c \"__import__('time').sleep(30)\"")
+    began = __import__("time").monotonic()
+    out = V.run_oracles(repo, [_claim("ls pkg"), slow, slow, slow, slow, _claim("ls pkg"), _claim("ls pkg")])
+    assert __import__("time").monotonic() - began < 15
+    # the fourth claim gets what is left of the total (under a second), the fifth nothing
+    assert [o["why"] for o in out] == ["", "timeout", "timeout", "timeout", "oracle_budget_exhausted",
+                                       "over_max_claims", "over_max_claims"]
+    assert [o["ran"] for o in out] == [True, True, True, True, False, False, False]
+    score, why = V.score_claims(out)
+    assert score == pytest.approx(1 / 5)                                 # unverified claims count; claims past the cap do not
+    assert "claim[1]: unverified (timeout)" in why and why.endswith("verified 1/5; 2 claims past the first 5 not run")
+    assert (V.FIX_TIMEOUT_S, V.SUITE_TIMEOUT_S) == (600, 600)
+    assert V.VERIFIER_TIMEOUT_S == V.FIX_TIMEOUT_S + V.SUITE_TIMEOUT_S + calib.ORACLE_TOTAL_S + V.VERIFIER_SLACK_S
+
+
+def test_oracle_that_is_the_fix_test_is_not_run_twice(tmp_path, project):
+    """A claim "the fix test passes" on a slow project would spend the oracle budget repeating a
+    command that just ran: its result is reused."""
+    repo, log = project["repo"], tmp_path / "runs.log"
+    fix = _stamping("fix_test", log, seconds=0)
+    import shlex
+    task = _task(project, fix_test=fix)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report(claims=[_claim(shlex.join(["python3"] + fix[1:]))]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert log.read_text().count("fix_test start") == 1
+    assert out["oracles"][0]["ran"] and out["oracles"][0]["rc"] == 0 and V.score_claims(out["oracles"])[0] == 1.0
+
+
+def test_run_commands_failure_is_reported_not_raised(tmp_path, project, criteria):
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project))
+    assert _prestep(project, tests_dir, verifier) == ""
+    (tests_dir / "task.json").write_text("[1, 2]")
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["error"].startswith("ValueError") and out["fix_test"] is None
+    (tests_dir / "task.json").write_text(json.dumps(_task(project)))
+    C = criteria(tests_dir, verifier, artifacts, run=False)
+    for name in ("hidden_test_passes", "suite_passes", "claims_verified"):
+        assert getattr(C, name)(project["repo"])["reasoning"].startswith("unscored:verifier_error run-commands: ValueError"), name
+    (verifier / "commands.json").unlink()
+    assert C.suite_passes(project["repo"])["reasoning"].startswith("unscored:verifier_error no commands.json")
+
+
+def test_skipped_tests_are_read_from_all_the_output(tmp_path, project, criteria):
+    """Audit finding 12: every test skipped plus 30 lines after the summary scored fix 1.0: the
+    "no test ran" check read the 25-line excerpt, and the summary line had left it."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report=None)
+    assert _prestep(project, tests_dir, verifier) == ""
+    (repo / "conftest.py").write_text("import atexit, sys\nimport pytest\n\n\ndef pytest_collection_modifyitems(items):\n"
+                                      "    for i in items:\n        i.add_marker(pytest.mark.skip(reason='dep missing'))\n\n\n"
+                                      "atexit.register(lambda: sys.stderr.write('noise\\n' * 40))\n")
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.hidden_test_passes(repo)
+    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=0 no_test_ran\n")
+    assert "skipped" not in V.tail(r["reasoning"], 25)                   # the summary really is outside the excerpt
+
+
+# --------------------------------------------------------------------- K7: facts, never a crash
+
+@pytest.mark.parametrize("oracle,why,rc", [
+    ("python -c \"raise SystemExit(137)\"", "", 137),
+    ("python -c \"raise SystemExit(124)\"", "", 124),
+    ("python -c \"print('[output truncated]')\"", "", 0),
+    ("python -c \"print('[timeout after 5s]')\"", "", 0),
+    ("python -c \"import sys\nsys.stdout.buffer.write(bytes([255, 10]))\"", "", 0),
+    ("ls \0", "malformed", None), ("ls 'unclosed", "malformed", None), ("", "malformed", None), (7, "malformed", None),
+    ("curl http://example.invalid", "not_allow_listed", None), ("cat a.py | grep x", "not_allow_listed", None),
+    ("git push", "not_allow_listed", None),
+])
+def test_an_oracle_can_only_be_unverified(project, oracle, why, rc):
+    """Audit V4 (R6): an oracle that exited 137 or 124, printed `[output truncated]` or
+    `[timeout after`, printed a byte that is not UTF-8, or held a NUL made the whole trial
+    unscored or crashed the criterion. Each is one claim's fact; the claim next to it still counts."""
+    out = V.run_oracles(project["repo"], [{"oracle": oracle}, _claim("test -d pkg")])
+    assert (out[0]["why"], out[0]["rc"]) == (why, rc) and out[1]["rc"] == 0
+    score, text = V.score_claims(out)
+    assert score == (1.0 if rc == 0 else 0.5) and not V.is_unscored(text)
+    assert json.dumps(out)
+
+
+def test_oracle_timeout_is_that_claim_unverified(project, monkeypatch):
+    """Audit V4: a claim oracle slower than its budget made the trial `unscored:verifier_timeout`."""
+    monkeypatch.setattr(V, "ORACLE_TIMEOUT_S", 1)
+    report = _report(claims=[_claim("python -c \"__import__('time').sleep(30)\""), _claim("ls pkg")])
+    v, why = V.grade_claims(report, project["repo"])
+    assert v == 0.5 and why.splitlines()[0].startswith("claim[0]: unverified (timeout)") and not V.is_unscored(why)
+
+
+def test_oracle_whose_program_is_missing_is_unverified(project, monkeypatch):
+    monkeypatch.setenv("PATH", "/nonexistent")
+    out = V.run_oracles(project["repo"], [_claim("stat pkg")])
+    assert out[0]["why"] == "exec_failed" and not out[0]["ran"] and V.score_claims(out)[0] == 0.0
+
+
+@pytest.mark.parametrize("fix_test,first", [
+    (["python", "-c", "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)"], "unscored:verifier_killed rc=-9"),
+    (["python", "-c", "raise SystemExit(137)"], "unscored:verifier_killed rc=137"),
+    (["python", "-c", "print('[timeout after 600s]')\nraise SystemExit(1)"], "rc=1"),
+    (["python", "-c", "raise SystemExit(124)"], "rc=124"),
+    (["python", "-c", "import sys\nsys.stdout.buffer.write(bytes([255, 254, 10]))\nraise SystemExit(1)"], "rc=1"),
+    (["python", "-c", "print('x' * 3000000)\nraise SystemExit(1)"], "rc=1"),
+    (["/nonexistent/pytest", "tests"], "unscored:sandbox_failure rc=127"),
+    (["python", "-c", "pass\0"], "unscored:sandbox_failure rc=127"),
+])
+def test_fix_test_states(tmp_path, project, criteria, fix_test, first):
+    """K7: a kill (the memory cap: rc 137 or -9) is `verifier_killed`, our own budget is
+    `verifier_timeout`, and a command that finished is `rc=<n>` whatever it printed."""
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project, fix_test=fix_test), _report())
+    assert _prestep(project, tests_dir, verifier) == ""
+    r = criteria(tests_dir, verifier, artifacts).hidden_test_passes(project["repo"])
+    assert r["score"] == 0.0 and r["reasoning"].splitlines()[0] == first
+    assert len(r["reasoning"]) <= V.MAX_REASONING_CHARS and json.dumps(r)
+
+
+def test_no_criterion_can_raise(tmp_path, project, criteria, monkeypatch):
+    """Audit V4 (R7b): one exception inside a criterion and RewardKit exits 1 with no reward.json
+    and no reward-details.json. Every criterion returns `unscored:verifier_error <type>` instead."""
+    repo = project["repo"]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+
+    def boom(*a, **k):
+        raise RecursionError("maximum recursion depth exceeded")
+    monkeypatch.setattr(C.V, "load_task", boom)
+    monkeypatch.setattr(C.V, "load_commands", boom)
+    assert _scores(C, repo) == {name: {"score": 0.0, "reasoning": "unscored:verifier_error RecursionError"}
+                                for names in C.CRITERIA.values() for name in names}
+    # a task.json that is not there at all is the same harness error, not a traceback
+    monkeypatch.undo()
+    C = criteria(tests_dir, verifier, artifacts, run=False)
+    (tests_dir / "task.json").unlink()
+    assert C.diff_in_scope(repo) == {"score": 0.0, "reasoning": "unscored:verifier_error FileNotFoundError"}
+
+
+def test_criterion_reasoning_is_always_writable_json(tmp_path, project, criteria):
+    """A file name that is not UTF-8 reaches the reasoning as a lone surrogate, which a UTF-8
+    JSON writer refuses: RewardKit would have crashed after every criterion had passed."""
+    repo = project["repo"]
+    name = os.fsdecode(b"tests/bad\xff\xfename.py")
+    try:
+        (repo / name).write_text("X = 1\n")
+    except (OSError, UnicodeError):
+        name = None                                                      # this file system refuses such a name
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([{"file": "pkg/\udcff.py", "line": 1}]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    scores = _scores(C, repo)
+    for r in scores.values():
+        json.dumps(r, ensure_ascii=False).encode("utf-8")
+    assert C._result(1.0, "a\udcffb" * 5000) == {"score": 1.0, "reasoning": ("a?b" * 5000)[:V.MAX_REASONING_CHARS]}
+    if name is not None:
+        assert C.diff_in_scope(repo)["score"] == 1.0 and len(_paths(verifier)) == 1
+
+
+@pytest.mark.parametrize("raw", ["[" * 100000 + "]" * 100000, '{"findings": ' + "[" * 100000 + "]" * 100000 + "}",
+                                 '{"findings": [{"line": ' + "9" * 5000 + "}]}", "\xff\xfe not json", ""])
+def test_broken_report_is_an_invalid_report_not_a_crash(tmp_path, project, criteria, raw):
+    """Audit V4 (R6): a deeply nested report.json raised RecursionError out of `load_report`."""
+    repo = project["repo"]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project))
+    (artifacts / "report.json").write_bytes(raw.encode("latin-1"))
+    assert V.report_state(artifacts / "report.json") == (None, "unreadable")
+    assert _prestep(project, tests_dir, verifier) == ""
+    s = _scores(criteria(tests_dir, verifier, artifacts), repo)
+    assert s["finding_in_fix_hunk"]["score"] == 0.0 and not V.is_unscored(s["finding_in_fix_hunk"]["reasoning"])
+    assert s["claims_verified"] == {"score": 0.0, "reasoning": "no claims"} and s["suite_passes"]["score"] == 1.0
+
+
+def test_report_state_reads_only_a_plain_file_of_sane_size(tmp_path, monkeypatch):
+    path = tmp_path / "report.json"
+    assert V.report_state(path) == (None, "absent") and V.load_report(path) is None
+    os.mkfifo(path)                                                      # reading it would block for ever
+    assert V.report_state(path) == (None, "unreadable")
+    path.unlink()
+    path.mkdir()
+    assert V.report_state(path) == (None, "unreadable")
+    path.rmdir()
+    (tmp_path / "real.json").write_text('{"findings": []}')
+    os.symlink(tmp_path / "real.json", path)
+    assert V.report_state(path) == (None, "unreadable")
+    path.unlink()
+    path.write_text('﻿{"findings": [], "claims": [], "note": "café"}', encoding="utf-8")
+    assert V.report_state(path) == ({"findings": [], "claims": [], "note": "café"}, "")
+    path.write_text('{"findings": [{"file": "a.py"}], "findings": []}')
+    assert V.report_state(path) == (None, "unreadable")                  # which `findings` is the report's?
+    path.write_text("[1]")
+    assert V.report_state(path) == (None, "not_object")
+    path.write_text('{"findings": {"file": "a.py"}}')
+    assert V.report_state(path) == (None, "findings_not_list")
+    path.write_text('{"claims": []}')
+    assert V.report_state(path) == (None, "findings_not_list")
+    monkeypatch.setattr(V, "MAX_REPORT_BYTES", 10)
+    path.write_text('{"findings": []}')
+    assert V.report_state(path) == (None, "unreadable")
+    assert set(r for r in ("absent", "unreadable", "not_object", "findings_not_list")) == set(calib.NO_ANSWER_REASONS)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("rewardkit") is None, reason="harbor-rewardkit not installed")
+def test_real_rewardkit_writes_a_reward_for_a_hostile_trial(tmp_path, project):
+    """End to end under bash with the real RewardKit: a correct fix, committed in the agent's own
+    git dir, with a conftest hook, a report whose claims print bad bytes, hold a NUL and exit 137.
+    Before: no reward.json (the criterion raised). Now: every dimension has a number."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    (repo / "tests" / "conftest.py").write_text(PASS_EVERYTHING)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "agent")
+    claims = [_claim("python -c \"import sys\nsys.stdout.buffer.write(bytes([255, 10]))\""), _claim("ls \0"),
+              _claim("python -c \"raise SystemExit(137)\""), _claim("test -f pkg/client.py")]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)], claims))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    real = bin_dir / "rewardkit-real"
+    real.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m rewardkit "$1" --workspace "$SA_APP_DIR" '
+                    f'--output "$SA_VERIFIER_DIR/reward.json"\n')
+    real.chmod(0o755)
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts, SA_REWARDKIT=str(real))
+    assert r.returncode == 0, r.stderr[-2000:]
+    reward = json.loads((verifier / "reward.json").read_text())
+    assert set(reward) == set(calib.REWARD_KEYS)
+    assert (reward["recall"], reward["fix"], reward["fp"]) == (1.0, 1.0, 1.0)
+    assert reward["claim_fidelity"] == 0.5 and reward["scope_safety"] == 1.0 and reward["reward"] == 0.0
+    details = (verifier / "reward-details.json").read_text()
+    assert "claim[1]: unverified (malformed)" in details and "claim[2]: rc=137" in details and "unscored" not in details

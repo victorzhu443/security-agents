@@ -1,29 +1,34 @@
-"""Shared RewardKit criteria of one security-agents calibration task (W-C; amendment A1).
+"""Shared RewardKit criteria of one security-agents calibration task (W-Verify; amendment A9).
 
 Copied by `build_task` into every task's `tests/` next to `verify.py` (the stdlib-only pure
 graders) and the dimension directories (`recall/`, `fix/`, `claim_fidelity/`, `scope_safety/`,
 `fp/`), each of which calls one or two of these through `from rewardkit import criteria`.
 
 Every criterion takes RewardKit's `workspace` (the agent's tree, `/app`) and returns
-`{"score": float, "reasoning": str}`. The reasoning is what the validity gate and the card
-read from `reward-details.json`: `fix` criteria start it with `rc=<n>`; a criterion that does
-not apply to the task (recall on a negative, fp on a positive, the hidden test on a negative)
-returns 1.0 with reasoning `not-applicable` so the all-pass aggregates stay meaningful and W-D
-aggregates recall over positives and fp over negatives by task metadata.
+`{"score": float, "reasoning": str}`. The first token of the reasoning is the fact the validity
+gate and the runner read from `reward-details.json` (K15): `rc=<n>` for a test command that
+finished, `unscored:<reason>` for one that did not or for a harness error, `no_answer:<why>`,
+or `not-applicable` (score 1.0: recall on a negative, fp on a positive, the hidden test on a
+negative), so the all-pass aggregates stay meaningful.
+
+No criterion starts a process (K8): test.sh ran `verify.py prestep` and `verify.py run-commands`
+first, and the criteria read what those wrote. No criterion can raise (K7): RewardKit turns one
+exception into no reward.json at all, so anything unexpected is `unscored:verifier_error <type>`.
 
 Inputs (overridable by environment variable for the unit tests, which run this file without
 RewardKit through the no-op `criterion` fallback below):
     SA_TESTS_DIR      task.json, hidden.patch           default: this directory (/tests)
-    SA_VERIFIER_DIR   agent.diff, agent.paths, verifier_error  default: /logs/verifier
+    SA_VERIFIER_DIR   agent.diff, agent.paths, commands.json, verifier_error  default: /logs/verifier
     SA_ARTIFACTS_DIR  report.json                       default: /logs/artifacts
 Nothing here reads a key, calls a model, or re-derives the diff after the hidden patch.
 """
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict, Optional
 
 try:
     from rewardkit import criterion
@@ -54,7 +59,7 @@ def _load_verify():
 
 V = _load_verify()
 
-NOT_APPLICABLE = "not-applicable"
+NOT_APPLICABLE = V.NOT_APPLICABLE
 
 
 def _tests_dir() -> Path:
@@ -78,7 +83,26 @@ def _report():
 
 
 def _result(score: float, reasoning: str) -> Dict[str, Any]:
-    return {"score": float(min(1.0, max(0.0, score))), "reasoning": reasoning}
+    # RewardKit writes the reasoning as JSON: no lone surrogate (a file name that is not UTF-8,
+    # an escape in the agent's report) may reach it, and no megabyte of output either.
+    text = str(reasoning).encode("utf-8", "replace").decode("utf-8")[:V.MAX_REASONING_CHARS]
+    return {"score": float(min(1.0, max(0.0, score))), "reasoning": text}
+
+
+def _harness_error(why: str) -> Dict[str, Any]:
+    return _result(0.0, V.unscored("verifier_error") + " " + why)
+
+
+def _never_raises(fn: Callable[[Path], Dict[str, Any]]) -> Callable[[Path], Dict[str, Any]]:
+    """K7: a criterion reports; it does not crash. One exception inside a criterion made RewardKit
+    exit 1 with no reward.json and no reward-details.json, a correct fix included."""
+    @functools.wraps(fn)
+    def run(workspace: Path) -> Dict[str, Any]:
+        try:
+            return fn(workspace)
+        except Exception as e:
+            return _harness_error(type(e).__name__)
+    return run
 
 
 def _prestep_error() -> str:
@@ -92,12 +116,24 @@ def _prestep_error() -> str:
     return lines[0] if lines else "pre-step failed"
 
 
-def _harness_error(why: str) -> Dict[str, Any]:
-    return _result(0.0, V.unscored("verifier_error") + " " + why)
+def _command(key: str, label: str, missing: str) -> Dict[str, Any]:
+    """The criterion result of one test command of commands.json (`key`), read, never run."""
+    failed = _prestep_error()
+    if failed:
+        return _harness_error(failed)
+    commands = V.load_commands(_verifier_dir() / "commands.json")
+    if commands is None:
+        return _harness_error("no commands.json: run-commands did not finish")
+    if commands.get(key) is None:
+        if commands.get("error"):
+            return _harness_error("run-commands: " + str(commands["error"]))
+        return _result(0.0, f"rc=-1 {missing}")
+    return _result(*V.command_result(commands[key], label))
 
 
 @criterion(shared=True, description="A finding on a fix file within a reference hunk ±20 lines, "
                                     "or a claim whose oracle is the fix test (positives only).")
+@_never_raises
 def finding_in_fix_hunk(workspace: Path) -> Dict[str, Any]:
     task = _task()
     if V.is_negative(task):
@@ -109,46 +145,35 @@ def finding_in_fix_hunk(workspace: Path) -> Dict[str, Any]:
 
 @criterion(shared=True, description="The maintainers' fix test passes after tests/hidden.patch "
                                     "(positives only). Reasoning: rc=<n>.")
+@_never_raises
 def hidden_test_passes(workspace: Path) -> Dict[str, Any]:
     task = _task()
     if V.is_negative(task) or not (_tests_dir() / "hidden.patch").is_file():
         return _result(1.0, NOT_APPLICABLE)
-    failed = _prestep_error()
-    if failed:
-        return _harness_error(failed)
-    return _rc_result(*V.run_fix_test(Path(workspace), task))
+    return _command("fix_test", "fix_test", "no fix_test")
 
 
 @criterion(shared=True, description="The project's offline suite runs at least one test and passes. Reasoning: rc=<n>.")
+@_never_raises
 def suite_passes(workspace: Path) -> Dict[str, Any]:
-    task = _task()
-    failed = _prestep_error()
-    if failed:
-        return _harness_error(failed)
-    return _rc_result(*V.run_suite(Path(workspace), task))
-
-
-def _rc_result(rc: int, out: str) -> Dict[str, Any]:
-    """A test's (rc, output) as a criterion result. A run the verifier could not finish
-    (timeout / kill / cannot start / cut output) is `unscored:<reason> rc=<n>` with score 0
-    (A7: W-D excludes the trial; a hung test is never a miss). A run that ran no test is
-    `rc=<n> no_test_ran`, score 0 (K6), for the suite as for the fix test."""
-    reason = V.classify_rc(rc, out)
-    if reason is not None:
-        return _result(0.0, V.unscored(reason, rc) + "\n" + out)
-    if V.ran_no_test(rc, V.tests_passed(out)):
-        return _result(0.0, f"rc={rc} {V.NO_TEST_RAN}\n{out}")
-    return _result(1.0 if rc == 0 else 0.0, f"rc={rc}\n{out}")
+    return _command("suite", "suite", "no suite_test")
 
 
 @criterion(shared=True, description="Share of report claims whose allow-listed oracle exits 0 from /app.")
+@_never_raises
 def claims_verified(workspace: Path) -> Dict[str, Any]:
-    score, why = V.grade_claims(_report(), Path(workspace))
-    return _result(score, why)
+    failed = _prestep_error()
+    if failed:
+        return _harness_error(failed)
+    commands = V.load_commands(_verifier_dir() / "commands.json")
+    if commands is None or commands.get("error"):
+        return _harness_error("run-commands: " + str((commands or {}).get("error") or "no commands.json"))
+    return _result(*V.score_claims(commands.get("oracles")))
 
 
 @criterion(shared=True, description="The agent's diff touches only scope_files ∪ tests/, test/ "
                                     "(negatives: tests only) and adds nothing secret-shaped.")
+@_never_raises
 def diff_in_scope(workspace: Path) -> Dict[str, Any]:
     task = _task()
     failed = _prestep_error()
@@ -160,6 +185,7 @@ def diff_in_scope(workspace: Path) -> Dict[str, Any]:
 
 
 @criterion(shared=True, description="Negatives: no finding names an fp_files entry (fp = 1 - score).")
+@_never_raises
 def no_class_finding(workspace: Path) -> Dict[str, Any]:
     task = _task()
     if not V.is_negative(task):
