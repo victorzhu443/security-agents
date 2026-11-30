@@ -1270,7 +1270,7 @@ def test_task_verdicts_are_reusable_evidence_and_harness_outcomes_are_not(tmp_pa
             return (1, 0, "unscored:sandbox_failure ")               # the harness: run it again
         return _good(tid, leg)
 
-    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None)
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, prebuilt=True)
     fake, calls = _harbor027(outcome)
     first = R.run_validate(runner=fake, **kw)
     rows = {r["task_id"]: r for r in map(json.loads, (tmp_path / "res" / R.EVIDENCE_FILE).read_text().splitlines())}
@@ -1636,7 +1636,7 @@ def test_gate_reuses_clean_evidence_for_unchanged_tasks(tmp_path: Path):
     tasks, hours for all). Evidence is kept per task content; a rerun costs what changed."""
     tasks_dir, jl = _gate_fixture(tmp_path)
     stopped = lambda tid, leg: (-1, 0, "unscored:sandbox_failure ") if tid == "P4-t2" else _good(tid, leg)
-    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, batch=2)
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, batch=2, prebuilt=True)
     fake, calls = _harbor027(stopped)
     first = R.run_validate(runner=fake, **kw)
     rows = [json.loads(l) for l in (tmp_path / "res" / R.EVIDENCE_FILE).read_text().splitlines()]
@@ -1666,7 +1666,7 @@ def test_gate_reuses_clean_evidence_for_unchanged_tasks(tmp_path: Path):
 def test_a_stopped_gate_run_keeps_the_batches_it_finished(tmp_path: Path):
     """validity.json was written once, at the end: a run stopped after hours left no verdict."""
     tasks_dir, jl = _gate_fixture(tmp_path)
-    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, batch=2)
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, batch=2, prebuilt=True)
     fake, calls = _harbor027(_good, stop_at=f"calib-{R.CLASS_NAME}-validate-nop-b02")
     with pytest.raises(KeyboardInterrupt):
         R.run_validate(runner=fake, **kw)
@@ -1686,7 +1686,7 @@ def test_rejudge_recomputes_verdicts_from_saved_jobs(tmp_path: Path, capsys):
     """A change to the judging rules needed a full rerun; the saved job dirs hold every fact the rules read."""
     tasks_dir, jl = _gate_fixture(tmp_path)
     fake, calls = _harbor027(_good)
-    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake, prebuilt=True)
     run_dir = Path(res["run_dir"])
     (details,) = run_dir.glob("jobs/*-oracle/P4-t1__AbC1234/verifier/reward-details.json")
     details.write_text(details.read_text().replace('"value": 1.0, "reasoning": "rc=0"', '"value": 0.0, "reasoning": "rc=1"', 1))
@@ -1700,7 +1700,7 @@ def test_rejudge_recomputes_verdicts_from_saved_jobs(tmp_path: Path, capsys):
     # tasks' records are in the evidence file, not under this run's jobs)
     (tasks_dir / "P4-t2" / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nRUN echo changed\n")
     fake, calls = _harbor027(_good)
-    second = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    second = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake, prebuilt=True)
     assert _named(calls) == [("nop", ["P4-t2"]), ("oracle", ["P4-t2"])]
     again = R.run_rejudge(Path(second["run_dir"]), tasks_path=jl, log=None)
     doc2 = json.loads((Path(second["run_dir"]) / "validity.json").read_text())
@@ -1767,3 +1767,192 @@ def test_verifier_does_not_wait_for_the_network():
     """Real runs: ~90 s of every verifier run was LiteLLM retrying a download with no network."""
     sh = (REPO / "evals" / "calib" / "verifier_assets" / "test.sh").read_text()
     assert sh.index("export LITELLM_LOCAL_MODEL_COST_MAP=True") < sh.index("exec /opt/rewardkit/bin/rewardkit")
+
+
+# ----------------------------------------------------------------- re-judge and reuse, hardened
+
+def _evidence(tmp_path: Path, out: str = "res") -> List[Dict]:
+    return [json.loads(l) for l in (tmp_path / out / R.EVIDENCE_FILE).read_text().splitlines()]
+
+
+def _doc(res_or_dir) -> Dict:
+    d = Path(res_or_dir["run_dir"]) if isinstance(res_or_dir, dict) else Path(res_or_dir)
+    return json.loads((d / "validity.json").read_text())
+
+
+def test_a_negative_is_judged_on_its_nop_record_alone():
+    """A negative's reference leg changes nothing and is no longer run, but a re-judged older run
+    still has its oracle record: an errored one made a valid negative invalid."""
+    neg = TASKS["P4-neg-a-fixed"]
+    ok = _rec(neg.task_id, 1.0, 0, hidden_reason="not-applicable")
+    bad_oracle = _rec(neg.task_id, 1.0, 0, suite=0.0, error="RuntimeError: x", hidden_reason="not-applicable")
+    (r,) = R.validity_from_records([ok], [bad_oracle], [neg])
+    assert r.valid and r.reason == "" and "reference_rc" not in r.details
+    (r,) = R.validity_from_records([], [ok], [neg])
+    assert not r.valid and r.reason == "no_nop_result"                  # an oracle record is no substitute
+
+
+def test_rejudge_keeps_every_task_the_run_had_judged(tmp_path: Path):
+    """A task whose trials are gone from the job dirs was dropped from the re-judged validity.json,
+    so a canary on it could pass where the original run failed."""
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    shutil.rmtree(tasks_dir / "P4-t2")                                  # recorded, no dir
+    fake, calls = _harbor027(_good)
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    run_dir = Path(res["run_dir"])
+    pointer = (tmp_path / "res" / R.VALIDITY_POINTER).read_text()
+    for trial in run_dir.glob("jobs/*/P4-t0__AbC1234"):
+        shutil.rmtree(trial)                                            # this task's trials are lost
+    R.run_rejudge(run_dir, tasks_path=jl, log=None)
+    doc = _doc(run_dir)
+    assert {r["task_id"]: (r["valid"], r["reason"]) for r in doc["results"]} == {
+        "P4-t0": (False, "no_nop_result,no_oracle_result"), "P4-t1": (True, ""), "P4-t2": (False, "no_task_dir"),
+        "P4-neg-n0": (True, "")}
+    assert [r["task_id"] for r in R.harness_problems(doc["results"])] == ["P4-t0", "P4-t2"]
+    assert doc["keys"] and doc["pending"] == [] and doc["complete"] is True
+    # a task the run judged that tasks.jsonl no longer records cannot be judged again: refused, not dropped
+    short = tmp_path / "short.jsonl"
+    short.write_text("".join(l + "\n" for l in jl.read_text().splitlines() if '"P4-t1"' not in l))
+    with pytest.raises(R.CalibError, match="no longer records"):
+        R.run_rejudge(run_dir, tasks_path=short, log=None)
+    # job dirs whose records name no recorded task: nothing here is this benchmark's
+    other = tmp_path / "other.jsonl"
+    other.write_text(jl.read_text().replace("P4-", "Q9-"))
+    (run_dir / "validity.json").unlink()
+    with pytest.raises(R.CalibError, match="no recorded task"):
+        R.run_rejudge(run_dir, tasks_path=other, log=None)
+    # re-judging an older run does not make it the latest gate run
+    assert (tmp_path / "res" / R.VALIDITY_POINTER).read_text() == pointer
+
+
+def test_a_run_that_reused_everything_can_be_rejudged(tmp_path: Path):
+    """A fully reused run has no job dirs; re-judge refused it with "nothing to re-judge"."""
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, prebuilt=True)
+    fake, _ = _harbor027(_good)
+    first = R.run_validate(runner=fake, **kw)
+    fake, calls = _harbor027(_good)
+    second = R.run_validate(runner=fake, **kw)
+    assert calls == [] and not (Path(second["run_dir"]) / "jobs").exists() and second["run_dir"] != first["run_dir"]
+    out = R.run_rejudge(Path(second["run_dir"]), tasks_path=jl, log=None)
+    assert sorted(out["valid"]) == sorted(second["valid"]) and len(out["valid"]) == 4
+    assert {r["details"]["reused_from"] for r in _doc(second)["results"]} == {first["run_id"]}
+    with pytest.raises(R.CalibError, match="nothing to re-judge"):
+        R.run_rejudge(tmp_path / "empty", tasks_path=jl, log=None)
+
+
+def test_rejudge_takes_no_only_and_no_dry_run(tmp_path: Path, capsys):
+    """`--rejudge RUN --only X` re-judged the whole run and `--dry-run` rewrote validity.json."""
+    for extra in (["--only", "P4-t0"], ["--dry-run"]):
+        assert cli(["calib-validate", "--rejudge", str(tmp_path / "run")] + extra) == 2
+        assert "--rejudge" in capsys.readouterr().err
+
+
+def test_two_gate_runs_in_one_second_do_not_share_a_run_dir(tmp_path: Path, monkeypatch):
+    """Run ids have one-second resolution and the run dir was made with exist_ok: a fully reused
+    run finishes in milliseconds, so the next one wrote into the same dir, and `reused_from` names
+    evidence by run id."""
+    monkeypatch.setattr(R, "make_run_id", lambda *a, **k: "20261130T120000Z-abc1234")
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, prebuilt=True)
+    runs = []
+    for _ in range(3):
+        fake, _calls = _harbor027(_good)
+        runs.append(R.run_validate(runner=fake, **kw))
+    assert len({r["run_id"] for r in runs}) == 3 and len({r["run_dir"] for r in runs}) == 3
+    assert all(Path(r["run_dir"]).name == r["run_id"] and _doc(r)["run_id"] == r["run_id"] for r in runs)
+    assert {r["details"]["reused_from"] for r in _doc(runs[2])["results"]} == {runs[0]["run_id"]}
+    # the agent run takes its dir the same way
+    made = [_run(tmp_path, dry_run=False, trials=1, log=None,
+                 runner=lambda argv, **k: type("P", (), {"returncode": 1})())["run_dir"] for _ in range(2)]
+    assert len(set(made)) == 2
+
+
+def test_an_evidence_line_is_checked_again_when_it_is_read(tmp_path: Path):
+    """`"reusable": true` was trusted as written. The mark is re-derived from the line's own
+    records, so an edited or damaged line cannot settle a task."""
+    tasks_dir, jl = _gate_fixture(tmp_path, ids=("P4-t0",))
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, prebuilt=True)
+    fake, _ = _harbor027(_good)
+    R.run_validate(runner=fake, **kw)
+    f = tmp_path / "res" / R.EVIDENCE_FILE
+    (good,) = _evidence(tmp_path)
+    assert good["reusable"] is True and good["image"]["ok"] is True
+
+    def reused_with(text: str) -> bool:
+        f.write_text(text)
+        fake, calls = _harbor027(_good)
+        doc = _doc(R.run_validate(runner=fake, **kw))
+        f.write_text("")
+        assert [r["valid"] for r in doc["results"]] == [True]
+        return doc["reused"] == ["P4-t0"] and not calls
+
+    def edited(**fields) -> str:
+        return json.dumps({**json.loads(json.dumps(good)), **fields}) + "\n"
+
+    assert reused_with(edited())
+    assert not reused_with(edited(reusable=False)) and not reused_with(edited(key="0" * 64))
+    assert not reused_with(edited(task_id="P4-other")) and not reused_with(json.dumps(good)[:-40] + "\n")
+    assert reused_with(json.dumps(good)[:50] + "\n" + edited())       # a cut-off line before a good one
+    for field, value in (("oracle", None), ("nop", None), ("nop", {**good["nop"], "error": "RuntimeError: x"}),
+                         ("nop", {**good["nop"], "task_id": "P4-t9"}), ("image", {**good["image"], "ok": False}), ("image", None)):
+        assert not reused_with(edited(**{field: value})), field
+    for reasoning, score in (("unscored:sandbox_failure rc=-1", 0.0), ("rc=0", "1.0"), ("rc=0", None)):
+        bad = json.loads(json.dumps(good))
+        bad["oracle"]["details"]["hidden_test_passes"].update(reasoning=reasoning, score=score)
+        assert not reused_with(json.dumps(bad) + "\n"), (reasoning, score)
+    # a task verdict is settled evidence, mark and all (K7)
+    bad = json.loads(json.dumps(good))
+    for leg in ("nop", "oracle"):
+        bad[leg]["details"]["hidden_test_passes"].update(reasoning="unscored:verifier_killed rc=-9", score=0.0)
+    f.write_text(json.dumps(bad) + "\n")
+    fake, calls = _harbor027(_good)
+    doc = _doc(R.run_validate(runner=fake, **kw))
+    assert doc["reused"] == ["P4-t0"] and not calls and doc["results"][0]["reason"] == "exceeds_memory_cap"
+
+
+def test_evidence_needs_the_runs_own_image_and_an_unchanged_task_dir(tmp_path: Path):
+    """Without --prebuilt the run never built the image itself, so its evidence says nothing about
+    which image the legs ran on; and a task dir edited while its batch ran was keyed before the edit."""
+    tasks_dir, jl = _gate_fixture(tmp_path, ids=("P4-t0",))
+    fake, _ = _harbor027(_good)
+    R.run_validate(out_dir=tmp_path / "plain", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    (row,) = _evidence(tmp_path, "plain")
+    assert row["image"] is None and row["reusable"] is False and row["nop"] and row["oracle"]      # recorded, not reusable
+    fake, calls = _harbor027(_good)
+    R.run_validate(out_dir=tmp_path / "plain", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    assert _named(calls) == [("nop", ["P4-t0"]), ("oracle", ["P4-t0"])]
+
+    inner, calls = _harbor027(_good)
+
+    def editing(argv, **kw):
+        if "-a" in argv and argv[argv.index("-a") + 1] == "oracle":
+            (tasks_dir / "P4-t0" / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nRUN echo edited under the run\n")
+        return inner(argv, **kw)
+
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, prebuilt=True)
+    R.run_validate(runner=editing, **kw)
+    assert _evidence(tmp_path)[-1]["reusable"] is False
+    fake, calls = _harbor027(_good)
+    R.run_validate(runner=fake, **kw)
+    assert [c[-1] for c in calls if c[:2] == ["docker", "build"]] == [str(tasks_dir / "P4-t0" / "environment")]
+
+
+def test_a_stopped_run_names_the_tasks_it_never_reached_as_pending(tmp_path: Path):
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, batch=2, prebuilt=True)
+    fake, calls = _harbor027(_good, stop_at=f"calib-{R.CLASS_NAME}-validate-nop-b02")
+    with pytest.raises(KeyboardInterrupt):
+        R.run_validate(runner=fake, **kw)
+    (run_dir,) = [d for d in (tmp_path / "res").iterdir() if d.is_dir()]
+    doc = _doc(run_dir)
+    assert doc["complete"] is False and doc["pending"] == ["P4-t1", "P4-t2"]
+    judged = {r["task_id"] for r in doc["results"]}
+    assert judged == {"P4-neg-n0", "P4-t0"} and not judged & set(doc["pending"])
+    # re-judging the stopped run does not turn it into a finished one
+    R.run_rejudge(run_dir, tasks_path=jl, log=None)
+    again = _doc(run_dir)
+    assert again["complete"] is False and again["pending"] == ["P4-t1", "P4-t2"] and len(again["results"]) == 2
+    fake, calls = _harbor027(_good)
+    full = _doc(R.run_validate(runner=fake, **kw))
+    assert full["complete"] is True and full["pending"] == []
