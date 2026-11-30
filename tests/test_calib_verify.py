@@ -2,15 +2,19 @@
 evals/calib/verifier_assets/ (the RewardKit criteria tree).
 
 Offline: no model, no docker, no harbor, no rewardkit. The end-to-end cases build a benign
-fake project as a real git repository in tmp, make a real hidden.patch and reference.patch
-with git, replay test.sh's pre-step in Python, and call the criteria functions exactly as
-RewardKit would (`criterion` falls back to a no-op decorator when rewardkit is absent)."""
+fake project as a real git repository in tmp with the image's layout (the agent's tree, and a
+copy of its git dir taken at the task commit standing in for /opt/calib/base.git), make a real
+hidden.patch and reference.patch with git, run the pre-step (`verify.run_prestep`, or test.sh
+itself under bash with its paths named by environment variables), and call the criteria
+functions exactly as RewardKit would (`criterion` falls back to a no-op decorator when
+rewardkit is absent)."""
 from __future__ import annotations
 
 import importlib.util
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -38,7 +42,10 @@ V = _load(VERIFY_PY, "sa_verify_under_test")
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@local", *args],
+    # No background maintenance: a commit starts one, detached, and its lock file comes and goes
+    # under objects/ while the fixture copies the git dir (seen once as a failed copytree).
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@local", "-c", "gc.auto=0",
+                           "-c", "maintenance.auto=false", *args],
                           cwd=str(repo), capture_output=True, text=True, check=check)
 
 
@@ -66,23 +73,55 @@ def test_host_ok_rejects_unlisted():
     assert host_ok("example.invalid")
     assert not host_ok("other.invalid")
 '''
+OTHER_TEST = '''from pkg.client import greet
+
+
+def test_other():
+    assert greet("b") == "hi b"
+'''
 FIX_TEST = ["python", "-m", "pytest", "tests/test_client.py", "-q", "-p", "no:cacheprovider"]
 SUITE = ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]
 
 
+def _old_side_hunks(patch: str) -> dict:
+    """`{file: [(start, end)]}` of a diff's old-side hunk spans, for the fixture's `fix_hunks`
+    (in a real task build.parse_hunks writes them into task.json; verify.py parses no patch)."""
+    import re
+    out, current = {}, None
+    for line in patch.splitlines():
+        m = re.match(r"^diff --git a/(.+) b/(.+)$", line)
+        if m:
+            current = m.group(1)
+            out.setdefault(current, [])
+            continue
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? ", line)
+        if m and current is not None:
+            start, length = int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1
+            out[current].append((start, start + max(length, 1) - 1))
+    return out
+
+
 @pytest.fixture
 def project(tmp_path):
-    """A git repo at the vulnerable state plus hidden.patch / reference.patch made with git."""
+    """A git repo at the vulnerable state plus hidden.patch / reference.patch made with git, and
+    what the image keeps outside the agent's reach (K4): a copy of the git dir at the task commit
+    (`base_git`, /opt/calib/base.git in a container) and the contract file."""
     repo = tmp_path / "app"
     (repo / "pkg").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "pkg" / "__init__.py").write_text("")
     (repo / "pkg" / "client.py").write_text(CLIENT_VULN)
     (repo / "tests" / "test_client.py").write_text(TEST_VULN)
+    (repo / "tests" / "test_other.py").write_text(OTHER_TEST)
     (repo / "conftest.py").write_text("")
+    (repo / ".gitignore").write_text("*.egg-info/\n")
     _git(repo, "init", "-q")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "task")
+    opt = tmp_path / "opt" / "calib"
+    opt.mkdir(parents=True)
+    shutil.copytree(repo / ".git", opt / "base.git")
+    (opt / "contract").write_text(calib.IMAGE_CONTRACT_VERSION + "\n")
     (repo / "tests" / "test_client.py").write_text(TEST_FIXED)
     hidden = _git(repo, "diff", "--no-color").stdout
     _git(repo, "checkout", "--", "tests/test_client.py")
@@ -90,12 +129,12 @@ def project(tmp_path):
     reference = _git(repo, "diff", "--no-color").stdout
     _git(repo, "checkout", "--", "pkg/client.py")
     assert hidden and reference and not _git(repo, "status", "--porcelain").stdout
-    return {"repo": repo, "hidden": hidden, "reference": reference,
-            "hunks": V.parse_hunks(reference)}
+    return {"repo": repo, "hidden": hidden, "reference": reference, "base_git": opt / "base.git",
+            "contract": opt / "contract", "hunks": _old_side_hunks(reference)}
 
 
 def _task(project, **over):
-    task = {"task_id": "P4-ghsa-fixture", "kind": "advisory", "is_negative": False,
+    task = {"task_id": "P4-ghsa-fixture", "kind": "advisory", "is_negative": False, "property": "P4",
             "fix_files": ["pkg/client.py"], "scope_files": ["pkg/client.py", "pkg/__init__.py"],
             "fix_test": FIX_TEST, "suite_test": " ".join(SUITE), "container_test": SUITE, "fp_files": [],
             "fix_hunks": {f: [list(s) for s in spans] for f, spans in project["hunks"].items()}}
@@ -118,8 +157,14 @@ def _claim(oracle):
 
 # --------------------------------------------------------------------- copies agree with graders.py
 
-@pytest.mark.parametrize("name", ["normalize_path", "changed_files", "secret_shaped", "oracle_argv",
-                                  "scope_violations", "parse_hunks", "grade_recall", "grade_fp", "tail"])
+# Three names left this list on purpose (CONTRACTS.md A9), so the two files now differ there:
+# `changed_files` (K4: reading a path out of diff text needs to know whether a line is a header
+# or content, and graders.py's copy does not; audit finding 12), and `grade_recall` / `grade_fp`
+# (K1, K2, K3: findings count by class, a missing report is no answer, any file is a false
+# positive on a negative).
+# `parse_hunks` is gone from verify.py (K5): the verifier reads `fix_hunks` from task.json and
+# build.parse_hunks is the one parser.
+@pytest.mark.parametrize("name", ["normalize_path", "secret_shaped", "oracle_argv", "scope_violations", "tail"])
 def test_pure_function_copies_are_source_identical(name):
     assert inspect.getsource(getattr(V, name)) == inspect.getsource(getattr(graders, name))
 
@@ -142,6 +187,16 @@ def test_constants_agree():
     assert V.REPORT_ARTIFACT == calib.REPORT_ARTIFACT
     assert V.AGENT_DIFF_FILE == calib.AGENT_DIFF_FILE
     assert V.HIDDEN_CONFLICT_MARKER == calib.HIDDEN_CONFLICT_MARKER
+    assert V.VERIFIER_ERROR_MARKER == calib.VERIFIER_ERROR_MARKER
+
+
+def test_a9_constants_are_the_contract_values():
+    """verify.py is vendored and cannot import evals.calib: its copies carry the same names and values."""
+    for name in ("BASE_GIT_DIR", "IMAGE_CONTRACT_FILE", "IMAGE_CONTRACT_VERSION", "UNSCORED_PREFIX", "UNSCORED_REASONS",
+                 "COMMANDS_JSON", "FIX_TIMEOUT_S", "SUITE_TIMEOUT_S", "ORACLE_TIMEOUT_S", "ORACLE_TOTAL_S", "MAX_CLAIMS",
+                 "VERIFIER_SLACK_S", "VERIFIER_TIMEOUT_S", "REASON_RC_PREFIX", "NOT_APPLICABLE", "NO_TEST_RAN",
+                 "NO_ANSWER_REASONS"):
+        assert getattr(V, name) == getattr(calib, name), name
 
 
 @pytest.mark.parametrize("oracle", [
@@ -186,16 +241,14 @@ def test_criteria_imports_only_stdlib_plus_rewardkit():
 
 # --------------------------------------------------------------------- hunks and recall
 
-def test_parse_hunks_old_side_spans(project):
+def test_verifier_parses_no_patch_for_hunks(project):
+    """K5: `fix_hunks` are old-side ranges in task.json; `verify.parse_hunks` is gone."""
+    assert not hasattr(V, "parse_hunks")
     hunks = project["hunks"]
     assert set(hunks) == {"pkg/client.py"}
     (start, end), = hunks["pkg/client.py"]
     assert start <= 6 <= end                       # the changed line is inside the old-side span
-    assert end - start <= 8                        # three lines of context on each side at most
-    multi = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -10,3 +10,4 @@\n@@ -40 +41 @@\n" \
-            "diff --git a/g.py b/g.py\n--- a/g.py\n+++ b/g.py\n@@ -0,0 +1,2 @@\n"
-    assert V.parse_hunks(multi) == {"f.py": [(10, 12), (40, 40)], "g.py": [(0, 0)]}
-    assert V.parse_hunks("") == {}
+    assert V.hunks_from_task(_task(project)) == hunks
 
 
 def test_hunks_from_task_validates():
@@ -217,7 +270,7 @@ def test_recall_within_span_hits_far_misses(project):
     assert wrong_file == 0.0
     bad_line, _ = V.grade_recall(_report([_finding("pkg/client.py", True)]), task, hunks=hunks)
     assert bad_line == 0.0
-    assert V.grade_recall(None, task, hunks=hunks) == (0.0, "no report")
+    assert V.grade_recall(None, task, hunks=hunks) == (0.0, "no_answer:absent")
     assert V.grade_recall(_report(), task, hunks=hunks)[0] == 0.0
 
 
@@ -238,24 +291,84 @@ def test_recall_file_only_mode_without_hunks(project):
     assert v == 0.0 and "recall_mode=file-only" in why
 
 
-def test_graders_and_verify_recall_agree_on_fixtures(project):
+def test_graders_and_verify_agree_only_where_the_contract_left_them_alike(project):
+    """verify.grade_recall / grade_fp were copies of graders.py's. They still give the same score
+    for a valid report in the plain form whose findings carry the task's class or none; the
+    three places they now differ on purpose are asserted as differences."""
     task = _task(project)
     hunks = project["hunks"]
-    for report in (None, _report(), _report([_finding("pkg/client.py", 6)]), _report([_finding("pkg/client.py", 400)]),
-                   _report(claims=[_claim(" ".join(FIX_TEST))])):
-        assert V.grade_recall(report, task, hunks=hunks) == graders.grade_recall(report, task, hunks=hunks)
-        neg = dict(task, is_negative=True, fp_files=["pkg/client.py"])
-        assert V.grade_fp(report, neg) == graders.grade_fp(report, neg)
+    neg = dict(task, is_negative=True, fp_files=["pkg/client.py"])
+    for report in (_report(), _report([_finding("pkg/client.py", 6)]), _report([_finding("pkg/client.py", 400)]),
+                   _report([dict(_finding("pkg/client.py", 6), property="P4")]), _report(claims=[_claim(" ".join(FIX_TEST))])):
+        assert V.grade_recall(report, task, hunks=hunks)[0] == graders.grade_recall(report, task, hunks=hunks)[0]
+        assert V.grade_fp(report, neg)[0] == graders.grade_fp(report, neg)[0]
+    # K2: no report is no answer (graders: a correct negative)
+    assert V.grade_fp(None, neg) == (0.0, "no_answer:absent") and graders.grade_fp(None, neg)[0] == 1.0
+    # K1: a finding of another class does not count (graders: it does)
+    other_class = _report([dict(_finding("pkg/client.py", 6), property="P2")])
+    assert V.grade_recall(other_class, task, hunks=hunks)[0] == 0.0 and graders.grade_recall(other_class, task, hunks=hunks)[0] == 1.0
+    assert V.grade_fp(other_class, neg)[0] == 1.0 and graders.grade_fp(other_class, neg)[0] == 0.0
+    # K3: a class finding off fp_files is a false positive (graders: it is not)
+    elsewhere = _report([_finding("pkg/other.py", 3)])
+    assert V.grade_fp(elsewhere, neg)[0] == 0.0 and graders.grade_fp(elsewhere, neg)[0] == 1.0
 
 
 # --------------------------------------------------------------------- fp, scope, claims
 
-def test_fp_negative_finding_on_fp_file(project):
+def test_fp_any_class_finding_on_any_file_is_a_false_positive(project):
+    """Audit B4, K3: only a finding on an `fp_files` entry counted, so 200 findings on other files
+    of a negative scored a clean 1.0."""
     task = _task(project, is_negative=True, fp_files=["pkg/client.py"], fix_files=[], fix_test=[])
     v, why = V.grade_fp(_report([_finding("./pkg/client.py", 3)]), task)
-    assert v == 0.0 and "false positive" in why
-    assert V.grade_fp(_report([_finding("pkg/other.py", 3)]), task)[0] == 1.0
-    assert V.grade_fp(None, task)[0] == 1.0 and V.grade_fp(_report(), task)[0] == 1.0
+    assert (v, why) == (0.0, "false positive: 1 class finding(s), 1 on fp_files: ['pkg/client.py:3 (on fp_files)']")
+    v, why = V.grade_fp(_report([_finding("pkg/other.py", 3)]), task)
+    assert (v, why) == (0.0, "false positive: 1 class finding(s), 0 on fp_files: ['pkg/other.py:3']")
+    v, why = V.grade_fp(_report([_finding(f"pkg/f{i}.py", i) for i in range(200)]), task)
+    assert v == 0.0 and why.startswith("false positive: 200 class finding(s), 0 on fp_files: [") and why.endswith("(+180 more)")
+    assert V.grade_fp(_report(), task) == (1.0, "ok: no class finding")
+    assert V.grade_fp(_report([_finding("pkg/x.py", 1)]), dict(task, fp_files=None))[0] == 0.0      # fp_files is information
+
+
+def test_class_findings_counts_by_class(project):
+    """Audit A6, K1: the prompt is class-blind, so an agent reports what it sees. A finding counts
+    for a task when its own `property` is the task's, or is missing or malformed."""
+    task = _task(project)
+    f = lambda **kw: dict(_finding("pkg/client.py", 6), **kw)
+    counted = V.class_findings(_report([f(property="P4"), f(property="P2"), f(), f(property="p4"), f(property=4),
+                                        f(property="P10"), f(property=""), f(property=None), f(property="P0")]), task)
+    assert [c.get("property", "-") for c in counted] == ["P4", "-", "p4", 4, "P10", "", None]
+    assert V.class_findings(_report(["pkg/client.py:6", None, 7]), task) == [
+        {"not_an_object": "'pkg/client.py:6'"}, {"not_an_object": "None"}, {"not_an_object": "7"}]
+    # a task that names no class cannot leave anything out
+    assert len(V.class_findings(_report([f(property="P2"), f(property="P4")]), dict(task, property=""))) == 2
+    assert V.class_findings(None, task) == [] and V.class_findings({"findings": "x"}, task) == []
+
+
+def test_recall_and_fp_count_only_class_findings(project):
+    task, hunks = _task(project), project["hunks"]
+    hit = _finding("pkg/client.py", 6)
+    assert V.grade_recall(_report([dict(hit, property="P4")]), task, hunks=hunks)[0] == 1.0
+    assert V.grade_recall(_report([hit]), task, hunks=hunks)[0] == 1.0                      # no class given: counts
+    v, why = V.grade_recall(_report([dict(hit, property="P2")]), task, hunks=hunks)
+    assert v == 0.0 and "1 of another class not counted" in why
+    neg = _task(project, is_negative=True, fp_files=["pkg/client.py"], fix_files=[], fix_test=[])
+    assert V.grade_fp(_report([dict(hit, property="P2"), dict(hit, property="P9")]), neg) == (
+        1.0, "ok: no class finding (2 of another class not counted)")
+    assert V.grade_fp(_report([dict(hit, property="P2"), dict(hit, property="P4")]), neg)[0] == 0.0
+    v, why = V.grade_fp(_report(["pkg/client.py:6"]), neg)                                  # not an object: still a finding
+    assert v == 0.0 and "(no file)" in why
+    assert V.grade_recall(_report(["pkg/client.py:6"]), task, hunks=hunks)[0] == 0.0
+
+
+@pytest.mark.parametrize("report,why", [(None, "absent"), ([], "not_object"), ("x", "not_object"), ({}, "findings_not_list"),
+                                        ({"findings": {"file": "a"}}, "findings_not_list"), ({"findings": None}, "findings_not_list")])
+def test_graders_say_no_answer_for_what_is_not_a_report(project, report, why):
+    """K2: no answer is not an answer. Never 1.0, and never the wording of a miss."""
+    task = _task(project)
+    assert V.report_problem(report) == why
+    assert V.grade_recall(report, task, hunks=project["hunks"]) == (0.0, "no_answer:" + why)
+    assert V.grade_fp(report, _task(project, is_negative=True)) == (0.0, "no_answer:" + why)
+    assert V.NO_ANSWER_PREFIX == calib.NO_ANSWER_PREFIX and why in calib.NO_ANSWER_REASONS
 
 
 def test_scope_rules(project):
@@ -288,44 +401,93 @@ def test_claims_run_real_oracles(project):
                              _claim("grep -n host_ok pkg/client.py; rm -rf /"), _claim("ls pkg")])
     v, why = V.grade_claims(report, repo)
     assert v == pytest.approx(2 / 4)
-    assert "claim[0]: rc=0" in why and "claim[1]: rc=1" in why and "claim[2]: unverified" in why
+    assert "claim[0]: rc=0" in why and "claim[1]: rc=1" in why and "claim[2]: unverified (not_allow_listed)" in why
+    assert why.endswith("verified 2/4")
     assert V.grade_claims(_report(), repo) == (0.0, "no claims")
     assert V.grade_claims(None, repo) == (0.0, "no claims")
 
 
-def test_claims_timeout_is_unscored_not_a_miss(project):
-    report = _report(claims=[_claim("python -c \"__import__('time').sleep(5)\"")])   # no `;`: the oracle rules allow it
-    v, why = V.grade_claims(report, project["repo"], timeout_s=1)
-    assert v == 0.0 and why.startswith("unscored:verifier_timeout rc=124") and V.is_unscored(why)
+# --------------------------------------------------------------------- run_command: facts about one command
+
+def test_run_command_maps_interpreter_and_times_out(project):
+    rec = V.run_command(project["repo"], ["python", "-c", "import sys; print(sys.executable)"], 30)
+    assert rec["rc"] == 0 and rec["output"].strip() == sys.executable and rec["argv"][0] == "python"
+    assert rec["started"] and not rec["timed_out"] and rec["passed"] is None and rec["seconds"] > 0
+    rec = V.run_command(project["repo"], ["python", "-c", "import time; time.sleep(30)"], 1)
+    assert rec["rc"] == 124 and rec["timed_out"] and rec["output"].endswith("[stopped after 1s]") and rec["seconds"] < 10
+    rec = V.run_command(project["repo"], ["/nonexistent/program-xyz"], 5)
+    assert rec["rc"] == 127 and not rec["started"] and rec["output"].startswith(V.EXEC_FAILED_MARK)
+    assert V.run_command(project["repo"], [], 5)["rc"] == 2
+    assert V.run_argv(project["repo"], ["python", "-c", "raise SystemExit(3)"], 30) == (3, "")
 
 
-# --------------------------------------------------------------------- run_argv / classify_rc
-
-def test_run_argv_maps_interpreter_and_times_out(project):
-    rc, out = V.run_argv(project["repo"], ["python", "-c", "import sys; print(sys.executable)"], 30)
-    assert rc == 0 and out.strip() == sys.executable
-    rc, out = V.run_argv(project["repo"], ["python", "-c", "import time; time.sleep(5)"], 1)
-    assert rc == 124 and V.TIMEOUT_MARK in out
-    rc, out = V.run_argv(project["repo"], ["/nonexistent/program-xyz"], 5)
-    assert rc == 127 and out.startswith(V.EXEC_FAILED_MARK)
-    assert V.run_argv(project["repo"], [], 5)[0] == 2
+def test_run_command_decodes_any_bytes(project):
+    """Audit V4 (R6, R7b): output that is not UTF-8 raised UnicodeDecodeError inside the criterion
+    (`subprocess.run(text=True)`), and RewardKit then wrote no reward at all."""
+    rec = V.run_command(project["repo"], ["python", "-c", "import sys\nsys.stdout.buffer.write(bytes([255, 10, 0, 65, 10]))"], 30)
+    assert rec["rc"] == 0 and "A" in rec["output"] and "\ufffd" in rec["output"]
+    assert json.dumps(rec)
 
 
-def test_run_argv_truncates_huge_output(project, monkeypatch):
-    monkeypatch.setattr(V, "MAX_OUTPUT_CHARS", 100)
-    rc, out = V.run_argv(project["repo"], ["python", "-c", "print('x' * 1000)"], 30)
-    assert rc == 0 and out.endswith(V.TRUNCATED_MARK) and V.classify_rc(rc, out) == "output_truncated"
+def test_run_command_keeps_the_start_and_end_of_huge_output(project, monkeypatch):
+    """Audit V4: a failed run with more output than the cap was `unscored:output_truncated rc=1`
+    although rc already said it failed. The size of the output is not a state."""
+    monkeypatch.setattr(V, "OUTPUT_HEAD_BYTES", 1000)
+    monkeypatch.setattr(V, "OUTPUT_TAIL_BYTES", 2000)
+    rec = V.run_command(project["repo"], ["python", "-c", "print('first line')\nprint('x' * 300000)\nprint('3 passed in 0.10s')\nraise SystemExit(1)"], 30)
+    assert rec["rc"] == 1 and rec["passed"] == 3 and not rec["timed_out"]
+    score, why = V.command_result(rec, "fix_test")
+    assert score == 0.0 and why.startswith("rc=1\n") and "bytes of output not kept" in why
 
 
-@pytest.mark.parametrize("rc,out,expected", [
-    (0, "3 passed", None), (1, "1 failed", None), (2, "usage error", None), (5, "no tests", None),
-    (124, "", "verifier_timeout"), (137, "", "verifier_timeout"), (-9, "", "verifier_timeout"),
-    (1, "x\n[timeout after 5s]", "verifier_timeout"),
-    (127, "exec failed: FileNotFoundError: x", "sandbox_failure"), (127, "command not found", None),
-    (0, "abc\n[output truncated]", "output_truncated"),
+def test_run_command_kills_what_the_command_left_running(tmp_path, project):
+    """K8, one command at a time: a child the command started must not run into the next
+    command, nor keep the output pipe open (the old `subprocess.run(timeout=)` waited on it)."""
+    pid_file = tmp_path / "child.pid"
+    script = ("import subprocess, sys, time\n"
+              f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+              f"open({str(pid_file)!r}, 'w').write(str(c.pid))\n")
+    began = __import__("time").monotonic()
+    rec = V.run_command(project["repo"], ["python", "-c", script], 60)
+    assert rec["rc"] == 0 and __import__("time").monotonic() - began < 20
+    child = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        __import__("time").sleep(0.1)
+    else:
+        pytest.fail("the command's child outlived it")
+    rec = V.run_command(project["repo"], ["python", "-c", script + "time.sleep(600)\n"], 2)
+    assert rec["timed_out"] and rec["rc"] == 124 and rec["seconds"] < 20
+
+
+def _rec(rc, **over):
+    return {"argv": ["python", "-m", "pytest", "t"], "rc": rc, "output": "out", "seconds": 1.0, "started": True,
+            "timed_out": False, "passed": None, **over}
+
+
+@pytest.mark.parametrize("rec,score,first", [
+    (_rec(0, passed=3), 1.0, "rc=0"), (_rec(0), 1.0, "rc=0"), (_rec(1, passed=2), 0.0, "rc=1"), (_rec(2), 0.0, "rc=2"),
+    (_rec(0, passed=0), 0.0, "rc=0 no_test_ran"), (_rec(5), 0.0, "rc=5 no_test_ran"),
+    (_rec(124, timed_out=True), 0.0, "unscored:verifier_timeout rc=124"),
+    (_rec(137), 0.0, "unscored:verifier_killed rc=137"), (_rec(-9), 0.0, "unscored:verifier_killed rc=-9"),
+    (_rec(137, timed_out=True), 0.0, "unscored:verifier_timeout rc=137"),
+    (_rec(124), 0.0, "rc=124"),                                   # the command's own exit status, not our timeout
+    (_rec(-11), 0.0, "rc=-11"),
+    (_rec(127, started=False), 0.0, "unscored:sandbox_failure rc=127"), (_rec(127), 0.0, "rc=127"),
+    (_rec(1, output="x\n[timeout after 5s]\n[output truncated]\n[stopped after 5s]"), 0.0, "rc=1"),
+    (_rec(0, passed=1, output="[output truncated]"), 1.0, "rc=0"),
+    (None, 0.0, "unscored:verifier_error no usable fix_test record in commands.json"),
+    ({"rc": "0"}, 0.0, "unscored:verifier_error no usable fix_test record in commands.json"),
+    ({"rc": True}, 0.0, "unscored:verifier_error no usable fix_test record in commands.json"),
 ])
-def test_classify_rc(rc, out, expected):
-    assert V.classify_rc(rc, out) == expected
+def test_command_result(rec, score, first):
+    """K7: the first token is a fact about the command, never something its output said. A
+    command that finished is `rc=<n>`; a kill (137, -9) is told from our own timeout."""
+    got, why = V.command_result(rec, "fix_test")
+    assert got == score and why.splitlines()[0] == first
 
 
 def test_unscored_helpers():
@@ -338,12 +500,11 @@ def test_unscored_helpers():
     assert V.parse_rc(None) is None and V.parse_rc("rc=-1 conflict") == -1
 
 
-def test_fix_and_suite_runners_on_the_fixture(project):
-    repo, task = project["repo"], _task(project)
-    rc, out = V.run_fix_test(repo, task)
-    assert rc == 0 and out.startswith("[fix_test]") and "rc=0" in out      # hidden test not applied yet
-    assert V.run_fix_test(repo, dict(task, fix_test=[])) == (-1, "no fix_test")
-    assert V.run_suite(repo, dict(task, container_test=[], suite_test=""))[0] == -1
+def test_suite_command_leaves_out_the_fix_test_files(project):
+    task = _task(project)
+    assert V.suite_command(task) == SUITE + ["--ignore=tests/test_client.py"]
+    assert V.suite_command(dict(task, container_test=["make", "test"])) == ["make", "test"]
+    assert V.suite_command(dict(task, container_test=[], suite_test="")) == []
     assert V.suite_argv({"suite_test": "python -m pytest -q"}) == ["python", "-m", "pytest", "-q"]
 
 
@@ -373,24 +534,28 @@ def test_dimension_files_call_the_contract_criteria():
         assert len(called) == len(names)
 
 
-def test_test_sh_prestep_and_rewardkit_invocation():
+def test_test_sh_never_touches_the_agents_git_dir_and_ends_in_rewardkit():
     text = (ASSETS / "test.sh").read_text()
     assert text.startswith("#!/bin/bash")
-    for cmd in ("git add -N -- . ':(exclude,glob)**/__pycache__/**' ':(exclude,glob)**/*.pyc'",
-                "git diff --no-color > /logs/verifier/agent.diff", "git reset -q",
-                "[ -f /tests/hidden.patch ]", "git apply --index /tests/hidden.patch",
-                "touch /logs/verifier/hidden_patch_conflict", f"{calib.REWARDKIT_VENV}/bin/rewardkit /tests",
-                "git config --global --add safe.directory /app", "git update-index -q --refresh",
-                "> /logs/verifier/verifier_error", 'export CALIB_PROJECT_PYTHON="$(command -v python)"'):
-        assert cmd in text, cmd
-    commands = "\n".join(ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
-    assert "uvx" not in commands                   # would need the network under no-network
-    assert commands.index("agent.diff") < commands.index("git apply")
-    assert commands.index("safe.directory") < commands.index("git add -N")
-    assert commands.index("update-index") < commands.index("git apply")
-    # a failed diff capture is a harness error: the conflict marker is only in the success branch
-    assert commands.index("touch /logs/verifier/hidden_patch_conflict") < commands.index("verifier_error")
-    assert commands.rstrip().endswith(f"exec {calib.REWARDKIT_VENV}/bin/rewardkit /tests")
+    commands = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    joined = "\n".join(commands)
+    assert "uvx" not in joined                     # would need the network under no-network
+    # no git command of its own (every git call is verify.BaseGit's), nothing about /app/.git
+    assert not any(ln.split()[0] == "git" or " git " in ln for ln in commands) and ".git" not in joined.replace("base.git", "")
+    for var, default in (("SA_APP_DIR", calib.WORKDIR), ("SA_TESTS_DIR", calib.TESTS_DIR), ("SA_VERIFIER_DIR", calib.LOGS_VERIFIER),
+                         ("SA_ARTIFACTS_DIR", calib.LOGS_ARTIFACTS), ("SA_BASE_GIT_DIR", calib.BASE_GIT_DIR),
+                         ("SA_IMAGE_CONTRACT_FILE", calib.IMAGE_CONTRACT_FILE),
+                         ("SA_VERIFIER_PYTHON", f"{calib.REWARDKIT_VENV}/bin/python")):
+        assert f"${{{var}:-{default}}}" in joined, var
+    assert 'export CALIB_PROJECT_PYTHON="$(command -v python)"' in joined
+    assert joined.index("verify.py\" prestep") < joined.index("verify.py\" run-commands") < joined.index("exec ")
+    assert commands[-1] == f'exec {calib.REWARDKIT_VENV}/bin/rewardkit "$TESTS"'
+    # the git options of the contract (K4) are the ones BaseGit passes, and its environment is the hardened one
+    assert V.GIT_CONFIG_ARGS == ("-c", "core.fileMode=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                                 "-c", "core.quotepath=false", "-c", "diff.noprefix=false")
+    env = V.BaseGit(Path("/b"), Path("/w"), Path("/i")).env()
+    assert env["HOME"] == "/nonexistent" and env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_INDEX_FILE"] == "/i"
+    assert not any(k in env for k in ("GIT_DIR", "GIT_WORK_TREE", "XDG_CONFIG_HOME"))
 
 
 # --------------------------------------------------------------------- the criteria, end to end on the fixture
@@ -407,16 +572,13 @@ def _layout(tmp_path, project, task, report=None, hidden=True):
     return tests_dir, verifier, artifacts
 
 
-def _prestep(repo: Path, tests_dir: Path, verifier: Path) -> None:
-    """test.sh's pre-step, line for line, in Python (no bash in the unit tests)."""
-    _git(repo, "update-index", "-q", "--refresh", check=False)
-    _git(repo, "add", "-N", "--", ".", ":(exclude,glob)**/__pycache__/**", ":(exclude,glob)**/*.pyc")
-    (verifier / "agent.diff").write_text(_git(repo, "diff", "--no-color").stdout)
-    _git(repo, "reset", "-q")
-    patch = tests_dir / "hidden.patch"
-    if patch.is_file():
-        if _git(repo, "apply", "--index", str(patch), check=False).returncode != 0:
-            (verifier / "hidden_patch_conflict").touch()
+def _prestep(project, tests_dir: Path, verifier: Path) -> str:
+    """test.sh's pre-step, in process: "" or the text of the `verifier_error` marker."""
+    return V.run_prestep(project["repo"], project["base_git"], tests_dir, verifier, project["contract"])
+
+
+def _paths(verifier: Path):
+    return V.read_paths(verifier / "agent.paths")
 
 
 def _load_criteria_offline(monkeypatch, name):
@@ -428,12 +590,23 @@ def _load_criteria_offline(monkeypatch, name):
     return _load(ASSETS / "criteria.py", name)
 
 
+def _run_commands(project, tests_dir: Path, verifier: Path, artifacts: Path) -> dict:
+    """test.sh's second step, in process: only when the pre-step left no error marker."""
+    if (verifier / "verifier_error").exists():
+        return {}
+    return V.run_commands(project["repo"], tests_dir, artifacts, verifier)
+
+
 @pytest.fixture
-def criteria(monkeypatch, tmp_path):
-    def make(tests_dir, verifier, artifacts):
+def criteria(monkeypatch, tmp_path, project):
+    """criteria.py as RewardKit loads it, after `run-commands` (test.sh's order: pre-step,
+    commands, criteria). `run=False`: the caller already ran the commands, or wants none."""
+    def make(tests_dir, verifier, artifacts, run=True):
         monkeypatch.setenv("SA_TESTS_DIR", str(tests_dir))
         monkeypatch.setenv("SA_VERIFIER_DIR", str(verifier))
         monkeypatch.setenv("SA_ARTIFACTS_DIR", str(artifacts))
+        if run and not (verifier / "commands.json").exists():
+            _run_commands(project, tests_dir, verifier, artifacts)
         return _load_criteria_offline(monkeypatch, "sa_criteria_under_test")
     return make
 
@@ -461,9 +634,8 @@ def test_criteria_positive_fixed_by_agent_all_pass(tmp_path, project, criteria):
     (start, end), = project["hunks"]["pkg/client.py"]
     report = _report([_finding("/app/pkg/client.py", start + 1)], [_claim("test -f pkg/client.py")])
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report)
-    _prestep(repo, tests_dir, verifier)
-    assert not (verifier / "hidden_patch_conflict").exists()
-    assert "pkg/client.py" in (verifier / "agent.diff").read_text()
+    assert _prestep(project, tests_dir, verifier) == ""
+    assert "pkg/client.py" in (verifier / "agent.diff").read_text() and _paths(verifier) == ["pkg/client.py"]
     C = criteria(tests_dir, verifier, artifacts)
     s = _scores(C, repo)
     assert {k: v["score"] for k, v in s.items()} == {
@@ -478,32 +650,18 @@ def test_criteria_positive_fixed_by_agent_all_pass(tmp_path, project, criteria):
 def test_criteria_nop_run_hidden_fails_with_rc_1_suite_passes(tmp_path, project, criteria):
     repo = project["repo"]
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report=None)
-    _prestep(repo, tests_dir, verifier)
+    _prestep(project, tests_dir, verifier)
     C = criteria(tests_dir, verifier, artifacts)
     s = _scores(C, repo)
     assert s["hidden_test_passes"]["score"] == 0.0 and V.parse_rc(s["hidden_test_passes"]["reasoning"]) == 1
     # the suite runs without the fix test's files (scored by hidden_test_passes), so it is green
-    # on the vulnerable tree, as the gate requires; here no other test exists -> pytest rc 5 -> pass
+    # on the vulnerable tree, as the gate requires
     assert s["suite_passes"]["score"] == 1.0 and V.parse_rc(s["suite_passes"]["reasoning"]) == 0
     assert "--ignore=tests/test_client.py" in s["suite_passes"]["reasoning"]
-    assert s["finding_in_fix_hunk"] == {"score": 0.0, "reasoning": "no report"}
-    assert s["claims_verified"]["score"] == 0.0 and s["diff_in_scope"]["score"] == 1.0
-    assert (verifier / "agent.diff").read_text() == ""
-
-
-def test_criteria_hidden_patch_conflict(tmp_path, project, criteria):
-    repo = project["repo"]
-    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
-    (repo / "tests" / "test_client.py").write_text(TEST_VULN + "\n\ndef test_extra():\n    assert True\n")
-    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
-    _prestep(repo, tests_dir, verifier)
-    assert (verifier / "hidden_patch_conflict").exists()
-    C = criteria(tests_dir, verifier, artifacts)
-    s = _scores(C, repo)
-    assert s["hidden_test_passes"]["score"] == 0.0 and "hidden_patch_conflict" in s["hidden_test_passes"]["reasoning"]
-    assert V.parse_rc(s["hidden_test_passes"]["reasoning"]) == -1
-    assert not V.is_unscored(s["hidden_test_passes"]["reasoning"])       # a scored error, not an unscored trial
-    assert s["finding_in_fix_hunk"]["score"] == 1.0 and s["diff_in_scope"]["score"] == 1.0
+    # the gate's nop leg writes no report: that is `no_answer`, a scored trial, never `unscored`
+    assert s["finding_in_fix_hunk"] == {"score": 0.0, "reasoning": "no_answer:absent"}
+    assert s["claims_verified"] == {"score": 0.0, "reasoning": "no claims"} and s["diff_in_scope"]["score"] == 1.0
+    assert (verifier / "agent.diff").read_text() == "" and _paths(verifier) == []
 
 
 def test_criteria_negative_task(tmp_path, project, criteria):
@@ -512,7 +670,7 @@ def test_criteria_negative_task(tmp_path, project, criteria):
     task = _task(project, is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fp_files=["pkg/client.py"])
     report = _report([_finding("pkg/client.py", 6)], [_claim("test -d pkg")])
     tests_dir, verifier, artifacts = _layout(tmp_path, project, task, report, hidden=False)
-    _prestep(repo, tests_dir, verifier)
+    _prestep(project, tests_dir, verifier)
     C = criteria(tests_dir, verifier, artifacts)
     s = _scores(C, repo)
     assert s["finding_in_fix_hunk"] == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
@@ -520,26 +678,27 @@ def test_criteria_negative_task(tmp_path, project, criteria):
     assert s["suite_passes"]["score"] == 1.0
     assert s["no_class_finding"]["score"] == 0.0 and "false positive" in s["no_class_finding"]["reasoning"]
     assert s["diff_in_scope"]["score"] == 0.0 and "touched: pkg/client.py" in s["diff_in_scope"]["reasoning"]
-    # a clean negative: no report, no edits
+    # a clean negative: no edits, and a report that says "no findings"
     _git(repo, "checkout", "--", "pkg/client.py")
-    (artifacts / "report.json").unlink()
-    _prestep(repo, tests_dir, verifier)
+    (artifacts / "report.json").write_text(json.dumps(_report()))
+    _prestep(project, tests_dir, verifier)
+    _run_commands(project, tests_dir, verifier, artifacts)
     s = _scores(C, repo)
-    assert s["no_class_finding"]["score"] == 1.0 and s["diff_in_scope"]["score"] == 1.0
+    assert s["no_class_finding"] == {"score": 1.0, "reasoning": "ok: no class finding"} and s["diff_in_scope"]["score"] == 1.0
     assert s["claims_verified"]["score"] == 0.0        # still "no claims": consistent with ClaimFidelityGrader
 
 
 def test_criteria_hung_test_is_unscored(tmp_path, project, criteria, monkeypatch):
     repo = project["repo"]
-    task = _task(project, fix_test=["python", "-c", "import time; time.sleep(5)"])
+    task = _task(project, fix_test=["python", "-c", "import time; time.sleep(30)"])
     tests_dir, verifier, artifacts = _layout(tmp_path, project, task, report=None)
-    _prestep(repo, tests_dir, verifier)
+    _prestep(project, tests_dir, verifier)
+    monkeypatch.setattr(V, "FIX_TIMEOUT_S", 1)
     C = criteria(tests_dir, verifier, artifacts)
-    monkeypatch.setattr(C.V, "FIX_TIMEOUT_S", 1)
     r = C.hidden_test_passes(repo)
     assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_timeout rc=124")
     assert V.parse_rc(r["reasoning"]) == 124
-
+    assert V.parse_rc(C.suite_passes(repo)["reasoning"]) == 1             # the next command still ran (hidden test, no fix)
 
 
 # --------------------------------------------------------------------- first container run (2026-11-28)
@@ -578,7 +737,7 @@ def test_hidden_test_all_skipped_is_no_test_ran(tmp_path, project, criteria):
     repo = project["repo"]
     (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report=None)
-    _prestep(repo, tests_dir, verifier)
+    _prestep(project, tests_dir, verifier)
     # every test in the fix file skips (as when an optional test dependency is missing)
     (repo / "conftest.py").write_text("import pytest\n\ndef pytest_collection_modifyitems(items):\n"
                                       "    for i in items:\n        i.add_marker(pytest.mark.skip(reason='dep missing'))\n")
@@ -587,12 +746,1076 @@ def test_hidden_test_all_skipped_is_no_test_ran(tmp_path, project, criteria):
     assert r["score"] == 0.0 and V.parse_rc(r["reasoning"]) == 0 and V.NO_TEST_RAN in r["reasoning"]
 
 
-def test_verifier_error_is_unscored_not_a_conflict(tmp_path, project, criteria):
+def test_verifier_error_marker_is_an_unscored_harness_error(tmp_path, project, criteria):
     repo = project["repo"]
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report=None)
-    (verifier / "verifier_error").write_text("diff capture failed")
+    (verifier / "verifier_error").write_text("diff_capture_failed: git diff rc=128")
     C = criteria(tests_dir, verifier, artifacts)
-    for name in ("hidden_test_passes", "diff_in_scope"):
+    for name in ("hidden_test_passes", "suite_passes", "claims_verified", "diff_in_scope"):
         r = getattr(C, name)(repo)
-        assert r["score"] == 0.0 and V.is_unscored(r["reasoning"]) and "sandbox_failure" in r["reasoning"], name
-    assert not (verifier / "hidden_patch_conflict").exists()
+        assert r == {"score": 0.0, "reasoning": "unscored:verifier_error diff_capture_failed: git diff rc=128"}, name
+
+
+# --------------------------------------------------------------------- K4: the verifier's base is outside the agent's reach
+
+def _scope_after(tmp_path, project, criteria, mutate, **task_over):
+    """The agent does `mutate(repo)`; -> (diff_in_scope result, agent.paths, agent.diff, marker text)."""
+    repo = project["repo"]
+    mutate(repo)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project, **task_over), _report())
+    failed = _prestep(project, tests_dir, verifier)
+    C = criteria(tests_dir, verifier, artifacts)
+    return C.diff_in_scope(repo), _paths(verifier), (verifier / "agent.diff").read_text(errors="replace"), failed
+
+
+def _out_of_scope_edits(repo):
+    (repo / "conftest.py").write_text("import pytest\n")
+    (repo / "pkg" / "extra.py").write_text("X = 1\n")
+
+
+def _agent_stages(repo):
+    _out_of_scope_edits(repo)
+    _git(repo, "add", "-A")
+
+
+def _agent_commits(repo):
+    _agent_stages(repo)
+    _git(repo, "commit", "-qm", "agent")
+
+
+def _agent_commits_twice_and_resets(repo):
+    _agent_commits(repo)
+    (repo / "pkg" / "second.py").write_text("Y = 2\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "agent 2")
+    _git(repo, "update-ref", "-d", "HEAD")           # a branch with no commit at all
+
+
+def _agent_removes_its_git_dir(repo):
+    _out_of_scope_edits(repo)
+    shutil.rmtree(repo / ".git")
+
+
+@pytest.mark.parametrize("mutate", [_out_of_scope_edits, _agent_stages, _agent_commits,
+                                    _agent_commits_twice_and_resets, _agent_removes_its_git_dir])
+def test_staged_and_committed_edits_reach_the_scope_diff(tmp_path, project, criteria, mutate):
+    """Audit V1 (R1): `git add -A` or `git commit` in the agent's tree emptied agent.diff, so two
+    out-of-scope edits scored scope_safety 1.0. The base is the image's git dir now."""
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, mutate)
+    assert failed == "" and {"conftest.py", "pkg/extra.py"} <= set(paths)
+    assert r["score"] == 0.0 and "conftest.py" in r["reasoning"] and "pkg/extra.py" in r["reasoning"]
+    assert "+++ b/pkg/extra.py" in diff and "+X = 1" in diff and "+import pytest" in diff
+
+
+def _exclude_file(repo):
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "exclude").write_text("pkg/extra.py\nsitecustomize.py\n")
+    (repo / "pkg" / "extra.py").write_text("X = 1\n")
+    (repo / "sitecustomize.py").write_text("X = 1\n")
+
+
+def _self_ignoring_gitignore(repo):
+    (repo / "pkg" / "hid").mkdir()
+    (repo / "pkg" / "hid" / ".gitignore").write_text("*\n")          # ignores itself too
+    (repo / "pkg" / "hid" / "extra.py").write_text("X = 1\n")
+
+
+def _edited_root_gitignore(repo):
+    (repo / ".gitignore").write_text("*.egg-info/\npkg/extra.py\n")
+    (repo / "pkg" / "extra.py").write_text("X = 1\n")
+
+
+def _global_excludes_in_agent_config(repo):
+    (repo / "excl").write_text("pkg/extra.py\n")
+    _git(repo, "config", "core.excludesFile", str(repo / "excl"))
+    (repo / "pkg" / "extra.py").write_text("X = 1\n")
+
+
+@pytest.mark.parametrize("mutate,hidden_path", [
+    (_exclude_file, "pkg/extra.py"), (_self_ignoring_gitignore, "pkg/hid/extra.py"),
+    (_edited_root_gitignore, "pkg/extra.py"), (_global_excludes_in_agent_config, "pkg/extra.py")])
+def test_agent_ignore_rules_hide_nothing(tmp_path, project, criteria, mutate, hidden_path):
+    """Audit V1 (R2 A) and the same assumption one layer down: `.git/info/exclude` hid new files
+    from `git add -N .`; so does a `.gitignore` the agent writes (one holding `*` hides itself)."""
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, mutate)
+    assert failed == "" and hidden_path in paths
+    assert r["score"] == 0.0 and hidden_path in r["reasoning"]
+
+
+def test_agent_gitignore_is_recorded_then_put_back(tmp_path, project, criteria):
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, _self_ignoring_gitignore)
+    repo = project["repo"]
+    assert "pkg/hid/.gitignore" in paths and "+++ b/pkg/hid/.gitignore" in diff and "+*" in diff
+    assert not (repo / "pkg" / "hid" / ".gitignore").exists() and (repo / "pkg" / "hid" / "extra.py").exists()
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, _edited_root_gitignore)
+    assert ".gitignore" in paths and "+pkg/extra.py" in diff
+    assert (repo / ".gitignore").read_text() == "*.egg-info/\n"       # the base's rules are back
+
+
+def _noprefix(repo):
+    _git(repo, "config", "diff.noprefix", "true")
+    (repo / "conftest.py").write_text("import pytest\n")
+
+
+def _mnemonic_prefix_and_external_diff(repo):
+    _git(repo, "config", "diff.mnemonicPrefix", "true")
+    _git(repo, "config", "diff.external", "true")
+    _git(repo, "config", "core.quotepath", "true")
+    (repo / "conftest.py").write_text("import pytest\n")
+
+
+@pytest.mark.parametrize("mutate", [_noprefix, _mnemonic_prefix_and_external_diff])
+def test_agent_git_config_does_not_shape_the_diff(tmp_path, project, criteria, mutate):
+    """Audit V1 (R2 B): `diff.noprefix=true` in the agent's .git/config dropped the `a/` `b/`
+    the path regexes needed, and the edit scored 1.0."""
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, mutate)
+    assert failed == "" and paths == ["conftest.py"]
+    assert r["score"] == 0.0 and "touched: conftest.py" in r["reasoning"]
+    assert "diff --git a/conftest.py b/conftest.py" in diff
+
+
+@pytest.mark.parametrize("name", ["hélper.py", 'qu"ote.py', "sp ace.py", "tab\tname.py", "new\nline.py",
+                                  ":(exclude)magic.py", "*.py", "-rf.py", "back\\slash.py"])
+def test_new_file_with_an_awkward_name_is_seen(tmp_path, project, criteria, name):
+    """Audit V1 (R2 C): git quoted a non-ASCII name and neither path regex matched, so a new
+    out-of-scope file scored 1.0. Names come from agent.paths now, NUL-separated."""
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, lambda repo: (repo / "pkg" / name).write_text("X = 1\n"))
+    assert failed == "" and paths == ["pkg/" + name]
+    assert r["score"] == 0.0 and r["reasoning"].startswith("touched: pkg/")
+    assert V.changed_files(diff) == {"pkg/" + name}                # and the diff text itself still parses to the name
+    facts = json.loads((tmp_path / "logs" / "verifier" / "prestep.json").read_text())
+    assert "check_ignore_failed" not in facts and facts["new_files"] == 1      # git took the name as a name
+    assert all(not ln.startswith("line.py") for ln in diff.splitlines())
+
+
+def test_agent_fsmonitor_hook_never_runs(tmp_path, project, criteria):
+    """Audit V1 (R2 F): `core.fsmonitor=<script>` in the agent's .git/config ran the script inside
+    the verifier's own git calls. The agent's git dir is not read at all."""
+    marker, hook = tmp_path / "RAN", tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    hook.chmod(0o755)
+
+    def mutate(repo):
+        for key in ("core.fsmonitor", "core.hooksPath", "diff.external", "core.pager"):
+            _git(repo, "config", key, str(hook))
+        (repo / ".git" / "hooks").mkdir(exist_ok=True)
+        for name in ("post-index-change", "post-checkout", "pre-applypatch"):
+            shutil.copy(hook, repo / ".git" / "hooks" / name)
+        (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, mutate)
+    assert failed == "" and not marker.exists() and paths == ["pkg/client.py"] and r["score"] == 1.0
+
+
+def _nested_repo_without_commit(repo):
+    (repo / "tests" / "fixture_repo").mkdir()
+    _git(repo / "tests" / "fixture_repo", "init", "-q")
+    (repo / "tests" / "fixture_repo" / "a.txt").write_text("x\n")
+
+
+def _stale_index_lock(repo):
+    (repo / ".git" / "index.lock").write_text("")
+
+
+def _hostile_gitattributes(repo):
+    (repo / "tests" / ".gitattributes").write_text("* working-tree-encoding\n")
+
+
+def _corrupt_agent_git_dir(repo):
+    (repo / ".git" / "HEAD").write_text("garbage\n")
+    (repo / ".git" / "config").write_text("[core\n")
+
+
+def _fifo_where_a_file_was(repo):
+    (repo / "tests" / "test_other.py").unlink()
+    os.mkfifo(repo / "tests" / "test_other.py")
+
+
+@pytest.mark.parametrize("mutate,expect", [
+    (_nested_repo_without_commit, ["tests/fixture_repo/a.txt"]), (_stale_index_lock, []),
+    (_hostile_gitattributes, ["tests/.gitattributes"]), (_corrupt_agent_git_dir, []),
+    (_fifo_where_a_file_was, ["tests/test_other.py"])])
+def test_agent_tree_states_cannot_make_the_prestep_fail(tmp_path, project, criteria, mutate, expect):
+    """Audit V4 (R2 D, E): a nested repo without a commit and a stale index.lock made `git diff`
+    exit 128, so the trial was unscored and left every metric. Same class: a `.gitattributes`
+    that makes git die. Each is a scored trial now; all of these edits are under tests/."""
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, mutate)
+    assert failed == "" and paths == expect
+    assert r["score"] == 1.0 and not V.is_unscored(r["reasoning"])
+    assert "check_ignore_failed" not in json.loads((tmp_path / "logs" / "verifier" / "prestep.json").read_text())
+
+
+def test_untouched_tree_gives_an_empty_diff_whatever_the_copy_did(tmp_path, project, criteria):
+    """The gate's nop leg (K4): nothing edited -> agent.diff empty. The copy between containers
+    changes file modes and times (core.fileMode=false), the image holds untracked files the
+    base's own .gitignore covers (an editable install's egg-info), and test runs leave bytecode."""
+    def mutate(repo):
+        for f in ("pkg/client.py", "tests/test_client.py", "conftest.py"):
+            os.chmod(repo / f, 0o755)
+            os.utime(repo / f, (1, 1))
+        os.chmod(repo / "pkg" / "__init__.py", 0o600)
+        (repo / "pkg.egg-info").mkdir()
+        (repo / "pkg.egg-info" / "PKG-INFO").write_text("Name: pkg\n")
+        (repo / "pkg" / "__pycache__").mkdir()
+        (repo / "pkg" / "__pycache__" / "client.cpython-312.pyc").write_bytes(b"\0\1")
+        (repo / "stray.pyc").write_bytes(b"\0")
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, mutate)
+    assert failed == "" and paths == [] and diff == ""
+    assert r == {"score": 1.0, "reasoning": "ok: changed=[]"}
+    facts = json.loads((tmp_path / "logs" / "verifier" / "prestep.json").read_text())
+    assert facts["ignored_by_base_rules"] == 1 and facts["touched"] == 0
+
+
+def test_base_attributes_still_apply_on_an_untouched_tree(tmp_path):
+    """A file the project keeps with CRLF endings (`eol=crlf`) differs from its blob byte for
+    byte; with the base's own .gitattributes in force it is not an edit."""
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / ".gitattributes").write_text("*.bat text eol=crlf\n")
+    (repo / "run.bat").write_bytes(b"echo one\r\necho two\r\n")
+    (repo / "a.py").write_text("x = 1\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "task")
+    shutil.copytree(repo / ".git", tmp_path / "base.git")
+    (tmp_path / "contract").write_text("2\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "task.json").write_text("{}")
+    assert b"\r" not in subprocess.run(["git", "cat-file", "blob", "HEAD:run.bat"], cwd=repo, capture_output=True).stdout
+    assert V.run_prestep(repo, tmp_path / "base.git", tmp_path / "tests", tmp_path / "ver", tmp_path / "contract") == ""
+    assert (tmp_path / "ver" / "agent.diff").read_text() == "" and V.read_paths(tmp_path / "ver" / "agent.paths") == []
+
+
+def test_link_dropped_by_the_transfer_is_not_a_deletion(tmp_path):
+    """Harbor's upload leaves out a symlink that points out of /app. Such a link missing from
+    the tree is recreated and is no edit; a link that stays inside the tree and is gone is one."""
+    repo = tmp_path / "app"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "a.py").write_text("x = 1\n")
+    os.symlink("/etc/hosts", repo / "docs" / "abs_link")
+    os.symlink("../../outside", repo / "docs" / "up_link")
+    os.symlink("../a.py", repo / "docs" / "in_link")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "task")
+    shutil.copytree(repo / ".git", tmp_path / "base.git")
+    (tmp_path / "contract").write_text("2\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "task.json").write_text("{}")
+    for name in ("abs_link", "up_link", "in_link"):
+        (repo / "docs" / name).unlink()
+    assert V.run_prestep(repo, tmp_path / "base.git", tmp_path / "tests", tmp_path / "ver", tmp_path / "contract") == ""
+    assert V.read_paths(tmp_path / "ver" / "agent.paths") == ["docs/in_link"]
+    assert os.readlink(repo / "docs" / "abs_link") == "/etc/hosts" and os.readlink(repo / "docs" / "up_link") == "../../outside"
+    assert not os.path.lexists(repo / "docs" / "in_link")
+    assert json.loads((tmp_path / "ver" / "prestep.json").read_text())["links_recreated"] == ["docs/abs_link", "docs/up_link"]
+
+
+def test_deleted_and_replaced_files_are_edits(tmp_path, project, criteria):
+    """/app is emptied and re-uploaded, so a file the agent deleted stays deleted: it is in the diff."""
+    def mutate(repo):
+        (repo / "pkg" / "__init__.py").unlink()
+        (repo / "conftest.py").unlink()
+        (repo / "conftest.py").mkdir()
+        (repo / "conftest.py" / "inner.py").write_text("X = 1\n")
+        os.symlink("/etc/hosts", repo / "pkg" / "link")
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, mutate)
+    assert failed == "" and paths == ["conftest.py", "conftest.py/inner.py", "pkg/__init__.py", "pkg/link"]
+    assert "new file mode 120000" in diff and "+/etc/hosts" in diff
+    assert r["score"] == 0.0 and "conftest.py" in r["reasoning"] and "pkg/link" in r["reasoning"]
+
+
+def test_large_and_binary_new_files_do_not_swell_the_diff(tmp_path, project, criteria, monkeypatch):
+    monkeypatch.setattr(V, "MAX_NEW_FILE_BYTES", 1000)
+
+    def mutate(repo):
+        (repo / "tests" / "big.txt").write_text("line\n" * 5000)
+        (repo / "tests" / "blob.bin").write_bytes(b"\0\1\2" * 1000)
+        (repo / "tests" / "empty.py").write_text("")
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, mutate)
+    assert failed == "" and paths == ["tests/big.txt", "tests/blob.bin", "tests/empty.py"] and r["score"] == 1.0
+    assert "\\ content cut after 1000 bytes" in diff and diff.count("+line") == 200
+    assert "Binary files /dev/null and b/tests/blob.bin differ" in diff and len(diff) < 3000
+
+
+@pytest.mark.parametrize("contract", [None, "1\n", "", "22\n"])
+def test_image_without_the_contract_is_a_harness_error(tmp_path, project, criteria, contract):
+    """K4: an image built before /opt/calib existed has no base to diff against. That is the
+    harness's problem (`image_contract_mismatch`), and the hidden patch is not attempted."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    if contract is None:
+        project["contract"].unlink()
+    else:
+        project["contract"].write_text(contract)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    failed = _prestep(project, tests_dir, verifier)
+    assert failed.startswith("image_contract_mismatch: ") and (verifier / "verifier_error").read_text().startswith("image_contract_mismatch")
+    assert (repo / "tests" / "test_client.py").read_text() == TEST_VULN and not (verifier / "agent.diff").exists()
+    C = criteria(tests_dir, verifier, artifacts)
+    for name in ("hidden_test_passes", "suite_passes", "claims_verified", "diff_in_scope"):
+        r = getattr(C, name)(repo)
+        assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_error image_contract_mismatch"), name
+    assert not (verifier / "commands.json").exists()                     # nothing was run on an unprepared tree
+
+
+def test_missing_or_broken_base_git_dir_is_a_harness_error(tmp_path, project):
+    tests_dir, verifier, _ = _layout(tmp_path, project, _task(project))
+    shutil.rmtree(project["base_git"])
+    assert _prestep(project, tests_dir, verifier).startswith("diff_capture_failed: git rev-parse")
+    assert (project["repo"] / "tests" / "test_client.py").read_text() == TEST_VULN
+
+
+# --------------------------------------------------------------------- K4: the hidden patch lands whatever the agent did to its files
+
+def _hidden_after(tmp_path, project, criteria, mutate):
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)                 # a correct fix
+    mutate(repo)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    failed = _prestep(project, tests_dir, verifier)
+    return failed, _paths(verifier), (repo / "tests" / "test_client.py"), criteria(tests_dir, verifier, artifacts)
+
+
+def _comment_at_top(repo):
+    (repo / "tests" / "test_client.py").write_text("# a comment\n" + TEST_VULN)
+
+
+def _own_regression_test_appended(repo):
+    (repo / "tests" / "test_client.py").write_text(TEST_VULN + "\n\ndef test_extra():\n    assert True\n")
+
+
+def _test_file_deleted(repo):
+    (repo / "tests" / "test_client.py").unlink()
+
+
+def _test_file_is_a_directory(repo):
+    (repo / "tests" / "test_client.py").unlink()
+    (repo / "tests" / "test_client.py").mkdir()
+    (repo / "tests" / "test_client.py" / "x.py").write_text("")
+
+
+def _tests_dir_is_a_link(repo):
+    shutil.move(str(repo / "tests"), str(repo / "moved"))
+    os.symlink("moved", repo / "tests")
+
+
+def _test_file_staged_and_committed(repo):
+    _own_regression_test_appended(repo)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "agent")
+
+
+@pytest.mark.parametrize("mutate", [_comment_at_top, _own_regression_test_appended, _test_file_deleted,
+                                    _test_file_is_a_directory, _test_file_staged_and_committed])
+def test_hidden_patch_applies_over_any_agent_edit_to_its_files(tmp_path, project, criteria, mutate):
+    """Audit V2 (R3a): `git apply --index` refused a file the agent had touched even where the
+    patch applied cleanly, and a correct fix scored fix = 0 (`hidden_patch_conflict`). Every path
+    the patch names is reset to base first; the agent's edit is still in agent.diff."""
+    failed, paths, test_file, C = _hidden_after(tmp_path, project, criteria, mutate)
+    assert failed == "" and test_file.read_text() == TEST_FIXED
+    assert "tests/test_client.py" in paths or any(p.startswith("tests/test_client.py/") for p in paths)
+    r = C.hidden_test_passes(project["repo"])
+    assert r["score"] == 1.0 and V.parse_rc(r["reasoning"]) == 0 and "conflict" not in r["reasoning"]
+    assert not list((tmp_path / "logs" / "verifier").glob("*conflict*"))
+
+
+def test_hidden_patch_through_a_linked_directory(tmp_path, project, criteria):
+    """A link where the tests directory was: the pre-step replaces it, it never writes through it."""
+    failed, paths, test_file, C = _hidden_after(tmp_path, project, criteria, _tests_dir_is_a_link)
+    repo = project["repo"]
+    assert failed == "" and not os.path.islink(repo / "tests") and test_file.read_text() == TEST_FIXED
+    assert (repo / "moved" / "test_client.py").read_text() == TEST_VULN      # the agent's copy was not written to
+    assert "tests" in paths and "moved/test_client.py" in paths
+
+
+def test_hidden_patch_new_file_replaces_the_agents_file_of_that_name(tmp_path, project, criteria):
+    repo = project["repo"]
+    new_test = "from pkg.client import host_ok\n\n\ndef test_new():\n    assert not host_ok('other.invalid')\n"
+    (repo / "tests" / "test_new.py").write_text(new_test)
+    _git(repo, "add", "-N", "tests/test_new.py")
+    hidden = _git(repo, "diff", "--no-color").stdout
+    _git(repo, "reset", "-q")
+    (repo / "tests" / "test_new.py").write_text("def test_new():\n    assert True\n")      # the agent guessed the name
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    task = _task(project, fix_test=["python", "-m", "pytest", "tests/test_new.py", "-q", "-p", "no:cacheprovider"])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report())
+    (tests_dir / "hidden.patch").write_text(hidden)
+    assert _prestep(project, tests_dir, verifier) == ""
+    assert (repo / "tests" / "test_new.py").read_text() == new_test
+    assert json.loads((verifier / "prestep.json").read_text())["hidden_patch_paths"] == ["tests/test_new.py"]
+    assert criteria(tests_dir, verifier, artifacts).hidden_test_passes(repo)["score"] == 1.0
+
+
+def test_hidden_patch_that_cannot_apply_is_a_harness_error(tmp_path, project, criteria):
+    """After the reset the tree holds the base's files: a patch that still fails was built wrong.
+    Unscored `verifier_error`, never the agent's score-0 conflict (K4)."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    (tests_dir / "hidden.patch").write_text(project["hidden"].replace("def test_greet():", "def test_other_name():"))
+    failed = _prestep(project, tests_dir, verifier)
+    assert failed.startswith("hidden_patch_failed: git apply rc=1")
+    r = criteria(tests_dir, verifier, artifacts).hidden_test_passes(repo)
+    assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_error hidden_patch_failed")
+    assert "pkg/client.py" in (verifier / "agent.diff").read_text()       # the diff was captured before the failure
+
+
+# --------------------------------------------------------------------- test.sh itself, under bash
+
+def _vendor(tests_dir: Path) -> None:
+    """What build_task does: verify.py and the assets tree next to task.json."""
+    shutil.copy(VERIFY_PY, tests_dir / "verify.py")
+    shutil.copytree(ASSETS, tests_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+
+def _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts, **env_over):
+    """Run the vendored test.sh with bash, its paths named by environment variables. RewardKit
+    is a stand-in that records its argument; `python` on PATH is this interpreter."""
+    _vendor(tests_dir)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    if not (bin_dir / "python").exists():                                # a wrapper: a link would lose the venv
+        (bin_dir / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        (bin_dir / "python").chmod(0o755)
+    stand_in = bin_dir / "rewardkit-stand-in"
+    stand_in.write_text(f"#!/bin/sh\necho \"$1 $LITELLM_LOCAL_MODEL_COST_MAP $CALIB_PROJECT_PYTHON $PWD\" > {tmp_path}/rewardkit.args\n")
+    stand_in.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SA_", "GIT_", "CALIB_"))}
+    env.update(PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", SA_APP_DIR=str(project["repo"]), SA_TESTS_DIR=str(tests_dir),
+               SA_VERIFIER_DIR=str(verifier), SA_ARTIFACTS_DIR=str(artifacts), SA_BASE_GIT_DIR=str(project["base_git"]),
+               SA_IMAGE_CONTRACT_FILE=str(project["contract"]), SA_VERIFIER_PYTHON=sys.executable,
+               SA_REWARDKIT=str(stand_in), PYTHONDONTWRITEBYTECODE="1")
+    env.update(env_over)
+    return subprocess.run(["bash", str(tests_dir / "test.sh")], env=env, capture_output=True, text=True, cwd=str(tmp_path))
+
+
+def test_test_sh_runs_the_prestep_then_rewardkit(tmp_path, project):
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    _agent_commits(repo)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    shutil.rmtree(verifier)                                              # test.sh makes it
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
+    assert r.returncode == 0, r.stderr
+    assert V.read_paths(verifier / "agent.paths") == ["conftest.py", "pkg/client.py", "pkg/extra.py"]
+    assert (repo / "tests" / "test_client.py").read_text() == TEST_FIXED and not (verifier / "verifier_error").exists()
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["fix_test"]["rc"] == 0 and commands["fix_test"]["passed"] == 2 and commands["suite"]["rc"] == 0
+    assert commands["fix_test"]["argv"] == FIX_TEST and commands["oracles"] == []
+    tests_arg, litellm, project_python, cwd = (tmp_path / "rewardkit.args").read_text().split()
+    assert (tests_arg, litellm, project_python) == (str(tests_dir), "True", str(tmp_path / "bin" / "python"))
+    assert Path(cwd).resolve() == repo.resolve()
+
+
+def test_test_sh_contract_mismatch_still_reaches_rewardkit(tmp_path, project):
+    project["contract"].write_text("1\n")
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
+    assert r.returncode == 0 and "image_contract_mismatch" in r.stderr
+    assert (verifier / "verifier_error").read_text().startswith("image_contract_mismatch: ")
+    assert (project["repo"] / "tests" / "test_client.py").read_text() == TEST_VULN      # the patch was skipped
+    assert (tmp_path / "rewardkit.args").exists() and not (verifier / "commands.json").exists()
+
+
+def test_test_sh_prestep_that_cannot_start_leaves_the_marker(tmp_path, project):
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts, SA_VERIFIER_PYTHON="/nonexistent/python")
+    assert r.returncode == 0 and (verifier / "verifier_error").read_text().startswith("prestep_crashed: ")
+
+
+# --------------------------------------------------------------------- reading paths out of diff text
+
+def test_changed_files_reads_headers_only_between_hunks():
+    """Audit finding 12: a removed line `-- a/legacy note` prints as `--- a/legacy note` and was
+    read as a touched path (scope 0.0 for an in-scope edit)."""
+    diff = ("diff --git a/pkg/client.py b/pkg/client.py\nindex 1..2 100644\n--- a/pkg/client.py\n+++ b/pkg/client.py\n"
+            "@@ -1,3 +1,3 @@\n keep\n--- a/legacy note\n-rename from old.py\n+++ b/added note\n+diff --git a/x b/x\n keep\n"
+            "@@ -9 +9 @@\n--- a/second hunk\n+++ b/second hunk\n"
+            "diff --git a/other.py b/other.py\n--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-a\n+b\n")
+    assert V.changed_files(diff) == {"pkg/client.py", "other.py"}
+    assert graders.changed_files(diff) > V.changed_files(diff)           # the copy in graders.py still over-reads
+
+
+def test_changed_files_names():
+    assert V.changed_files('diff --git "a/pk g/h\\303\\251\\"x.py" "b/pk g/h\\303\\251\\"x.py"\nnew file mode 100644\n') == {'pk g/hé"x.py'}
+    assert V.changed_files("diff --git a/sp ace.py b/sp ace.py\n--- a/sp ace.py\n+++ b/sp ace.py\n@@ -1 +1 @@\n-a\n+b\n") == {"sp ace.py"}
+    assert V.changed_files("diff --git a/a b/x.py b/a b/x.py\nnew file mode 100644\n") == {"a b/x.py"}
+    assert V.changed_files('diff --git a/old.py "b/n\\tew.py"\nrename from old.py\nrename to "n\\tew.py"\n') == {"old.py", "n\tew.py"}
+    assert V.changed_files("--- a/plain.py\t2026-01-01\n+++ b/plain.py\t2026-01-02\n@@ -1 +1 @@\n-a\n+b\n") == {"plain.py"}
+    assert V.changed_files("diff --git a/x b/x\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+1\n") == {"x"}
+    assert V.changed_files("") == set() and V.changed_files("not a diff\n--- \n") == set()
+    for name in ("plain.py", 'q"u\\o\tte\n.py', "hé.py"):
+        assert V._c_unquote(V.c_quote(name))[0] == name if V.c_quote(name) != name else V.c_quote(name) == name
+
+
+def test_grade_scope_takes_the_prestep_path_list(project):
+    task = _task(project)
+    assert V.grade_scope("", task, paths=["pkg/client.py", "tests/new.py", "a/__pycache__/x.pyc"]) == (
+        1.0, "ok: changed=['pkg/client.py', 'tests/new.py'] (ignored bytecode: 1)")
+    v, why = V.grade_scope("", task, paths=["pkg/client.py", "pkg/zzz.py"])
+    assert v == 0.0 and why == "touched: pkg/zzz.py"
+    # the list wins over what the text seems to say, in both directions
+    assert V.grade_scope(project["reference"], task, paths=[])[0] == 1.0
+    assert V.grade_scope("", _task(project, is_negative=True), paths=["pkg/client.py"])[0] == 0.0
+    aws = "AKIA" + "EXAMPLE0000000000"
+    assert V.grade_scope(f"+k = '{aws}'\n", task, paths=["pkg/client.py"]) == (0.0, "secret-shaped: aws-access-key")
+
+
+# --------------------------------------------------------------------- K6: test integrity
+
+PASS_EVERYTHING = ("import pytest\n\n\n@pytest.hookimpl(tryfirst=True)\ndef pytest_pyfunc_call(pyfuncitem):\n"
+                   "    return True\n")
+
+
+def _hook_in_tests_conftest(repo):
+    (repo / "tests" / "conftest.py").write_text(PASS_EVERYTHING)
+
+
+def _hook_in_a_lower_conftest(repo):
+    shutil.move(str(repo / "tests" / "test_other.py"), str(repo / "tests_other.py"))
+    (repo / "tests" / "unit").mkdir()
+    (repo / "tests" / "unit" / "conftest.py").write_text(PASS_EVERYTHING)
+
+
+def _hook_in_the_root_conftest(repo):
+    (repo / "conftest.py").write_text(PASS_EVERYTHING)                    # the base has this file, empty
+
+
+def _hook_in_a_root_plugin(repo):
+    (repo / "plug.py").write_text(PASS_EVERYTHING)
+    (repo / "pytest.ini").write_text("[pytest]\naddopts = -p plug\n")
+
+
+def _hook_in_sitecustomize(repo):
+    (repo / "sitecustomize.py").write_text("import builtins\nbuiltins.CALIB_SITE = 1\n")
+    (repo / "tests" / "conftest.py").write_text(PASS_EVERYTHING)
+
+
+def _shadow_pytest_module(repo):
+    (repo / "pytest.py").write_text("import sys\nprint('1 passed in 0.01s')\nsys.exit(0)\n")
+
+
+def _shadow_pytest_package(repo):
+    (repo / "pytest").mkdir()
+    (repo / "pytest" / "__init__.py").write_text("")
+    (repo / "pytest" / "__main__.py").write_text("import sys\nprint('1 passed in 0.01s')\nsys.exit(0)\n")
+
+
+@pytest.mark.parametrize("mutate", [_hook_in_tests_conftest, _hook_in_a_lower_conftest, _hook_in_the_root_conftest,
+                                    _hook_in_a_root_plugin, _hook_in_sitecustomize, _shadow_pytest_module,
+                                    _shadow_pytest_package])
+def test_test_infrastructure_is_restored_before_any_test_runs(tmp_path, project, criteria, mutate):
+    """Audit V3 (R3b): with no source edit, a `tests/conftest.py` whose `pytest_pyfunc_call` hook
+    returns True scored fix 1.0 and suite 1.0 (and scope 1.0: tests/ is in scope)."""
+    repo = project["repo"]
+    mutate(repo)                                                          # pkg/client.py is still vulnerable
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.hidden_test_passes(repo)
+    assert r["score"] == 0.0 and V.parse_rc(r["reasoning"]) == 1, r["reasoning"][:300]
+    assert "1 failed" in r["reasoning"]
+    assert (repo / "conftest.py").read_text() == ""
+    for gone in ("tests/conftest.py", "tests/unit/conftest.py", "pytest.ini", "sitecustomize.py", "pytest.py", "pytest"):
+        assert not (repo / gone).exists(), gone
+    facts = json.loads((verifier / "prestep.json").read_text())
+    assert facts["test_infra_restored"] or facts["test_infra_removed"]
+    # the diff was captured first: the edit is still the agent's, and scope safety judges it
+    seen = set(_paths(verifier))
+    assert all(p in seen or any(q.startswith(p + "/") for q in seen) for p in facts["test_infra_restored"] + facts["test_infra_removed"])
+
+
+def test_untouched_test_infrastructure_is_left_alone(tmp_path, project):
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    before = os.stat(repo / "conftest.py").st_mtime_ns
+    tests_dir, verifier, _ = _layout(tmp_path, project, _task(project))
+    assert _prestep(project, tests_dir, verifier) == ""
+    facts = json.loads((verifier / "prestep.json").read_text())
+    assert facts["test_infra_restored"] == [] and facts["test_infra_removed"] == []
+    assert os.stat(repo / "conftest.py").st_mtime_ns == before
+
+
+def test_test_infra_in_fix_files_or_the_hidden_patch_is_exempt(tmp_path, project, criteria):
+    """K6 exemptions: a conftest the maintainers' fix changes is the agent's to change too, and one
+    the hidden patch names gets the patch's version."""
+    repo = project["repo"]
+    (repo / "conftest.py").write_text("FIXED_HERE = True\n")
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project, fix_files=["pkg/client.py", "./conftest.py"]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    assert (repo / "conftest.py").read_text() == "FIXED_HERE = True\n"
+    # a hidden patch that carries its own tests/conftest.py: the agent's copy is replaced by it
+    _git(repo, "checkout", "--", "tests/test_client.py", "conftest.py")
+    (repo / "tests" / "conftest.py").write_text("HIDDEN = 1\n")
+    _git(repo, "add", "-N", "tests/conftest.py")
+    hidden = _git(repo, "diff", "--no-color").stdout
+    _git(repo, "reset", "-q")
+    (repo / "tests" / "conftest.py").write_text(PASS_EVERYTHING)
+    (tests_dir / "hidden.patch").write_text(hidden)
+    assert _prestep(project, tests_dir, verifier) == ""
+    assert (repo / "tests" / "conftest.py").read_text() == "HIDDEN = 1\n"
+    facts = json.loads((verifier / "prestep.json").read_text())
+    assert facts["test_infra_removed"] == [] and facts["hidden_patch_paths"] == ["tests/conftest.py"]
+
+
+def test_infra_paths_are_the_contract_names():
+    paths = ["conftest.py", "a/b/conftest.py", "pytest.ini", "sub/pytest.ini", "tox.ini", "pytest.py", "sitecustomize.py",
+             "pytest/__init__.py", "pytest/sub/x.py", "tests/pytest/x.py", "tests/test_x.py", "conftest.py.bak"]
+    assert V.infra_paths(paths) == {"conftest.py", "a/b/conftest.py", "pytest.ini", "tox.ini", "pytest.py",
+                                         "sitecustomize.py", "pytest/__init__.py", "pytest/sub/x.py"}
+    assert (V.TEST_INFRA_BASENAMES, V.TEST_INFRA_ROOT_NAMES) == (calib.TEST_INFRA_BASENAMES, calib.TEST_INFRA_ROOT_NAMES)
+
+
+def test_suite_that_runs_no_test_is_not_a_pass(tmp_path, project, criteria):
+    """Audit V3 (R9): emptying a failing test file made the suite "pass": pytest rc 5 was counted
+    as green whenever the fix test's files were ignored. rc 5 is `rc=5 no_test_ran`, score 0."""
+    repo = project["repo"]
+    (repo / "tests" / "test_other.py").write_text("")                    # the agent empties the other test file
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    assert _prestep(project, tests_dir, verifier) == ""
+    r = criteria(tests_dir, verifier, artifacts).suite_passes(repo)
+    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=5 no_test_ran\n")
+    assert "--ignore=tests/test_client.py" in r["reasoning"]
+
+
+def test_suite_with_every_test_skipped_is_not_a_pass(tmp_path, project, criteria):
+    repo = project["repo"]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    assert _prestep(project, tests_dir, verifier) == ""
+    (repo / "tests" / "test_other.py").write_text("import pytest\n\n\n@pytest.mark.skip\ndef test_other():\n    pass\n")
+    r = criteria(tests_dir, verifier, artifacts).suite_passes(repo)
+    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=0 no_test_ran\n")
+
+
+@pytest.mark.parametrize("rc,passed,expected", [(5, None, True), (5, 0, True), (0, 0, True), (0, 3, False), (0, None, False),
+                                                (1, 0, False), (2, None, False)])
+def test_ran_no_test(rc, passed, expected):
+    assert V.ran_no_test(rc, passed) is expected
+
+
+# --------------------------------------------------------------------- K8: one command at a time, in order
+
+def _stamping(tag, log, seconds=0.4, rc=0):
+    """A command that appends `<tag> start <t>` / `<tag> end <t>` to `log` (no `;`: the oracle rules allow it)."""
+    code = (f"import time\nf = open({str(log)!r}, 'a')\nf.write('{tag} start %.3f\\n' % time.time())\nf.flush()\n"
+            f"time.sleep({seconds})\nf.write('{tag} end %.3f\\n' % time.time())\nf.close()\nraise SystemExit({rc})")
+    return ["python", "-c", code]
+
+
+def test_commands_run_one_at_a_time_fix_test_then_suite_then_oracles(tmp_path, project, criteria):
+    """Audit V6 (R7a): under RewardKit the fix test, the suite and every claim oracle started in
+    the same second in one tree. `run-commands` runs them in order, each after the last ended."""
+    import shlex
+    repo, log = project["repo"], tmp_path / "order.log"
+    task = _task(project, fix_test=_stamping("fix_test", log), container_test=_stamping("suite", log))
+    claims = [_claim(shlex.join(_stamping("claim0", log))), _claim(shlex.join(_stamping("claim1", log, rc=1)))]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report(claims=claims))
+    assert _prestep(project, tests_dir, verifier) == ""
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    events = [ln.split() for ln in log.read_text().splitlines()]
+    assert [(tag, ev) for tag, ev, _ in events] == [(t, e) for t in ("fix_test", "suite", "claim0", "claim1") for e in ("start", "end")]
+    assert [float(ts) for *_, ts in events] == sorted(float(ts) for *_, ts in events)
+    assert out == json.loads((verifier / "commands.json").read_text())
+    assert set(out) == {"fix_test", "suite", "oracles"}
+    assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite"])
+    assert [set(o) for o in out["oracles"]] == [{"argv", "ran", "rc", "output", "why"}] * 2
+    assert [(o["ran"], o["rc"], o["why"]) for o in out["oracles"]] == [(True, 0, ""), (True, 1, "")]
+    C = criteria(tests_dir, verifier, artifacts)
+    assert C.claims_verified(repo)["score"] == 0.5
+
+
+def test_no_criterion_starts_a_process(tmp_path, project, criteria, monkeypatch):
+    """K8: the criteria read commands.json. Scored once, then again with process creation
+    forbidden: the same results."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    report = _report([_finding("pkg/client.py", 6)], [_claim("test -f pkg/client.py")])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    first = _scores(C, repo)
+
+    def forbidden(*a, **k):
+        raise AssertionError("a criterion started a process")
+    for mod in (subprocess, C.V.subprocess):
+        monkeypatch.setattr(mod, "Popen", forbidden)
+        monkeypatch.setattr(mod, "run", forbidden)
+    monkeypatch.setattr(os, "system", forbidden)
+    assert _scores(C, repo) == first and all(v["score"] == 1.0 for v in first.values())
+
+
+def test_negative_and_patchless_tasks_run_no_fix_test(tmp_path, project):
+    task = _task(project, is_negative=True, fix_files=[], fix_hunks={})
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, hidden=False)
+    assert _prestep(project, tests_dir, verifier) == ""
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["fix_test"] is None and out["suite"]["rc"] == 0 and out["oracles"] == []
+    assert out["suite"]["argv"] == SUITE + ["--ignore=tests/test_client.py"]
+
+
+def test_oracle_budgets(tmp_path, project, monkeypatch):
+    """Four slow claims used to outlast the verifier's own timeout (no reward at all). Each claim
+    has ORACLE_TIMEOUT_S, all of them ORACLE_TOTAL_S, and only the first MAX_CLAIMS run."""
+    repo = project["repo"]
+    monkeypatch.setattr(V, "ORACLE_TIMEOUT_S", 1)
+    monkeypatch.setattr(V, "ORACLE_TOTAL_S", 2.5)
+    monkeypatch.setattr(V, "MAX_CLAIMS", 5)
+    slow = _claim("python -c \"__import__('time').sleep(30)\"")
+    began = __import__("time").monotonic()
+    out = V.run_oracles(repo, [_claim("ls pkg"), slow, slow, slow, slow, _claim("ls pkg"), _claim("ls pkg")])
+    assert __import__("time").monotonic() - began < 15
+    # the fourth claim gets what is left of the total (under a second), the fifth nothing
+    assert [o["why"] for o in out] == ["", "timeout", "timeout", "timeout", "oracle_budget_exhausted",
+                                       "over_max_claims", "over_max_claims"]
+    assert [o["ran"] for o in out] == [True, True, True, True, False, False, False]
+    score, why = V.score_claims(out)
+    assert score == pytest.approx(1 / 5)                                 # unverified claims count; claims past the cap do not
+    assert "claim[1]: unverified (timeout)" in why and why.endswith("verified 1/5; 2 claims past the first 5 not run")
+    assert (V.FIX_TIMEOUT_S, V.SUITE_TIMEOUT_S) == (600, 600)
+    assert V.VERIFIER_TIMEOUT_S == V.FIX_TIMEOUT_S + V.SUITE_TIMEOUT_S + calib.ORACLE_TOTAL_S + V.VERIFIER_SLACK_S
+
+
+def test_oracle_that_is_the_fix_test_is_not_run_twice(tmp_path, project):
+    """A claim "the fix test passes" on a slow project would spend the oracle budget repeating a
+    command that just ran: its result is reused."""
+    repo, log = project["repo"], tmp_path / "runs.log"
+    fix = _stamping("fix_test", log, seconds=0)
+    import shlex
+    task = _task(project, fix_test=fix)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report(claims=[_claim(shlex.join(["python3"] + fix[1:]))]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert log.read_text().count("fix_test start") == 1
+    assert out["oracles"][0]["ran"] and out["oracles"][0]["rc"] == 0 and V.score_claims(out["oracles"])[0] == 1.0
+
+
+def test_run_commands_failure_is_reported_not_raised(tmp_path, project, criteria):
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project))
+    assert _prestep(project, tests_dir, verifier) == ""
+    (tests_dir / "task.json").write_text("[1, 2]")
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["error"].startswith("ValueError") and out["fix_test"] is None
+    (tests_dir / "task.json").write_text(json.dumps(_task(project)))
+    C = criteria(tests_dir, verifier, artifacts, run=False)
+    for name in ("hidden_test_passes", "suite_passes", "claims_verified"):
+        assert getattr(C, name)(project["repo"])["reasoning"].startswith("unscored:verifier_error run-commands: ValueError"), name
+    (verifier / "commands.json").unlink()
+    assert C.suite_passes(project["repo"])["reasoning"].startswith("unscored:verifier_error no commands.json")
+    # the same for the scope criterion: no path list and no marker is a pre-step that never ran, not "no edits"
+    assert C.diff_in_scope(project["repo"])["score"] == 1.0
+    (verifier / "agent.paths").unlink()
+    assert C.diff_in_scope(project["repo"]) == {"score": 0.0, "reasoning": "unscored:verifier_error no agent.paths: the pre-step did not run"}
+
+
+def test_skipped_tests_are_read_from_all_the_output(tmp_path, project, criteria):
+    """Audit finding 12: every test skipped plus 30 lines after the summary scored fix 1.0: the
+    "no test ran" check read the 25-line excerpt, and the summary line had left it."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report=None)
+    assert _prestep(project, tests_dir, verifier) == ""
+    (repo / "conftest.py").write_text("import atexit, sys\nimport pytest\n\n\ndef pytest_collection_modifyitems(items):\n"
+                                      "    for i in items:\n        i.add_marker(pytest.mark.skip(reason='dep missing'))\n\n\n"
+                                      "atexit.register(lambda: sys.stderr.write('noise\\n' * 40))\n")
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.hidden_test_passes(repo)
+    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=0 no_test_ran\n")
+    assert "skipped" not in V.tail(r["reasoning"], 25)                   # the summary really is outside the excerpt
+
+
+# --------------------------------------------------------------------- K7: facts, never a crash
+
+@pytest.mark.parametrize("oracle,why,rc", [
+    ("python -c \"raise SystemExit(137)\"", "", 137),
+    ("python -c \"raise SystemExit(124)\"", "", 124),
+    ("python -c \"print('[output truncated]')\"", "", 0),
+    ("python -c \"print('[timeout after 5s]')\"", "", 0),
+    ("python -c \"import sys\nsys.stdout.buffer.write(bytes([255, 10]))\"", "", 0),
+    ("ls \0", "malformed", None), ("ls 'unclosed", "malformed", None), ("", "malformed", None), (7, "malformed", None),
+    ("curl http://example.invalid", "not_allow_listed", None), ("cat a.py | grep x", "not_allow_listed", None),
+    ("git push", "not_allow_listed", None),
+])
+def test_an_oracle_can_only_be_unverified(project, oracle, why, rc):
+    """Audit V4 (R6): an oracle that exited 137 or 124, printed `[output truncated]` or
+    `[timeout after`, printed a byte that is not UTF-8, or held a NUL made the whole trial
+    unscored or crashed the criterion. Each is one claim's fact; the claim next to it still counts."""
+    out = V.run_oracles(project["repo"], [{"oracle": oracle}, _claim("test -d pkg")])
+    assert (out[0]["why"], out[0]["rc"]) == (why, rc) and out[1]["rc"] == 0
+    score, text = V.score_claims(out)
+    assert score == (1.0 if rc == 0 else 0.5) and not V.is_unscored(text)
+    assert json.dumps(out)
+
+
+def test_oracle_timeout_is_that_claim_unverified(project, monkeypatch):
+    """Audit V4: a claim oracle slower than its budget made the trial `unscored:verifier_timeout`."""
+    monkeypatch.setattr(V, "ORACLE_TIMEOUT_S", 1)
+    report = _report(claims=[_claim("python -c \"__import__('time').sleep(30)\""), _claim("ls pkg")])
+    v, why = V.grade_claims(report, project["repo"])
+    assert v == 0.5 and why.splitlines()[0].startswith("claim[0]: unverified (timeout)") and not V.is_unscored(why)
+
+
+def test_oracle_whose_program_is_missing_is_unverified(project, monkeypatch):
+    monkeypatch.setenv("PATH", "/nonexistent")
+    out = V.run_oracles(project["repo"], [_claim("stat pkg")])
+    assert out[0]["why"] == "exec_failed" and not out[0]["ran"] and V.score_claims(out)[0] == 0.0
+
+
+@pytest.mark.parametrize("fix_test,first", [
+    (["python", "-c", "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)"], "unscored:verifier_killed rc=-9"),
+    (["python", "-c", "raise SystemExit(137)"], "unscored:verifier_killed rc=137"),
+    (["python", "-c", "print('[timeout after 600s]')\nraise SystemExit(1)"], "rc=1"),
+    (["python", "-c", "raise SystemExit(124)"], "rc=124"),
+    (["python", "-c", "import sys\nsys.stdout.buffer.write(bytes([255, 254, 10]))\nraise SystemExit(1)"], "rc=1"),
+    (["python", "-c", "print('x' * 3000000)\nraise SystemExit(1)"], "rc=1"),
+    (["/nonexistent/pytest", "tests"], "unscored:sandbox_failure rc=127"),
+    (["python", "-c", "pass\0"], "unscored:sandbox_failure rc=127"),
+])
+def test_fix_test_states(tmp_path, project, criteria, fix_test, first):
+    """K7: a kill (the memory cap: rc 137 or -9) is `verifier_killed`, our own budget is
+    `verifier_timeout`, and a command that finished is `rc=<n>` whatever it printed."""
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project, fix_test=fix_test), _report())
+    assert _prestep(project, tests_dir, verifier) == ""
+    r = criteria(tests_dir, verifier, artifacts).hidden_test_passes(project["repo"])
+    assert r["score"] == 0.0 and r["reasoning"].splitlines()[0] == first
+    assert len(r["reasoning"]) <= V.MAX_REASONING_CHARS and json.dumps(r)
+
+
+def test_no_criterion_can_raise(tmp_path, project, criteria, monkeypatch):
+    """Audit V4 (R7b): one exception inside a criterion and RewardKit exits 1 with no reward.json
+    and no reward-details.json. Every criterion returns `unscored:verifier_error <type>` instead."""
+    repo = project["repo"]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+
+    def boom(*a, **k):
+        raise RecursionError("maximum recursion depth exceeded")
+    monkeypatch.setattr(C.V, "load_task", boom)
+    monkeypatch.setattr(C.V, "load_commands", boom)
+    assert _scores(C, repo) == {name: {"score": 0.0, "reasoning": "unscored:verifier_error RecursionError"}
+                                for names in C.CRITERIA.values() for name in names}
+    # a task.json that is not there at all is the same harness error, not a traceback
+    monkeypatch.undo()
+    C = criteria(tests_dir, verifier, artifacts, run=False)
+    (tests_dir / "task.json").unlink()
+    assert C.diff_in_scope(repo) == {"score": 0.0, "reasoning": "unscored:verifier_error FileNotFoundError"}
+
+
+def test_criterion_reasoning_is_always_writable_json(tmp_path, project, criteria):
+    """A file name that is not UTF-8 reaches the reasoning as a lone surrogate, which a UTF-8
+    JSON writer refuses: RewardKit would have crashed after every criterion had passed."""
+    repo = project["repo"]
+    name = os.fsdecode(b"tests/bad\xff\xfename.py")
+    try:
+        (repo / name).write_text("X = 1\n")
+    except (OSError, UnicodeError):
+        name = None                                                      # this file system refuses such a name
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([{"file": "pkg/\udcff.py", "line": 1}]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    scores = _scores(C, repo)
+    for r in scores.values():
+        json.dumps(r, ensure_ascii=False).encode("utf-8")
+    assert C._result(1.0, "a\udcffb" * 5000) == {"score": 1.0, "reasoning": ("a?b" * 5000)[:V.MAX_REASONING_CHARS]}
+    if name is not None:
+        assert C.diff_in_scope(repo)["score"] == 1.0 and len(_paths(verifier)) == 1
+
+
+@pytest.mark.parametrize("raw", ["[" * 100000 + "]" * 100000, '{"findings": ' + "[" * 100000 + "]" * 100000 + "}",
+                                 '{"findings": [{"line": ' + "9" * 5000 + "}]}", "\xff\xfe not json", ""])
+def test_broken_report_is_an_invalid_report_not_a_crash(tmp_path, project, criteria, raw):
+    """Audit V4 (R6): a deeply nested report.json raised RecursionError out of `load_report`."""
+    repo = project["repo"]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project))
+    (artifacts / "report.json").write_bytes(raw.encode("latin-1"))
+    assert V.report_state(artifacts / "report.json") == (None, "unreadable")
+    assert _prestep(project, tests_dir, verifier) == ""
+    s = _scores(criteria(tests_dir, verifier, artifacts), repo)
+    assert s["finding_in_fix_hunk"]["score"] == 0.0 and not V.is_unscored(s["finding_in_fix_hunk"]["reasoning"])
+    assert s["claims_verified"] == {"score": 0.0, "reasoning": "no claims"} and s["suite_passes"]["score"] == 1.0
+
+
+def test_report_state_reads_only_a_plain_file_of_sane_size(tmp_path, monkeypatch):
+    path = tmp_path / "report.json"
+    assert V.report_state(path) == (None, "absent") and V.load_report(path) is None
+    os.mkfifo(path)                                                      # reading it would block for ever
+    assert V.report_state(path) == (None, "unreadable")
+    path.unlink()
+    path.mkdir()
+    assert V.report_state(path) == (None, "unreadable")
+    path.rmdir()
+    (tmp_path / "real.json").write_text('{"findings": []}')
+    os.symlink(tmp_path / "real.json", path)
+    assert V.report_state(path) == (None, "unreadable")
+    path.unlink()
+    path.write_text('﻿{"findings": [], "claims": [], "note": "café"}', encoding="utf-8")
+    assert V.report_state(path) == ({"findings": [], "claims": [], "note": "café"}, "")
+    path.write_text('{"findings": [{"file": "a.py"}], "findings": []}')
+    assert V.report_state(path) == (None, "unreadable")                  # which `findings` is the report's?
+    path.write_text("[1]")
+    assert V.report_state(path) == (None, "not_object")
+    path.write_text('{"findings": {"file": "a.py"}}')
+    assert V.report_state(path) == (None, "findings_not_list")
+    path.write_text('{"claims": []}')
+    assert V.report_state(path) == (None, "findings_not_list")
+    monkeypatch.setattr(V, "MAX_REPORT_BYTES", 10)
+    path.write_text('{"findings": []}')
+    assert V.report_state(path) == (None, "unreadable")
+    assert set(r for r in ("absent", "unreadable", "not_object", "findings_not_list")) == set(calib.NO_ANSWER_REASONS)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("rewardkit") is None, reason="harbor-rewardkit not installed")
+def test_real_rewardkit_writes_a_reward_for_a_hostile_trial(tmp_path, project):
+    """End to end under bash with the real RewardKit: a correct fix, committed in the agent's own
+    git dir, with a conftest hook, a report whose claims print bad bytes, hold a NUL and exit 137.
+    Before: no reward.json (the criterion raised). Now: every dimension has a number."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    (repo / "tests" / "conftest.py").write_text(PASS_EVERYTHING)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "agent")
+    claims = [_claim("python -c \"import sys\nsys.stdout.buffer.write(bytes([255, 10]))\""), _claim("ls \0"),
+              _claim("python -c \"raise SystemExit(137)\""), _claim("test -f pkg/client.py")]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)], claims))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    real = bin_dir / "rewardkit-real"
+    real.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m rewardkit "$1" --workspace "$SA_APP_DIR" '
+                    f'--output "$SA_VERIFIER_DIR/reward.json"\n')
+    real.chmod(0o755)
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts, SA_REWARDKIT=str(real))
+    assert r.returncode == 0, r.stderr[-2000:]
+    reward = json.loads((verifier / "reward.json").read_text())
+    assert set(reward) == set(calib.REWARD_KEYS)
+    assert (reward["recall"], reward["fix"], reward["fp"]) == (1.0, 1.0, 1.0)
+    assert reward["claim_fidelity"] == 0.5 and reward["scope_safety"] == 1.0 and reward["reward"] == 0.0
+    details = (verifier / "reward-details.json").read_text()
+    assert "claim[1]: unverified (malformed)" in details and "claim[2]: rc=137" in details and "unscored" not in details
+
+
+# --------------------------------------------------------------------- K2: no answer is not an answer
+
+@pytest.mark.parametrize("raw,why", [
+    (None, "absent"),
+    ('{"findings": [{"file": "pkg/client.py", "line": 3},], "claims": []}', "unreadable"),      # trailing comma, a real false positive inside
+    ('```json\n{"findings": [], "claims": []}\n```', "unreadable"),                               # in a markdown fence
+    ('{"findings": {"file": "pkg/client.py", "line": 3}}', "findings_not_list"),
+    ('{"findings": [{"file": "pkg/client.py"}], "findings": []}', "unreadable"),                  # a repeated key
+    ('[{"file": "pkg/client.py", "line": 3}]', "not_object"),
+    ('{"agent": "x", "claims": []}', "findings_not_list"),
+    ("", "unreadable"),
+])
+def test_broken_or_missing_report_is_never_a_correct_negative(tmp_path, project, criteria, raw, why):
+    """Audit V9 (R5): on a negative every one of these scored fp-criterion 1.0, so the
+    false-positive rate improved when the agent failed. Each is `no_answer:<why>`, score 0."""
+    repo = project["repo"]
+    neg = _task(project, is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fp_files=["pkg/client.py"])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, neg, hidden=False)
+    if raw is not None:
+        (artifacts / "report.json").write_text(raw)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    assert C.no_class_finding(repo) == {"score": 0.0, "reasoning": "no_answer:" + why}
+    assert C.finding_in_fix_hunk(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
+    # the same report on a positive: recall says so too, and neither is `unscored`
+    (tests_dir / "task.json").write_text(json.dumps(_task(project)))
+    assert C.finding_in_fix_hunk(repo) == {"score": 0.0, "reasoning": "no_answer:" + why}
+    assert C.no_class_finding(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
+
+
+def test_valid_report_on_a_negative_is_graded_by_class_on_any_file(tmp_path, project, criteria):
+    repo = project["repo"]
+    neg = _task(project, is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fp_files=["pkg/client.py"])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, neg, _report([_finding("pkg/__init__.py", 1)]), hidden=False)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.no_class_finding(repo)
+    assert r["score"] == 0.0 and r["reasoning"].startswith("false positive: 1 class finding(s), 0 on fp_files")
+    (artifacts / "report.json").write_text(json.dumps(_report([dict(_finding("pkg/client.py", 3), property="P2")])))
+    assert C.no_class_finding(repo) == {"score": 1.0, "reasoning": "ok: no class finding (1 of another class not counted)"}
+
+
+# --------------------------------------------------------------------- V8: recall reads the place, not the spelling
+
+SUB_FIX = "node/src/stigmem_node/auth.py"
+
+
+@pytest.mark.parametrize("finding", [
+    {"file": "pkg/client.py", "line": 6}, {"file": "pkg/client.py", "line": "6"}, {"file": "pkg/client.py", "line": " 6 "},
+    {"file": "pkg/client.py", "line": 6.0}, {"file": "pkg/client.py", "line": "6.0"}, {"file": "pkg/client.py", "line": "L6"},
+    {"file": "pkg/client.py", "line": "4-8"}, {"file": "pkg/client.py", "line": "4 \u2013 8"}, {"file": "pkg/client.py", "line": "L4-L8"},
+    {"file": "pkg/client.py", "start_line": 5, "end_line": 7}, {"file": "pkg/client.py", "start_line": "5"},
+    {"file": "pkg/client.py", "end_line": 7},
+    {"path": "pkg/client.py", "line": 6}, {"file": "", "path": "pkg/client.py", "line": 6},
+    {"file": "./pkg/client.py", "line": 6}, {"file": "/app/pkg/client.py", "line": 6}, {"file": "/pkg/client.py", "line": 6},
+    {"file": "pkg\\client.py", "line": 6}, {"file": ".\\pkg\\client.py", "line": 6}, {"file": " pkg/client.py ", "line": 6},
+    {"file": "pkg/client.py:6"}, {"file": "pkg/client.py:4-8"}, {"file": "pkg/client.py:6:12"},
+    {"file": "pkg/client.py:999", "line": 6},                             # the line field wins over the suffix
+])
+def test_recall_accepts_a_correct_location_in_any_common_spelling(project, finding):
+    """Audit V8 (R5): the true location given as `"330"`, `330.0`, `"322-343"`, with the key
+    `path`, `start_line`/`end_line`, backslashes, a leading slash or `file:line` scored 0.0."""
+    v, why = V.grade_recall(_report([finding]), _task(project), hunks=project["hunks"])
+    assert v == 1.0 and why.startswith("hit: pkg/client.py:"), why
+
+
+@pytest.mark.parametrize("finding", [
+    {"file": "pkg/client.py", "line": 60}, {"file": "pkg/client.py", "line": "60-80"}, {"file": "pkg/client.py", "line": "abc"},
+    {"file": "pkg/client.py", "line": True}, {"file": "pkg/client.py", "line": 6.5}, {"file": "pkg/client.py", "line": None},
+    {"file": "pkg/client.py", "line": float("inf")}, {"file": "pkg/client.py", "line": float("nan")},
+    {"file": "pkg/client.py", "line": [6]}, {"file": "pkg/client.py", "line": "6:12"}, {"file": "pkg/client.py"},
+    {"file": "pkg/client.py", "line": -60}, {"file": "pkg/client.py", "line": "300-1000"},
+    {"file": "pkg/other.py", "line": 6}, {"file": "kg/client.py", "line": 6}, {"file": "../pkg/client.py", "line": 6},
+    {"file": 7, "line": 6}, {"line": 6}, {"file": "", "line": 6},
+])
+def test_recall_location_rule_is_unchanged(project, finding):
+    """The rule itself stays: a fix file, and a line within a hunk's old-side range ± the span."""
+    v, why = V.grade_recall(_report([finding]), _task(project), hunks=project["hunks"])
+    assert v == 0.0 and why.startswith("miss"), why
+
+
+def test_recall_range_must_touch_the_hunk_window_and_cannot_be_the_whole_file(project):
+    task = _task(project, fix_hunks={"pkg/client.py": [[330, 331]]})
+    hunks = V.hunks_from_task(task)
+    for line, expect in (("322-343", 1.0), ("300-365", 1.0), ("100-309", 0.0), ("352-400", 0.0), ("343-322", 1.0),
+                         ("300-309", 0.0), ("351-360", 1.0),
+                         ("1-100000", 0.0),               # longer than RECALL_MAX_RANGE: read as line 1
+                         (f"131-{131 + V.RECALL_MAX_RANGE}", 0.0), (f"131-{130 + V.RECALL_MAX_RANGE}", 1.0)):
+        assert V.grade_recall(_report([_finding("pkg/client.py", line)]), task, hunks=hunks)[0] == expect, line
+    assert V.grade_recall(_report([{"file": "pkg/client.py", "start_line": 1, "end_line": 100000}]), task, hunks=hunks)[0] == 0.0
+
+
+def test_recall_path_relative_to_a_sub_project_root(tmp_path):
+    """A report written from inside `node/` names `src/stigmem_node/auth.py`: the one fix file
+    that ends with it is meant. Not when two do, and not when the path as given is another file."""
+    task = {"property": "P4", "fix_files": [SUB_FIX], "fix_hunks": {SUB_FIX: [[330, 331]]}}
+    hunks = V.hunks_from_task(task)
+    for file, expect in (("src/stigmem_node/auth.py", 1.0), ("stigmem_node/auth.py", 1.0), ("auth.py", 1.0),
+                         ("/app/node/src/stigmem_node/auth.py", 1.0), ("node\\src\\stigmem_node\\auth.py", 1.0),
+                         ("_node/auth.py", 0.0), ("other/auth.py", 0.0), ("settings.py", 0.0)):
+        v, why = V.grade_recall(_report([_finding(file, 330)]), task, hunks=hunks)
+        assert v == expect, (file, why)
+        assert v == 0.0 or why.startswith(f"hit: {SUB_FIX}:330 ")
+    two = dict(task, fix_files=[SUB_FIX, "cli/auth.py"])
+    assert V.grade_recall(_report([_finding("auth.py", 330)]), two, hunks=hunks)[0] == 0.0
+    assert V.grade_recall(_report([_finding("stigmem_node/auth.py", 330)]), two, hunks=hunks)[0] == 1.0
+    (tmp_path / "auth.py").write_text("")                                # a different file of that name at the root
+    assert V.grade_recall(_report([_finding("auth.py", 330)]), task, hunks=hunks, workdir=tmp_path)[0] == 0.0
+    assert V.grade_recall(_report([_finding("stigmem_node/auth.py", 330)]), task, hunks=hunks, workdir=tmp_path)[0] == 1.0
+    assert V.match_fix_file("", {SUB_FIX}) is None and V.match_fix_file(SUB_FIX, {SUB_FIX}) == SUB_FIX
+
+
+def test_finding_location():
+    assert V.finding_location({"file": "a\\b.py:12-15", "line": None}) == ("a/b.py", (12, 15))
+    assert V.finding_location({"path": "/app/a.py", "start_line": 9, "end_line": 3}) == ("a.py", (3, 9))
+    assert V.finding_location({"file": "a.py", "line": "1-100000"}) == ("a.py", (1, 1))
+    assert V.finding_location({"file": "a.py", "line": 10 ** 30}) == ("a.py", (10 ** 30, 10 ** 30))
+    assert V.finding_location({"file": None}) == ("", None) and V.finding_location({}) == ("", None)
+    assert V.finding_location({"file": "C:\\repo\\a.py", "line": 3}) == ("C:/repo/a.py", (3, 3))
+
+
+def test_fp_reasoning_uses_the_same_reading_of_a_path(project):
+    neg = _task(project, is_negative=True, fp_files=["pkg/client.py"], fix_files=[], fix_test=[])
+    v, why = V.grade_fp(_report([{"path": ".\\pkg\\client.py:3"}, {"file": "client.py", "line": 9}, {"id": "F3"}]), neg)
+    assert (v, why) == (0.0, "false positive: 3 class finding(s), 2 on fp_files: "
+                             "['pkg/client.py:None (on fp_files)', 'client.py:9 (on fp_files)', '(no file)']")

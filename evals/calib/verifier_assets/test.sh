@@ -1,40 +1,52 @@
 #!/bin/bash
-# Verifier entry of one security-agents calibration task (evals/calib/CONTRACTS.md, amendment A1).
-# Runs in the SEPARATE verifier container: a fresh copy of the task image with the agent's /app
-# restored from the `/app` artifact, this directory uploaded to /tests, and /logs/artifacts
-# copied in. No network. No model. Nothing here trusts an agent-reported diff.
+# Verifier entry of one security-agents calibration task (evals/calib/CONTRACTS.md, amendment A9).
+# Runs in the SEPARATE verifier container: a fresh copy of the task image. Harbor empties /app and
+# uploads the agent's copy (its own /app/.git included), uploads this directory to /tests and
+# copies /logs/artifacts in. No network. No model. Nothing here trusts what the agent's tree says
+# about itself: the base is the image's own /opt/calib/base.git, which the agent never held (K4).
 #
-# Pre-step (in /app):
-#   1. capture the agent's diff BEFORE the hidden tests land  -> /logs/verifier/agent.diff
-#   2. apply tests/hidden.patch (the fix commit's test files; positives only); a conflict with
-#      an agent edit is the scored error `hidden_patch_conflict` (marker file), never retried
-# Then RewardKit scores every dimension directory here (recall/ fix/ claim_fidelity/
-# scope_safety/ fp/) and writes /logs/verifier/reward.json + reward-details.json. RewardKit is
-# baked into the image at /opt/rewardkit (uvx would need the network).
+# 1. `verify.py prestep`: checks the image contract, writes the agent's diff against the base
+#    commit (/logs/verifier/agent.diff, agent.paths), then resets every path tests/hidden.patch
+#    names to base and applies the patch. Every git call is in verify.py's BaseGit: --git-dir the
+#    base, --work-tree /app, a private index, no user or system config, no hooks. A pre-step that
+#    cannot finish is a harness error: the marker /logs/verifier/verifier_error, first word why.
+# 2. `verify.py run-commands`: the fix test, the suite and the report's claim oracles, one at a
+#    time in that order, each under its budget -> /logs/verifier/commands.json (K8).
+# 3. RewardKit scores every dimension directory here (recall/ fix/ claim_fidelity/ scope_safety/
+#    fp/) and writes /logs/verifier/reward.json + reward-details.json. Its criteria read the
+#    files above and run nothing. RewardKit is baked into the image at /opt/rewardkit (uvx would
+#    need the network).
+#
+# The paths are the container's; each can be named by an environment variable so the unit tests
+# run this file with bash against temp dirs (as criteria.py does for its own dirs).
 set -u
-mkdir -p /logs/verifier
-cd /app || { echo "verifier: /app missing" >&2; exit 2; }
-# /app comes back from the agent's container owned by another uid; git refuses such a tree
-# ("dubious ownership") unless told to trust it. The index was written at image build, so its
-# stat data is stale in this container: refresh it before any `git apply --index`.
-git config --global --add safe.directory /app
-git update-index -q --refresh >/dev/null 2>&1 || true
-# Bytecode the agent's test runs left behind is not an edit (projects without a .gitignore).
-# A pre-step the harness could not run is a harness error (unscored), never the agent's fault:
-# it writes `verifier_error` and the hidden patch is not attempted, so no conflict is recorded.
-if git add -N -- . ':(exclude,glob)**/__pycache__/**' ':(exclude,glob)**/*.pyc' \
-   && git diff --no-color > /logs/verifier/agent.diff && git reset -q; then
-  if [ -f /tests/hidden.patch ]; then
-    git apply --index /tests/hidden.patch || touch /logs/verifier/hidden_patch_conflict
-  fi
-else
-  echo "verifier: diff capture failed" >&2
-  echo "diff capture failed" > /logs/verifier/verifier_error
-fi
+APP="${SA_APP_DIR:-/app}"
+TESTS="${SA_TESTS_DIR:-/tests}"
+VERIFIER="${SA_VERIFIER_DIR:-/logs/verifier}"
+export SA_APP_DIR="$APP" SA_TESTS_DIR="$TESTS" SA_VERIFIER_DIR="$VERIFIER"
+export SA_ARTIFACTS_DIR="${SA_ARTIFACTS_DIR:-/logs/artifacts}"
+export SA_BASE_GIT_DIR="${SA_BASE_GIT_DIR:-/opt/calib/base.git}"
+export SA_IMAGE_CONTRACT_FILE="${SA_IMAGE_CONTRACT_FILE:-/opt/calib/contract}"
+# verify.py is stdlib-only and runs under RewardKit's interpreter; -I keeps the environment and
+# the current directory (the agent's tree) out of its import path.
+VPY="${SA_VERIFIER_PYTHON:-/opt/rewardkit/bin/python}"
+mkdir -p "$VERIFIER"
+cd "$APP" || { echo "verifier: $APP missing" >&2; exit 2; }
 # Test commands run under the IMAGE's python (project + pytest installed); RewardKit lives in
 # its own venv and must not be the interpreter the project's tests see.
 export CALIB_PROJECT_PYTHON="$(command -v python)"
+"$VPY" -I "$TESTS/verify.py" prestep
+rc=$?
+if [ "$rc" -ne 0 ] && [ ! -s "$VERIFIER/verifier_error" ]; then
+  echo "prestep_crashed: verify.py prestep exited $rc" > "$VERIFIER/verifier_error"
+fi
+# K8: the fix test, the suite, then the claim oracles, one at a time, each under its budget;
+# the results go to /logs/verifier/commands.json and no criterion starts a process.
+if [ ! -e "$VERIFIER/verifier_error" ]; then
+  "$VPY" -I "$TESTS/verify.py" run-commands || echo "verifier: run-commands exited $?" >&2
+fi
 # No network here: without this LiteLLM (a RewardKit dependency) retries a price-table download
 # three times, about 90 s of every verifier run (measured from test-stdout timestamps).
 export LITELLM_LOCAL_MODEL_COST_MAP=True
-exec /opt/rewardkit/bin/rewardkit /tests
+if [ -n "${SA_REWARDKIT:-}" ]; then exec "$SA_REWARDKIT" "$TESTS"; fi   # unit tests: a stand-in
+exec /opt/rewardkit/bin/rewardkit "$TESTS"
