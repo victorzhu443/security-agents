@@ -1040,8 +1040,8 @@ def test_preflight_negatives_only_and_negative_checks(tmp_path: Path):
     jsonl = tmp_path / "t.jsonl"
     jsonl.write_text("".join(json.dumps(r) + "\n" for r in rows))
     neg = R.preflight(tasks_dir=tasks_dir, tasks_path=jsonl, negatives_only=True)
-    assert neg == ["P4-neg-b-clean: negative without fp_files (a false positive could never be scored)",
-                   "P4-neg-c-fixed: negative carries a hidden test (negatives are suite-only)"]
+    # a negative without fp_files is fine since A9 K3: any class finding on any file is a false positive
+    assert neg == ["P4-neg-c-fixed: negative carries a hidden test (negatives are suite-only)"]
     full = R.preflight(tasks_dir=tasks_dir, tasks_path=jsonl)
     assert "P4-ghsa-missing: in tasks.jsonl but no task dir" in full and set(neg) <= set(full)
 

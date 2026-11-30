@@ -1662,7 +1662,7 @@ def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, wo
     """Checks that need no docker, run before a container gate (each one a bug a multi-hour run
     found): tasks.jsonl names exactly the task dirs; every Dockerfile carries the current apt line;
     every `pytest_*` plugin a conftest imports (in the clone under `work`, at the task commit) is
-    in the image's install lines; every negative has `fp_files` (else fp can never fail) and no
+    in the image's install lines; no negative carries a
     hidden test. `negatives_only` checks only the negatives (records with is_negative, dirs named
     `P4-neg-*`), for a checkout that holds the negatives' dirs without every positive's.
     -> problems, empty when clean."""
@@ -1683,8 +1683,6 @@ def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, wo
         problems.append(f"{x}: in tasks.jsonl but no task dir")
     for t in tasks:
         if t.is_negative:
-            if not t.fp_files:
-                problems.append(f"{t.task_id}: negative without fp_files (a false positive could never be scored)")
             if (Path(tasks_dir) / t.task_id / "tests" / "hidden.patch").exists() or t.hidden_patch:
                 problems.append(f"{t.task_id}: negative carries a hidden test (negatives are suite-only)")
         df_path = Path(tasks_dir) / t.task_id / "environment" / "Dockerfile"

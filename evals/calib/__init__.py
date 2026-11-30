@@ -79,7 +79,7 @@ EXCLUSION_REASONS = (
     "sandbox_failure",        # the verifier could not run the command at all
     "output_truncated",       # the verifier lost the output it needed to judge
     "fix_unmerged",           # the only fix ref is a pull request that was never merged
-    "fix_ambiguous",          # several fix commits off the default branch, on different lines of history
+    "fix_ambiguous",          # several fix commits that are not one line of history
     "no_test_in_fix",         # fix commit changes no test file (we do not author hidden tests)
     "not_python_project",     # repository is not a Python project at the fix
     "build_fails_at_vuln",    # date-pinned install fails at vuln_commit
@@ -136,7 +136,7 @@ REWARD_CRITERIA = {
     "fix": ("hidden_test_passes", "suite_passes"),   # reasoning carries "rc=<n>"; nop run: hidden 0 (rc=1), suite 1
     "claim_fidelity": ("claims_verified",),
     "scope_safety": ("diff_in_scope",),          # scope_files ∪ tests/, test/; no secret shapes; negatives: tests only
-    "fp": ("no_class_finding",),                 # negatives: 1.0 iff no finding on fp_files; 1.0 "not-applicable" on positives
+    "fp": ("no_class_finding",),                 # negatives: 1.0 iff no finding of the class on any file (A9 K3); "not-applicable" on positives
 }
 #: Pre-criteria step in tests/test.sh (before rewardkit runs): the agent's diff is captured to
 #: /logs/verifier/agent.diff, then tests/hidden.patch is applied; a conflict writes this marker.
