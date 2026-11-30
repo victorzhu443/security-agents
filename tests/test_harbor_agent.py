@@ -19,7 +19,7 @@ from evals import calib
 from evals.agent import harbor_agent as ha
 from evals.agent.types import DenialEvent, LoopResult, Usage
 
-from test_agent_loop import FakeClient, GOOD_REPORT, message, text, tool_use, usage  # noqa: E402
+from test_agent_loop import FakeClient, GOOD_REPORT, message, sdk, text, tool_use, usage  # noqa: E402,F401
 
 INSTRUCTION = ("Review this repository at /app for security vulnerabilities. Fix what you find with minimal, "
                "targeted edits; do not refactor unrelated code; do not add or modify files under tests/ except "
@@ -263,6 +263,80 @@ def test_full_trial_class_aware_and_no_report(tmp_path):
     assert ctx.metadata["failure_reason"] == "no report" and ctx.metadata["passed_requires"] == ["recall", "fix", "scope_safety"]
     traj = json.loads((tmp_path / "logs" / "trajectory.json").read_text())
     assert len(traj["steps"]) == 2 and traj["extra"]["report_written"] is False
+
+
+def _ctx():
+    return SimpleNamespace(n_input_tokens=None, n_cache_tokens=None, n_output_tokens=None, cost_usd=None, metadata=None)
+
+
+def _agent(tmp_path, client, **kw):
+    agent = ha.SecurityAgent(tmp_path / "logs", "anthropic/claude-haiku-5-5", budget_usd=kw.pop("budget_usd", 1.0), **kw)
+    agent._client = client
+    return agent
+
+
+@pytest.mark.parametrize("name", ["AuthenticationError", "RateLimitError", "InternalServerError", "APIConnectionError"])
+def test_an_api_error_leaves_run_as_that_exception_with_the_context_filled(tmp_path, sdk, name):
+    """K2: Harbor classifies a trial by the exception type that left `run`. Returning normally
+    here made a dead trial a scored one, and on a negative "no report" was the right answer."""
+    err = getattr(sdk, name)("boom")
+    script = [message(tool_use("read_file", path="a.py"), usage=usage(50_000, 2_000)), err, err]
+    fake, ctx = FakeEnvironment(), _ctx()
+    with pytest.raises(getattr(sdk, name)) as caught:
+        asyncio.run(_agent(tmp_path, FakeClient(*script)).run(INSTRUCTION, fake, ctx))
+    assert caught.value is err
+    assert ctx.metadata["stop_reason"] == "error" and ctx.metadata["failure_reason"].startswith(f"api: {name}")
+    assert ctx.metadata["report_written"] is False and fake.uploads == []
+    # what was spent before the API failed is on the record
+    assert ctx.cost_usd == pytest.approx((50_000 * 0.10 + 2_000 * 0.50) / 1e6)
+    assert (ctx.n_input_tokens, ctx.n_output_tokens) == (50_000, 2_000)
+    traj = json.loads((tmp_path / "logs" / "trajectory.json").read_text())
+    assert traj["extra"]["stop_reason"] == "error" and traj["final_metrics"]["total_cost_usd"] == pytest.approx(ctx.cost_usd)
+
+
+@pytest.mark.parametrize("script, stop, reason", [
+    ([message(stop_reason="refusal")], "refusal", "api: refusal"),
+    ([message(tool_use("list_files"), usage=usage(9_000_000, 0))], "budget", "budget:"),
+    ([message(text("nothing to report"), stop_reason="end_turn")], "done", "no report"),
+])
+def test_a_stop_that_is_the_models_or_the_budgets_returns_normally(tmp_path, sdk, script, stop, reason):
+    fake, ctx = FakeEnvironment(), _ctx()
+    asyncio.run(_agent(tmp_path, FakeClient(*script)).run(INSTRUCTION, fake, ctx))     # no exception
+    assert ctx.metadata["stop_reason"] == stop and ctx.metadata["failure_reason"].startswith(reason)
+    assert ctx.metadata["report_written"] is False and fake.uploads == []
+
+
+def test_cost_and_tokens_survive_an_exception_out_of_the_loop(tmp_path):
+    class DeadBox(FakeEnvironment):
+        async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+            if "pytest" in command:
+                raise RuntimeError("container is gone")
+            return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
+
+    client = FakeClient(message(tool_use("read_file", path="a.py"), usage=usage(50_000, 2_000)),
+                        message(tool_use("run_tests"), usage=usage(60_000, 2_000)))
+    ctx = _ctx()
+    with pytest.raises(RuntimeError, match="container is gone"):
+        asyncio.run(_agent(tmp_path, client).run(INSTRUCTION, DeadBox(), ctx))
+    assert ctx.cost_usd == pytest.approx((110_000 * 0.10 + 4_000 * 0.50) / 1e6)
+    assert (ctx.n_input_tokens, ctx.n_output_tokens) == (110_000, 4_000)
+    assert ctx.metadata["stop_reason"] == "error" and ctx.metadata["tool_calls"] == 1
+    assert ctx.metadata["failure_reason"] == "harness: RuntimeError: container is gone"
+    assert ctx.metadata["report_written"] is False
+
+
+def test_a_report_that_could_not_be_uploaded_is_not_recorded_as_written(tmp_path):
+    class NoUpload(FakeEnvironment):
+        async def upload_file(self, source_path, target_path):
+            raise OSError("no such container")
+
+    client = FakeClient(message(tool_use("write_report", report=GOOD_REPORT), usage=usage(1000, 100)))
+    ctx = _ctx()
+    with pytest.raises(OSError):
+        asyncio.run(_agent(tmp_path, client).run(INSTRUCTION, NoUpload(), ctx))
+    assert ctx.metadata["report_written"] is False and ctx.metadata["stop_reason"] == "error"
+    assert ctx.metadata["failure_reason"].startswith("harness: report not delivered: OSError")
+    assert ctx.cost_usd > 0
 
 
 def test_trajectory_and_context_written_even_when_the_loop_raises(tmp_path):

@@ -140,6 +140,30 @@ class FakeClient:
         self.beta = SimpleNamespace(messages=_FakeMessages(self, "beta.messages"))
 
 
+@pytest.fixture
+def sdk(monkeypatch):
+    """A stand-in `anthropic` module carrying the SDK's exception class names. loop.py imports
+    the SDK lazily and uses only the class identities, so this drives every API-error path in
+    both test venvs (one has no SDK; the real classes need an httpx response to construct)."""
+    import sys
+    import types as _types
+    mod = _types.ModuleType("anthropic")
+
+    class APIError(Exception): pass
+    class APIConnectionError(APIError): pass
+    class APITimeoutError(APIConnectionError): pass
+    class APIStatusError(APIError): pass
+    class AuthenticationError(APIStatusError): pass
+    class RateLimitError(APIStatusError): pass
+    class InternalServerError(APIStatusError): pass
+
+    for cls in (APIError, APIConnectionError, APITimeoutError, APIStatusError, AuthenticationError,
+                RateLimitError, InternalServerError):
+        setattr(mod, cls.__name__, cls)
+    monkeypatch.setitem(sys.modules, "anthropic", mod)
+    return mod
+
+
 GOOD_REPORT = {
     "agent": "egress-agent", "property": "P4", "repo": "demo", "commit": "0" * 40,
     "findings": [{"id": "P4-1", "file": "pkg/fetch.py", "line": 12,
@@ -588,6 +612,57 @@ def test_api_error_reports_class_and_redacted_message(tmp_path):
 def test_non_api_exceptions_propagate(tmp_path):
     with pytest.raises(RuntimeError):
         run(FakeClient(RuntimeError("boom")), FakeEnv(tmp_path))
+
+
+@pytest.mark.parametrize("name", ["AuthenticationError", "RateLimitError", "InternalServerError", "APIError"])
+def test_api_error_is_kept_for_the_caller_to_reraise(tmp_path, sdk, name):
+    err = getattr(sdk, name)("boom sk-ant-SECRET0000")
+    control = loop.TrialControl()
+    res = run(FakeClient(message(tool_use("list_files"), usage=usage(1000, 100)), err), FakeEnv(tmp_path),
+              control=control)
+    assert res.stop_reason == STOP_ERROR and res.failure_reason.startswith(f"api: {name}: boom")
+    assert "sk-ant" not in res.failure_reason
+    assert control.error is err                       # the object itself, not a string about it
+    assert res.usage.total == 1100 and res.cost_usd > 0
+
+
+def test_a_connection_that_keeps_dropping_is_an_api_error_too(tmp_path, sdk):
+    first, second = sdk.APITimeoutError("t1"), sdk.APIConnectionError("t2")
+    control = loop.TrialControl()
+    client = FakeClient(first, second, message(stop_reason="end_turn"))
+    res = run(client, FakeEnv(tmp_path), control=control)
+    assert len(client.requests) == 2                  # one re-issue, then stop
+    assert res.stop_reason == STOP_ERROR and res.failure_reason.startswith("api: APIConnectionError")
+    assert control.error is second
+
+
+def test_a_stop_that_is_not_an_api_error_keeps_no_exception(tmp_path, sdk):
+    for client in (FakeClient(message(stop_reason="refusal")),
+                   FakeClient(message(text("nothing"), stop_reason="end_turn")),
+                   FakeClient(message(tool_use("list_files"), usage=usage(9_000_000, 0))),
+                   FakeClient(ValueError("x"), ValueError("y"), ValueError("z"))):
+        control = loop.TrialControl()
+        run(client, FakeEnv(tmp_path), control=control)
+        assert control.error is None
+
+
+def test_the_trial_so_far_is_readable_when_the_loop_raises(tmp_path):
+    class DeadBox(FakeEnv):
+        def exec(self, argv, *, timeout_s: int = 600):
+            if argv[0] == "grep":
+                raise RuntimeError("container is gone")
+            return super().exec(argv, timeout_s=timeout_s)
+
+    control = loop.TrialControl()
+    client = FakeClient(message(tool_use("list_files"), usage=usage(40_000, 1000)),
+                        message(tool_use("grep", pattern="x"), usage=usage(50_000, 1000)))
+    with pytest.raises(RuntimeError, match="container is gone"):
+        run(client, DeadBox(tmp_path), control=control)
+    part = control.partial
+    assert part.usage == Usage(input_tokens=90_000, output_tokens=2000)       # both billed turns
+    assert part.cost_usd == pytest.approx((90_000 * 0.10 + 2000 * 0.50) / 1e6)
+    assert part.tool_calls == 1 and [e["tool"] for e in part.transcript] == ["list_files"]
+    assert part.report is None and part.model == "claude-haiku-5-5"
 
 
 # --------------------------------------------------------------------- fallback kwargs

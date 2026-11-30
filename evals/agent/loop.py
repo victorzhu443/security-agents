@@ -34,6 +34,7 @@ anything secret-shaped (`sk-...`, `AKIA...`, `BEGIN ... PRIVATE KEY`).
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import posixpath
 import re
@@ -616,14 +617,37 @@ def _stream_turn(client, *, model: str, system: str, tools: List[dict], messages
         return stream.get_final_message()
 
 
+class TrialControl:
+    """What a caller shares with a running trial, for the ways a trial ends without handing
+    back a usable LoopResult. A Harbor agent runs this synchronous loop in a worker thread and
+    is itself the thing Harbor records, so it needs both:
+
+      error     the exception the SDK raised when the trial stopped on an API failure
+                (`failure_reason` starts with `api: <class>`), else None. A string about it is
+                not enough: the caller re-raises the object, because Harbor classifies a trial
+                by the type of the exception that left the agent.
+      partial   the trial so far as a LoopResult (a copy, safe to read from another thread),
+                refreshed after every billed turn and every tool call. When the loop raises,
+                this is what was spent; a blank result recorded $0 for real spend. Its stop
+                reason is a placeholder: the caller knows why it is reading a partial result.
+    """
+
+    def __init__(self) -> None:
+        self.error: Optional[BaseException] = None
+        self.partial: Optional[LoopResult] = None
+
+
 def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body: str,
               client=None, max_tool_calls: int = MAX_TOOL_CALLS, max_tokens: int = MAX_TOTAL_TOKENS,
               seed: Optional[int] = None, log: Optional[Callable[[str], None]] = None,
-              user_prompt_text: Optional[str] = None, system_text: Optional[str] = None) -> LoopResult:
+              user_prompt_text: Optional[str] = None, system_text: Optional[str] = None,
+              control: Optional[TrialControl] = None) -> LoopResult:
     """Run one trial. Never grades. `seed` is recorded by the runner only (the API has no seed).
 
     `user_prompt_text` / `system_text` (evals/calib prompt conditions) replace
-    `user_prompt(task, env)` / `agent_body` when given; everything else is unchanged."""
+    `user_prompt(task, env)` / `agent_body` when given; everything else is unchanged.
+    `control` (see TrialControl) receives the API exception a trial stopped on and the trial
+    so far."""
     if not model:
         raise ValueError("run_trial: `model` is required (no default model spends money)")
     prices = load_prices()
@@ -658,6 +682,22 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
                           usage=usage_total, cost_usd=cost_total, model=model, failure_reason=why,
                           transcript=transcript, elapsed_s=time.monotonic() - t0)
 
+    def publish() -> None:
+        if control is not None:
+            control.partial = LoopResult(
+                stop_reason=STOP_ERROR, report=report, tool_calls=tool_calls, denials=list(denials),
+                usage=dataclasses.replace(usage_total), cost_usd=cost_total, model=model,
+                failure_reason="harness: the trial did not return", transcript=list(transcript),
+                elapsed_s=time.monotonic() - t0)
+
+    def api_failure(e: BaseException) -> LoopResult:
+        # Every API failure ends the same way: the object kept for the caller, and one
+        # `api: <class>` prefix (a dropped connection used to say `harness:`).
+        if control is not None:
+            control.error = e
+        return finish(STOP_ERROR, f"api: {type(e).__name__}: {redact_secrets(str(e))[:300]}")
+
+    publish()
     while True:
         turn += 1
         try:
@@ -677,10 +717,10 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
             transcript.append({"turn": turn, "tool": "", "args_summary": {}, "result_chars": 0,
                                "is_error": True, "result": f"transient {type(e).__name__} (turn re-issued)"})
             if transient_retries > TRANSIENT_RETRIES:
-                return finish(STOP_ERROR, f"harness: {type(e).__name__}: {redact_secrets(str(e))[:200]}")
+                return api_failure(e)
             continue
         except _api_error_type() as e:
-            return finish(STOP_ERROR, f"api: {type(e).__name__}: {redact_secrets(str(e))[:300]}")
+            return api_failure(e)
         json_retries = 0
         transient_retries = 0
 
@@ -688,6 +728,7 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
         usage_total.add(usage)
         turn_cost = cost_usd(usage, model, prices)
         cost_total += turn_cost
+        publish()
         budget_reason = guard.note_usage(usage, turn_cost)
 
         content = list(getattr(response, "content", []) or [])
@@ -731,6 +772,7 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
             })
             say(f"  {name}({', '.join(f'{k}:{v}' for k, v in _args_summary(args).items())}) -> "
                 f"{len(text)} chars{' ERROR' if is_error else ''}{' DENIED ' + denial.reason if denial else ''}")
+            publish()
             budget_reason = guard.note_call()
             if budget_reason or done:
                 break

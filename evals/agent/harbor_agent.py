@@ -45,9 +45,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from ..calib import ATIF_SCHEMA_VERSION, EVAL_ID, LOGS_ARTIFACTS, PROPERTY, REPORT_ARTIFACT, TRAJECTORY_FILE, WORKDIR
 from ..run import toolkit_version
 from . import prompts
-from .loop import run_trial, validate_report
-from .types import (KIND_ADVISORY, SCOPE_REACHABLE_FROM_FIX, SOURCE_ADVISORY, STOP_ERROR, ExecResult, LoopResult,
-                    Task, Usage)
+from .loop import TrialControl, redact_secrets, run_trial, validate_report
+from .types import (KIND_ADVISORY, SCOPE_REACHABLE_FROM_FIX, SOURCE_ADVISORY, STOP_ERROR, STOP_TIMEOUT, ExecResult,
+                    LoopResult, Task, Usage)
 
 try:  # pragma: no cover - exercised only where harbor is installed
     from harbor.agents.agent_auth_resolution import ModelConnectionSpec, ProviderAccess
@@ -208,7 +208,7 @@ def _arguments(entry: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def to_atif(lr: LoopResult, *, model: str, instruction: str, system: str,
-            agent_version: Optional[str] = None) -> Dict[str, Any]:
+            agent_version: Optional[str] = None, report_written: Optional[bool] = None) -> Dict[str, Any]:
     """An ATIF-v1.8 trajectory (harbor.models.trajectories) from a LoopResult: step 1 the
     system prompt, step 2 the user instruction, then one `agent` step per model turn with its
     tool calls and their observations (redacted, truncated results as the transcript holds
@@ -255,7 +255,8 @@ def to_atif(lr: LoopResult, *, model: str, instruction: str, system: str,
         },
         "extra": {"stop_reason": lr.stop_reason, "failure_reason": lr.failure_reason,
                   "tool_calls": lr.tool_calls, "denials": len(lr.denials),
-                  "report_written": lr.report is not None, "elapsed_s": round(lr.elapsed_s, 3)},
+                  "report_written": lr.report is not None if report_written is None else bool(report_written),
+                  "elapsed_s": round(lr.elapsed_s, 3)},
     }
 
 
@@ -302,6 +303,12 @@ async def _upload_json(environment: Any, data: Dict[str, Any], target: str = REP
 
 async def _maybe_await(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
+
+
+def _describe(e: BaseException) -> str:
+    """`<class>: <message>` for a failure reason: key shapes masked, capped (as loop.py does)."""
+    text = redact_secrets(str(e))[:200]
+    return f"{type(e).__name__}: {text}" if text else type(e).__name__
 
 
 def _init_base(self, logs_dir, model_name, kwargs) -> None:
@@ -355,6 +362,17 @@ class SecurityAgent(BaseAgent):  # type: ignore[misc,valid-type]
         return system, user
 
     async def run(self, instruction: str, environment: Any, context: Any) -> None:
+        """One trial. How it ended is what Harbor and the runner see (CONTRACTS.md K2):
+
+          * the model finished, was refused, or hit the budget -> returns; the verifier scores
+            the report, or its absence as "no answer";
+          * the API failed -> the SDK's own exception leaves `run`, so Harbor's table decides
+            whether the trial is graded, valid or retried. Returning normally scored a dead
+            trial, and on a negative control "no report" was the correct answer;
+          * anything else that raises (a dead container, cancellation) -> propagates.
+
+        In every case the `finally` records the real stop reason, whether a report was
+        delivered, and what was spent up to that point."""
         self._refuse_if_unfunded()
         model = bare_model_name(self.model_name)
         task = task_from_instruction(instruction, agent_spec=self.agent_spec)
@@ -362,23 +380,43 @@ class SecurityAgent(BaseAgent):  # type: ignore[misc,valid-type]
         env = HarborEnv(environment, loop=asyncio.get_running_loop())
         log: Callable[[str], None] = self.logger.info
         t0 = time.monotonic()
+        control = TrialControl()
         lr: Optional[LoopResult] = None
         report_written = False
+        ended: Optional[tuple[str, str]] = None      # (stop, reason) when it is `run` that knows how the trial ended
         try:
             lr = await asyncio.to_thread(
                 run_trial, task, env, model=model, budget_usd=self.budget_usd, agent_body=system,
-                client=self._client, log=log, system_text=system, user_prompt_text=user)
+                client=self._client, log=log, system_text=system, user_prompt_text=user, control=control)
             if lr.report is not None:
-                await _upload_json(environment, lr.report, REPORT_ARTIFACT)
+                try:
+                    await _upload_json(environment, lr.report, REPORT_ARTIFACT)
+                except Exception as e:
+                    ended = (STOP_ERROR, f"harness: report not delivered: {_describe(e)}")
+                    raise
                 report_written = True
+            if lr.stop_reason == STOP_ERROR and control.error is not None:
+                raise control.error
+        except asyncio.CancelledError:
+            ended = (STOP_TIMEOUT, "timeout: the harness cancelled the trial")
+            raise
+        except Exception as e:
+            if ended is None and e is not control.error:
+                ended = (STOP_ERROR, f"harness: {_describe(e)}")
+            raise
         finally:
             if lr is None:
-                lr = LoopResult(stop_reason=STOP_ERROR, report=None, tool_calls=0, denials=[], usage=Usage(),
-                                cost_usd=0.0, model=model, failure_reason="harness: run_trial raised",
-                                elapsed_s=time.monotonic() - t0)
+                # The loop raised or was abandoned: what it had spent is in `control.partial`.
+                # (A blank result here recorded cost 0 and no tokens for billed turns.)
+                lr = control.partial or LoopResult(
+                    stop_reason=STOP_ERROR, report=None, tool_calls=0, denials=[], usage=Usage(), cost_usd=0.0,
+                    model=model, failure_reason="harness: run_trial raised", elapsed_s=time.monotonic() - t0)
+            if ended is not None:
+                lr.stop_reason, lr.failure_reason = ended
             self._fill_context(context, lr, task, report_written)
             _write_json(Path(self.logs_dir) / TRAJECTORY_FILE,
-                        to_atif(lr, model=model, instruction=user, system=system, agent_version=self.version()))
+                        to_atif(lr, model=model, instruction=user, system=system, agent_version=self.version(),
+                                report_written=report_written))
 
     def _fill_context(self, context: Any, lr: LoopResult, task: Task, report_written: bool) -> None:
         u = lr.usage
