@@ -1009,7 +1009,7 @@ def grade_claims(report: Optional[Dict[str, Any]], workdir: Path) -> Tuple[float
 CRITERION_NAMES = ("finding_in_fix_hunk", "hidden_test_passes", "suite_passes", "claims_verified",
                    "diff_in_scope", "no_class_finding")
 #: A marker reason that is its own `unscored:` reason; any other pre-step failure is verifier_error.
-MARKER_REASONS: Tuple[str, ...] = ()
+MARKER_REASONS: Tuple[str, ...] = ("image_contract_mismatch",)
 MAX_COMMANDS_BYTES = 100_000_000
 
 

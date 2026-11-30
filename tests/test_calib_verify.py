@@ -1070,7 +1070,7 @@ def test_image_without_the_contract_is_a_harness_error(tmp_path, project, criter
     C = criteria(tests_dir, verifier, artifacts)
     for name in ("hidden_test_passes", "suite_passes", "claims_verified", "diff_in_scope"):
         r = getattr(C, name)(repo)
-        assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_error image_contract_mismatch"), name
+        assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:image_contract_mismatch "), name
     commands = json.loads((verifier / "commands.json").read_text())
     assert (commands["fix_test"], commands["suite"], commands["oracles"]) == (None, None, [])      # nothing ran on an unprepared tree
 
@@ -2070,3 +2070,22 @@ def test_malformed_property_counts(project, prop):
     assert V.class_findings(_report([f]), _task(project, property="P4\n")) == [f]      # and a malformed task class filters nothing
 
 
+# --------------------------------------------------------------------- round 2: the image contract is its own reason
+
+def test_image_contract_mismatch_is_its_own_reason(tmp_path, project, criteria):
+    """The runner matches the reason token exactly: `unscored:verifier_error image_contract_mismatch: ...`
+    read as verifier_error with a stray word. The reason is in UNSCORED_REASONS now."""
+    project["contract"].write_text("1\n")
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    assert _prestep(project, tests_dir, verifier).startswith("image_contract_mismatch: ")
+    C = criteria(tests_dir, verifier, artifacts)
+    for name in ("hidden_test_passes", "suite_passes", "claims_verified", "diff_in_scope"):
+        r = getattr(C, name)(project["repo"])
+        assert r["score"] == 0.0 and r["reasoning"].split()[0] == "unscored:image_contract_mismatch", (name, r)
+        assert "'1'" in r["reasoning"]
+    assert "image_contract_mismatch" in calib.UNSCORED_REASONS and V.UNSCORED_REASONS == calib.UNSCORED_REASONS
+    assert V.harness_mark("image_contract_mismatch: no contract file") == "unscored:image_contract_mismatch no contract file"
+    assert V.harness_mark("diff_capture_failed: git diff rc=128") == "unscored:verifier_error diff_capture_failed: git diff rc=128"
+    assert V.harness_mark("verifier_timeout: x") == "unscored:verifier_error verifier_timeout: x"      # never a command state
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["fix_test"] is None and commands["suite"] is None and commands["oracles"] == []    # nothing ran
