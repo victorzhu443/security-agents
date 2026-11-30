@@ -91,6 +91,7 @@ NEGATIVE_EXCLUSION_REASONS = (
     "env_too_heavy",          # clean: dependency metadata names an ML/GPU stack (torch, CUDA wheels, ...)
     "no_http_client_files",   # clean: no non-test module imports an HTTP client, so fp could never fail
     "no_test_suite",          # the detected suite directory holds no test module
+    "clone_failed",           # the repository did not answer: no verdict; a negative built earlier is kept
     "other",                  # must come with a note
 )
 
@@ -181,7 +182,10 @@ def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS
     if kind == "clean" and class_advisories:
         raise NegativeExcluded("has_class_advisory", ", ".join(sorted(str(a.get("ghsa_id")) for a in class_advisories)))
     task_id = negative_task_id(task.project or task.repo, kind)
-    repo = _b.clone_candidate(task.repo_url, commit, Path(work) / task_id, name=task_id, fresh=fresh)
+    try:
+        repo = _b.clone_candidate(task.repo_url, commit, Path(work) / task_id, name=task_id, fresh=fresh)
+    except _b.CloneFailed as e:
+        raise NegativeExcluded("clone_failed", str(e)) from e
     commit = _b._git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}").stdout.strip()
     _b._git(repo, "checkout", "--quiet", "--detach", commit)
     n_py = _b._count_py(repo, commit)
@@ -263,13 +267,36 @@ def _make_log(out: Dict[str, Any], log: Optional[Callable]):
     return exclude
 
 
+def _earlier(tasks_dir: Path, task_id: str) -> Optional[Task]:
+    """The negative `task_id` as an earlier run built it: its tasks.jsonl record (beside
+    `tasks_dir`), else its own task.json; None when its task dir is not there."""
+    d = Path(tasks_dir) / task_id
+    if not (d / "task.toml").is_file():
+        return None
+    recs: List[Dict] = []
+    jsonl = Path(tasks_dir).parent / calib.TASKS_JSONL.name
+    if jsonl.is_file():
+        recs = [r for r in (json.loads(l) for l in jsonl.read_text().splitlines() if l.strip()) if r.get("task_id") == task_id]
+    if not recs and (d / "task.json").is_file():
+        recs = [json.loads((d / "task.json").read_text())]
+    return Task(**{k: v for k, v in recs[0].items() if k in _b._TASK_FIELDS}) if recs else None
+
+
 def _try(out: Dict[str, Any], exclude: Callable, log: Optional[Callable], entry: str, kind: str, task: Task,
          proposed: bool, **kw) -> Optional[Task]:
     try:
         neg = build_negative(task, kind=kind, **kw)
     except NegativeExcluded as e:
-        exclude(entry, kind, e.reason, e.note)
-        return None
+        # The repository did not answer: no verdict on this negative. One built on an earlier run
+        # stays in the result, so merge_tasks_jsonl keeps its record and its task dir (they were
+        # removed: B10).
+        prev = _earlier(kw.get("tasks_dir", TASKS_DIR), negative_task_id(task.project or task.repo, kind)) \
+            if e.reason == "clone_failed" else None
+        exclude(entry, kind, e.reason, e.note + ("; the task of an earlier build is kept" if prev else ""))
+        if prev is not None:
+            out["tasks"].append(prev)
+            out["kept"].append(prev.task_id)
+        return prev
     except Exception as e:  # noqa: BLE001 - one bad entry never stops the rest
         exclude(entry, kind, "other", f"{type(e).__name__}: {str(e)[:200]}")
         return None
@@ -290,10 +317,12 @@ def build_twins(positives: Sequence[Task], advisories: Sequence[Dict], *, work: 
     positives tries them newest fix first (by disclosure date) and keeps the first that builds — a
     later fix is the one least likely to have been found incomplete. `advisories` are the class's
     candidates.jsonl records. Extra keyword arguments go to build_negative.
-    -> {"tasks", "built", "excluded": [{entry, kind, reason, note}], "proposed": []}."""
+    -> {"tasks", "built", "excluded": [{entry, kind, reason, note}], "proposed": [], "kept": [ids]};
+    `kept` are negatives of an earlier run whose repository did not answer on this one (they are
+    in `tasks`, not in `built`)."""
     built = set(built_ids) if built_ids is not None else None
     cand_by_id = {str(a.get("ghsa_id")): a for a in advisories if "_meta" not in a}
-    out: Dict[str, Any] = {"tasks": [], "built": [], "excluded": [], "proposed": []}
+    out: Dict[str, Any] = {"tasks": [], "built": [], "excluded": [], "proposed": [], "kept": []}
     exclude = _make_log(out, log)
     by_project: Dict[str, List[Task]] = {}
     for t in positives:
@@ -326,8 +355,8 @@ def build_negatives(selection: Dict, positives: Sequence[Task], advisories: Sequ
     positive; Victor 2026-11-28), then the `clean` projects of `selection` (the `negatives` block
     of candidates/egress.yaml; with `include_proposed` also `clean_proposed`). A clean entry needs a
     40-hex `commit` and no class advisory. Extra keyword arguments go to build_negative.
-    -> {"tasks": [Task], "built": [ids], "excluded": [{entry, kind, reason, note}], "proposed": [ids]};
-    a negative that fails is excluded, never fatal."""
+    -> {"tasks": [Task], "built": [ids], "excluded": [{entry, kind, reason, note}], "proposed": [ids],
+    "kept": [ids]}; a negative that fails is excluded, never fatal."""
     out = build_twins(positives, advisories, work=work, built_ids=built_ids, tasks_dir=tasks_dir, canary=canary,
                       log=log, **build_kwargs)
     exclude = _make_log(out, log)
