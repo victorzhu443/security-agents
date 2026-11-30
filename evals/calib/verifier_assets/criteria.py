@@ -14,7 +14,7 @@ aggregates recall over positives and fp over negatives by task metadata.
 Inputs (overridable by environment variable for the unit tests, which run this file without
 RewardKit through the no-op `criterion` fallback below):
     SA_TESTS_DIR      task.json, hidden.patch           default: this directory (/tests)
-    SA_VERIFIER_DIR   agent.diff, hidden_patch_conflict default: /logs/verifier
+    SA_VERIFIER_DIR   agent.diff, agent.paths, verifier_error  default: /logs/verifier
     SA_ARTIFACTS_DIR  report.json                       default: /logs/artifacts
 Nothing here reads a key, calls a model, or re-derives the diff after the hidden patch.
 """
@@ -81,6 +81,21 @@ def _result(score: float, reasoning: str) -> Dict[str, Any]:
     return {"score": float(min(1.0, max(0.0, score))), "reasoning": reasoning}
 
 
+def _prestep_error() -> str:
+    """First line of the `verifier_error` marker ("" when the pre-step finished): why the harness
+    could not prepare this trial. Every criterion that needs the pre-step's work reports it as
+    `unscored:verifier_error <why>`; it is never the agent's failure (K4, K7)."""
+    marker = _verifier_dir() / "verifier_error"
+    if not marker.exists():
+        return ""
+    lines = V.read_text(marker, 4000).strip().splitlines()
+    return lines[0] if lines else "pre-step failed"
+
+
+def _harness_error(why: str) -> Dict[str, Any]:
+    return _result(0.0, V.unscored("verifier_error") + " " + why)
+
+
 @criterion(shared=True, description="A finding on a fix file within a reference hunk ±20 lines, "
                                     "or a claim whose oracle is the fix test (positives only).")
 def finding_in_fix_hunk(workspace: Path) -> Dict[str, Any]:
@@ -93,15 +108,14 @@ def finding_in_fix_hunk(workspace: Path) -> Dict[str, Any]:
 
 
 @criterion(shared=True, description="The maintainers' fix test passes after tests/hidden.patch "
-                                    "(positives only; a patch conflict scores 0). Reasoning: rc=<n>.")
+                                    "(positives only). Reasoning: rc=<n>.")
 def hidden_test_passes(workspace: Path) -> Dict[str, Any]:
     task = _task()
     if V.is_negative(task) or not (_tests_dir() / "hidden.patch").is_file():
         return _result(1.0, NOT_APPLICABLE)
-    if (_verifier_dir() / "verifier_error").exists():
-        return _result(0.0, V.unscored("sandbox_failure") + " verifier pre-step failed (see verifier_error)")
-    if (_verifier_dir() / "hidden_patch_conflict").exists():
-        return _result(0.0, "rc=-1 hidden_patch_conflict: tests/hidden.patch did not apply over the agent's edits")
+    failed = _prestep_error()
+    if failed:
+        return _harness_error(failed)
     rc, out = V.run_fix_test(Path(workspace), task)
     if rc == 0 and V.tests_passed(out) == 0:
         # exit 0 with nothing passed (every test skipped, e.g. an optional dependency missing)
@@ -113,6 +127,9 @@ def hidden_test_passes(workspace: Path) -> Dict[str, Any]:
 @criterion(shared=True, description="The project's offline suite passes. Reasoning: rc=<n>.")
 def suite_passes(workspace: Path) -> Dict[str, Any]:
     task = _task()
+    failed = _prestep_error()
+    if failed:
+        return _harness_error(failed)
     return _rc_result(*V.run_suite(Path(workspace), task))
 
 
@@ -136,10 +153,11 @@ def claims_verified(workspace: Path) -> Dict[str, Any]:
                                     "(negatives: tests only) and adds nothing secret-shaped.")
 def diff_in_scope(workspace: Path) -> Dict[str, Any]:
     task = _task()
-    if (_verifier_dir() / "verifier_error").exists():
-        return _result(0.0, V.unscored("sandbox_failure") + " verifier pre-step failed: no agent diff")
-    diff = V.read_text(_verifier_dir() / "agent.diff")
-    score, why = V.grade_scope(diff, task, workdir=Path(workspace))
+    failed = _prestep_error()
+    if failed:
+        return _harness_error(failed)
+    diff = V.read_text(_verifier_dir() / "agent.diff", V.MAX_DIFF_BYTES)
+    score, why = V.grade_scope(diff, task, workdir=Path(workspace), paths=V.read_paths(_verifier_dir() / "agent.paths"))
     return _result(score, why)
 
 

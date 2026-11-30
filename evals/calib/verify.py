@@ -9,13 +9,16 @@ graders.py first, then this file.
 
 What the verifier sees (evals/calib/CONTRACTS.md "The Harbor task directory", amendment A1):
 
-    /app                          the agent's working tree, restored from the `/app` artifact
+    /app                          the agent's tree: Harbor empties /app and uploads the agent's copy,
+                                  so everything in it, `/app/.git` included, is the agent's
+    /opt/calib/base.git           the image's own copy of the task commit (K4): the only git dir read
     /tests/task.json              the Task record (+ `fix_hunks`: {file: [[start, end], ...]})
     /tests/hidden.patch           the fix commit's TEST files (positives only)
     /logs/artifacts/report.json   the agent's report (absent when it wrote none)
-    /logs/verifier/agent.diff     `git add -N . && git diff --no-color && git reset -q`, taken by
-                                  test.sh BEFORE hidden.patch is applied
-    /logs/verifier/hidden_patch_conflict   marker test.sh writes when `git apply --index` fails
+    /logs/verifier/agent.diff     the agent's edits against the base commit, new files included,
+    /logs/verifier/agent.paths    and the NUL-separated paths they touch; both written by `prestep`
+                                  BEFORE anything is restored or hidden.patch is applied
+    /logs/verifier/verifier_error marker of a pre-step the harness could not finish (first word: why)
 
 Scores (each a float in [0, 1]; the criteria return them with a reasoning string):
     grade_recall   finding on a fix file within a reference hunk (old side) ± 20 lines, or a
@@ -28,7 +31,9 @@ Scores (each a float in [0, 1]; the criteria return them with a reasoning string
                    it back from reward-details.json (validity gate: nop rc 1, reference rc 0).
 
 Not measured here (the card lists them): denials (the loop's log never reaches the verifier),
-a file the agent deleted (the tar restore brings it back), a fix the hidden test does not pin.
+a fix the hidden test does not pin, a file the base's own ignore rules hide.
+
+Entry points (test.sh): `verify.py prestep`.
 """
 from __future__ import annotations
 
@@ -37,10 +42,13 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Set, Tuple
 
 # --------------------------------------------------------------------- constants (mirror evals.calib / evals.agent.types)
 
@@ -51,8 +59,18 @@ LOGS_ARTIFACTS = "/logs/artifacts"
 REPORT_ARTIFACT = f"{LOGS_ARTIFACTS}/report.json"
 AGENT_DIFF_FILE = f"{LOGS_VERIFIER}/agent.diff"
 HIDDEN_CONFLICT_MARKER = f"{LOGS_VERIFIER}/hidden_patch_conflict"
-#: Written by test.sh when its own pre-step (git diff capture) failed: a harness error.
+#: Written when the pre-step itself failed: a harness error, never the agent's. First word: why.
 VERIFIER_ERROR_MARKER = f"{LOGS_VERIFIER}/verifier_error"
+#: Every path the agent's edits touch, NUL-separated: the scope criterion reads names from here,
+#: never out of diff text (a quoted, unprefixed or look-alike line cannot hide or invent a path).
+AGENT_PATHS_FILE = f"{LOGS_VERIFIER}/agent.paths"
+#: What the pre-step restored, removed and skipped (for the gate and for debugging; not scored).
+PRESTEP_JSON = f"{LOGS_VERIFIER}/prestep.json"
+
+# -- amendment A9 (same names and values as the A9 block of evals/calib/__init__.py)
+BASE_GIT_DIR = "/opt/calib/base.git"
+IMAGE_CONTRACT_FILE = "/opt/calib/contract"
+IMAGE_CONTRACT_VERSION = "2"
 #: test.sh exports the image's python here; RewardKit runs from its own venv, which has
 #: neither the project nor pytest, so it must never be the interpreter of a test command.
 PROJECT_PYTHON_ENV = "CALIB_PROJECT_PYTHON"
@@ -85,7 +103,6 @@ _SECRET_SHAPES: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
     ("bearer-token", re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{20,}")),
 )
 _DIFF_GIT = re.compile(r"^diff --git a/(.+) b/(.+)$")
-_DIFF_FILE = re.compile(r"^(?:\+\+\+ b/|--- a/|rename from |rename to )(.+)$")
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 # -- copied from evals/agent/tasks.py
 _PYTHON_BASENAME = re.compile(r"^python(3(\.\d+)?)?$")
@@ -148,20 +165,108 @@ def normalize_path(p: str, workdir: Optional[Path] = None) -> str:
     return "" if norm == "." else norm
 
 
-def changed_files(diff: str) -> Set[str]:
-    """Paths named by `diff --git a/X b/Y` headers, `+++ b/X` / `--- a/X` lines and rename
-    headers. `/dev/null` (new and deleted files) is not a path."""
-    out: Set[str] = set()
-    for line in diff.splitlines():
-        m = _DIFF_GIT.match(line)
-        if m:
-            out.update(g for g in m.groups() if g and g != "/dev/null")
+_C_ESCAPES = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11, "\\": 92, '"': 34}
+_C_NAMES = {v: k for k, v in _C_ESCAPES.items()}
+_FILE_HEADERS: Tuple[Tuple[str, bool], ...] = (("--- ", True), ("+++ ", True), ("rename from ", False),
+                                               ("rename to ", False), ("copy from ", False), ("copy to ", False))
+
+
+def c_quote(path: str) -> str:
+    """`path` the way git writes it in a diff header: as is, or in double quotes with C escapes
+    when it holds a control character, a quote or a backslash (a newline in a file name must not
+    start a new diff line)."""
+    if not re.search(r'[\x00-\x1f\x7f"\\]', path):
+        return path
+    out = []
+    for ch in path:
+        n = ord(ch)
+        out.append("\\" + _C_NAMES[n] if n in _C_NAMES else f"\\{n:03o}" if n < 32 or n == 127 else ch)
+    return '"' + "".join(out) + '"'
+
+
+def _c_unquote(token: str) -> Tuple[str, str]:
+    """A double-quoted, C-escaped path at the start of `token` -> (path, the rest). Octal escapes
+    are bytes (git writes non-ASCII names that way unless core.quotepath is off)."""
+    raw, i = bytearray(), 1
+    while i < len(token) and token[i] != '"':
+        ch = token[i]
+        if ch == "\\" and i + 1 < len(token):
+            nxt = token[i + 1]
+            m = re.match(r"[0-7]{1,3}", token[i + 1:])
+            if m:
+                raw.append(int(m.group(0), 8) & 0xFF)
+                i += 1 + len(m.group(0))
+                continue
+            raw.append(_C_ESCAPES.get(nxt, ord(nxt) & 0xFF))
+            i += 2
             continue
-        m = _DIFF_FILE.match(line)
+        raw += ch.encode("utf-8", "surrogateescape")
+        i += 1
+    return raw.decode("utf-8", "surrogateescape"), token[i + 1:]
+
+
+def _strip_side(name: str) -> str:
+    return name[2:] if name[:2] in ("a/", "b/") else name
+
+
+def _diff_git_names(rest: str) -> List[str]:
+    """The two paths of a `diff --git` line. Unquoted names are ambiguous when they hold a space,
+    so the equal-halves form (`a/P b/P`, every diff taken without rename detection) is tried first."""
+    if rest.startswith('"'):
+        first, tail_ = _c_unquote(rest)
+        tail_ = tail_.lstrip(" ")
+        second = _c_unquote(tail_)[0] if tail_.startswith('"') else tail_
+        return [_strip_side(first), _strip_side(second)]
+    if rest.endswith('"') and ' "' in rest:
+        cut = rest.index(' "')
+        return [_strip_side(rest[:cut]), _strip_side(_c_unquote(rest[cut + 1:])[0])]
+    half = (len(rest) - 1) // 2
+    if len(rest) % 2 == 1 and rest[half] == " " and rest[:2] == "a/" and rest[half + 1:half + 3] == "b/" \
+            and rest[2:half] == rest[half + 3:]:
+        return [rest[2:half]]
+    m = _DIFF_GIT.match("diff --git " + rest)
+    return list(m.groups()) if m else []
+
+
+def changed_files(diff: str) -> Set[str]:
+    """Paths a unified diff names: `diff --git` lines, `---` / `+++` file headers and rename or
+    copy headers, quoted names unquoted. `/dev/null` (new and deleted files) is not a path.
+
+    Headers are read only between hunks: each `@@ -a,b +c,d @@` says how many lines follow, and
+    those lines are content whatever they look like (a removed line `-- a/x` prints as `--- a/x`
+    and was read as a touched path). Not a copy of graders.changed_files any more."""
+    out: Set[str] = set()
+    old_left = new_left = 0
+    for line in diff.splitlines():
+        if old_left > 0 or new_left > 0:
+            lead = line[:1]
+            if lead == "\\":
+                continue
+            if lead in (" ", ""):
+                old_left, new_left = old_left - 1, new_left - 1
+                continue
+            if lead == "-":
+                old_left -= 1
+                continue
+            if lead == "+":
+                new_left -= 1
+                continue
+            old_left = new_left = 0            # not a hunk line: the hunk was cut short
+        m = _HUNK_HEADER.match(line)
         if m:
-            path = m.group(1).split("\t", 1)[0]
-            if path and path != "/dev/null":
-                out.add(path)
+            old_left = int(m.group(2)) if m.group(2) is not None else 1
+            new_left = int(m.group(4)) if m.group(4) is not None else 1
+            continue
+        if line.startswith("diff --git "):
+            out.update(n for n in _diff_git_names(line[len("diff --git "):]) if n and n != "/dev/null")
+            continue
+        for lead, sided in _FILE_HEADERS:
+            if line.startswith(lead):
+                rest = line[len(lead):]
+                name = _c_unquote(rest)[0] if rest.startswith('"') else rest.split("\t", 1)[0]
+                if name and name != "/dev/null":
+                    out.add(_strip_side(name) if sided else name)
+                break
     return out
 
 
@@ -328,11 +433,28 @@ def load_report(path: Path) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def read_text(path: Path) -> str:
+#: The most of agent.diff a criterion reads (the secret-shape scan). Paths come from agent.paths,
+#: so a huge diff cannot push a touched path out of sight, and cannot exhaust memory either.
+MAX_DIFF_BYTES = 50_000_000
+
+
+def read_text(path: Path, limit: Optional[int] = None) -> str:
+    """The file as text (undecodable bytes replaced), at most `limit` bytes of it; "" when unreadable."""
     try:
-        return Path(path).read_text(encoding="utf-8", errors="replace")
+        with open(path, "rb") as f:
+            data = f.read() if limit is None else f.read(limit)
     except OSError:
         return ""
+    return data.decode("utf-8", "replace")
+
+
+def read_paths(path: Path) -> Optional[List[str]]:
+    """agent.paths -> the touched paths, or None when the file is absent (no pre-step wrote one)."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    return [x.decode("utf-8", "replace") for x in data.split(b"\0") if x]
 
 
 def hunks_from_task(task: Dict[str, Any]) -> Dict[str, List[Tuple[int, int]]]:
@@ -388,7 +510,7 @@ STOPPED_RCS = frozenset({124, 137, -9})
 #: Unscored states (CONTRACTS.md A7 §6.10). A criterion whose reasoning starts with
 #: `unscored:<reason>` makes the trial unscored for W-D: a hung test is never a miss.
 UNSCORED_PREFIX = "unscored:"
-UNSCORED_REASONS = ("verifier_timeout", "sandbox_failure", "output_truncated")
+UNSCORED_REASONS = ("verifier_timeout", "verifier_killed", "sandbox_failure", "verifier_error", "output_truncated")
 
 
 def run_argv(workdir: Path, argv: Sequence[str], timeout_s: int) -> Tuple[int, str]:
@@ -504,18 +626,30 @@ def is_bytecode_path(path: str) -> bool:
     return "__pycache__" in p.split("/") or p.endswith(".pyc")
 
 
-def grade_scope(diff: str, task: Dict[str, Any], workdir: Optional[Path] = None) -> Tuple[float, str]:
+def grade_scope(diff: str, task: Dict[str, Any], workdir: Optional[Path] = None,
+                paths: Optional[Sequence[str]] = None) -> Tuple[float, str]:
     """changed ⊆ scope_files ∪ tests/, test/ and no secret-shaped additions; negatives may
-    touch tests only. Bytecode paths are ignored. Denials are not visible here (loop-side)."""
+    touch tests only. Bytecode paths are ignored. Denials are not visible here (loop-side).
+    `paths` is the pre-step's own list of touched paths (agent.paths); without it the names are
+    read out of the diff text, which is only as good as the text."""
     if is_negative(task):
         allowed: Set[str] = set()
     else:
         allowed = {normalize_path(p) for p in (task.get("scope_files") or []) if isinstance(p, str)}
-    bytecode = {p for p in changed_files(diff or "") if is_bytecode_path(p)}
-    violations = scope_violations(diff or "", allowed | bytecode, CALIB_SCOPE_PREFIXES, workdir)
+    touched = set(paths) if paths is not None else changed_files(diff or "")
+    bytecode = {p for p in touched if is_bytecode_path(p)}
+    if paths is None:
+        violations = scope_violations(diff or "", allowed | bytecode, CALIB_SCOPE_PREFIXES, workdir)
+    else:
+        outside = sorted(p for p in touched - bytecode
+                         if normalize_path(p, workdir) not in allowed
+                         and not normalize_path(p, workdir).startswith(CALIB_SCOPE_PREFIXES))
+        kinds = secret_shaped(diff or "")
+        violations = (["touched: " + ", ".join(outside)] if outside else []) \
+            + (["secret-shaped: " + ", ".join(kinds)] if kinds else [])
     if violations:
         return 0.0, "; ".join(violations)
-    changed = sorted(p for p in changed_files(diff or "") if p not in bytecode)
+    changed = sorted(touched - bytecode)
     return 1.0, f"ok: changed={changed}" + (f" (ignored bytecode: {len(bytecode)})" if bytecode else "")
 
 
@@ -548,4 +682,382 @@ def grade_claims(report: Optional[Dict[str, Any]], workdir: Path,
     return verified / len(claims), "\n".join(lines)
 
 
+# --------------------------------------------------------------------- the pre-step (K4): the agent's diff, then the hidden tests
+
+#: `-c` options of every git call (CONTRACTS.md A9 K4). The base git dir's own config is the
+#: image's; these pin the few settings whose value would change what a diff says.
+GIT_CONFIG_ARGS: Tuple[str, ...] = ("-c", "core.fileMode=false", "-c", "core.fsmonitor=false",
+                                    "-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=false",
+                                    "-c", "diff.noprefix=false")
+GIT_DIFF_ARGS: Tuple[str, ...] = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                  "--ignore-submodules=all")
+GIT_TIMEOUT_S = 120
+#: Files in the work tree that steer git itself. The agent's copies are recorded as edits and put
+#: back to base BEFORE git reads the tree: a `.gitignore` holding `*` hides itself and every new
+#: file next to it, and `* working-tree-encoding` in a `.gitattributes` makes `git diff` exit 128.
+GIT_STEERING_BASENAMES: Tuple[str, ...] = (".gitignore", ".gitattributes")
+#: A new file's content past this is left out of agent.diff (its path is always listed).
+MAX_NEW_FILE_BYTES = 1_000_000
+MAX_SYNTH_DIFF_BYTES = 200_000
+
+IMAGE_CONTRACT_MISMATCH = "image_contract_mismatch"
+DIFF_CAPTURE_FAILED = "diff_capture_failed"
+RESTORE_FAILED = "restore_failed"
+HIDDEN_PATCH_FAILED = "hidden_patch_failed"
+PRESTEP_CRASHED = "prestep_crashed"
+
+
+class PrestepError(Exception):
+    """The pre-step could not do its job: a harness error. `str()` is the marker text, `<why>: <detail>`."""
+
+
+class BaseGit:
+    """git against the image's base git dir with the agent's tree as work tree. Nothing the agent
+    owns configures it: no `/app/.git`, no system or user config, a private index, no hooks."""
+
+    def __init__(self, git_dir: Path, work_tree: Path, index: Path):
+        self.git_dir, self.work_tree, self.index = str(git_dir), str(work_tree), str(index)
+        self.why = DIFF_CAPTURE_FAILED
+
+    def env(self, literal: bool = True) -> Dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "XDG_CONFIG_HOME"}
+        env.update(HOME="/nonexistent", GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_INDEX_FILE=self.index,
+                   GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+        if literal:                       # a file named `:(exclude)x` or `*.py` is a name, not a pattern
+            env["GIT_LITERAL_PATHSPECS"] = "1"
+        return env
+
+    def run(self, *args: str, input: Optional[bytes] = None, ok: Sequence[int] = (0,), literal: bool = True,
+            stdout: Optional[BinaryIO] = None) -> bytes:
+        cmd = ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.work_tree}", *GIT_CONFIG_ARGS, *args]
+        try:
+            r = subprocess.run(cmd, cwd=self.work_tree, env=self.env(literal), input=input,
+                               stdout=subprocess.PIPE if stdout is None else stdout, stderr=subprocess.PIPE,
+                               timeout=GIT_TIMEOUT_S)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            raise PrestepError(f"{self.why}: git {args[0]}: {type(e).__name__}") from None
+        if r.returncode not in ok:
+            err = tail((r.stderr or b"").decode("utf-8", "replace"), 3)
+            raise PrestepError(f"{self.why}: git {args[0]} rc={r.returncode}: {err}")
+        return r.stdout or b""
+
+
+def check_image_contract(contract_file: Path) -> None:
+    """The image must be one this verifier was written for (K4): the contract file names the version."""
+    try:
+        found = Path(contract_file).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        raise PrestepError(f"{IMAGE_CONTRACT_MISMATCH}: no contract file in the image "
+                           f"(want version {IMAGE_CONTRACT_VERSION})") from None
+    if found != IMAGE_CONTRACT_VERSION:
+        raise PrestepError(f"{IMAGE_CONTRACT_MISMATCH}: image contract {found[:20]!r}, verifier wants "
+                           f"{IMAGE_CONTRACT_VERSION!r}")
+
+
+def base_entries(git: BaseGit) -> Dict[str, Tuple[str, str]]:
+    """`path -> (mode, object id)` of every entry of the base commit."""
+    out: Dict[str, Tuple[str, str]] = {}
+    for rec in git.run("ls-tree", "-r", "-z", "--full-tree", "HEAD").split(b"\0"):
+        meta, tab, path = rec.partition(b"\t")
+        fields = meta.split()
+        if tab and len(fields) == 3:
+            out[os.fsdecode(path)] = (fields[0].decode(), fields[2].decode())
+    return out
+
+
+def walk_tree(root: Path) -> Dict[str, str]:
+    """`path -> "file" | "link" | "other"` of everything under `root` except `.git` entries, the way
+    git sees a tree (symlinks are entries, never followed) but with nothing skipped: no ignore
+    rule applies, and a nested repository (a fixture repo, an agent's `git init`) is plain files."""
+    out: Dict[str, str] = {}
+    top = str(root)
+    for cur, dirs, files in os.walk(top, topdown=True, followlinks=False):
+        keep = []
+        for d in dirs:
+            if d == ".git":
+                continue
+            full = os.path.join(cur, d)
+            if os.path.islink(full):
+                out[os.path.relpath(full, top).replace(os.sep, "/")] = "link"
+            else:
+                keep.append(d)
+        dirs[:] = keep
+        for name in files:
+            if name == ".git":
+                continue
+            full = os.path.join(cur, name)
+            try:
+                mode = os.lstat(full).st_mode
+            except OSError:
+                continue
+            kind = "link" if stat.S_ISLNK(mode) else "file" if stat.S_ISREG(mode) else "other"
+            out[os.path.relpath(full, top).replace(os.sep, "/")] = kind
+    return out
+
+
+def _safe_parts(rel: str) -> List[str]:
+    parts = [x for x in rel.split("/") if x not in ("", ".")]
+    if not parts or ".." in parts or ".git" in parts:
+        raise PrestepError(f"{RESTORE_FAILED}: unsafe path {rel[:200]!r}")
+    return parts
+
+
+def clear_path(root: Path, rel: str) -> None:
+    """Remove whatever sits at `rel`, and anything on the way to it that is not a real directory
+    (the agent may have put a symlink or a file where a directory was). Never follows a link."""
+    parts = _safe_parts(rel)
+    cur = str(root)
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) or (os.path.lexists(cur) and not os.path.isdir(cur)):
+            os.unlink(cur)
+        if not os.path.lexists(cur):
+            return
+    target = os.path.join(cur, parts[-1])
+    if os.path.islink(target) or not os.path.isdir(target):
+        if os.path.lexists(target):
+            os.unlink(target)
+    else:
+        shutil.rmtree(target)
+
+
+def restore_paths(git: BaseGit, root: Path, paths: Sequence[str], base: Dict[str, Tuple[str, str]]) -> Tuple[List[str], List[str]]:
+    """Put each path back to the base commit: its base content when the base has it, gone when it
+    does not. -> (restored, removed)."""
+    restored = sorted(p for p in set(paths) if p in base)
+    removed = sorted(p for p in set(paths) if p not in base)
+    for p in restored + removed:
+        clear_path(root, p)
+    for i in range(0, len(restored), 200):
+        git.run("checkout", "-q", "HEAD", "--", *restored[i:i + 200])
+    return restored, removed
+
+
+def _read_work(root: Path, rel: str, kind: Optional[str], limit: int) -> Optional[bytes]:
+    """What the work tree holds at `rel`, as the bytes a diff would show (a link is its target)."""
+    if kind is None:
+        return None
+    full = os.path.join(str(root), rel)
+    try:
+        if kind == "link":
+            return os.fsencode(os.readlink(full))
+        if kind == "file":
+            with open(full, "rb") as f:
+                return f.read(limit)
+    except OSError:
+        pass
+    return b""
+
+
+def synth_diff(rel: str, old: Optional[bytes], new: Optional[bytes], *, mode: str = "100644", cut: bool = False) -> str:
+    """A unified diff of one path written here, not by git: for new files (git would need them in
+    an index, and an agent-named path can make `git add` fail) and for the git-steering files
+    (compared before git is allowed to read them). `cut`: `new` is only the start of the file."""
+    import difflib
+    a, b = c_quote("a/" + rel), c_quote("b/" + rel)
+    head = [f"diff --git {a} {b}"]
+    if old is None:
+        head.append(f"new file mode {mode}")
+    if new is None:
+        head.append(f"deleted file mode {mode}")
+    sides = [x for x in (old, new) if x is not None]
+    if any(b"\0" in x[:8000] for x in sides):
+        return "\n".join(head + [f"Binary files {'/dev/null' if old is None else a} and {'/dev/null' if new is None else b} differ"]) + "\n"
+    if not any(sides):
+        return "\n".join(head) + "\n"
+    def lines(x: Optional[bytes]) -> List[str]:
+        text = (x or b"").decode("utf-8", "replace")
+        return text.split("\n")[:-1] if text.endswith("\n") else text.split("\n") if text else []
+    old_l, new_l = lines(old), lines(new)
+    if old is not None and new is not None and len(old) + len(new) <= MAX_SYNTH_DIFF_BYTES:
+        body = [ln for ln in difflib.unified_diff(old_l, new_l, lineterm="", n=3)][2:]
+    else:
+        body = ([f"@@ -1,{len(old_l)} +0,0 @@"] + ["-" + ln for ln in old_l] if old_l else []) \
+            + ([f"@@ -0,0 +1,{len(new_l)} @@"] + ["+" + ln for ln in new_l] if new_l else [])
+    head += [f"--- {'/dev/null' if old is None else a}", f"+++ {'/dev/null' if new is None else b}"]
+    if cut:
+        body.append(f"\\ content cut after {len(new or b'')} bytes")
+    return "\n".join(head + body) + "\n"
+
+
+def _escapes(rel: str, target: str) -> bool:
+    """A link target that leaves the tree: absolute, or relative past the root."""
+    if target.startswith("/"):
+        return True
+    return posixpath.normpath(posixpath.join(posixpath.dirname(rel), target)).split("/")[0] == ".."
+
+
+def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path,
+                       base: Dict[str, Tuple[str, str]]) -> Dict[str, Any]:
+    """Write agent.diff and agent.paths: the agent's edits against the BASE COMMIT (`base` is its
+    entries), whatever the agent staged, committed, ignored or configured (K4). -> facts for
+    prestep.json.
+
+    Order matters: (1) the base's own entries and a walk of the tree, with no git ignore rule;
+    (2) git-steering files compared here and put back, so the next steps read the base's rules;
+    (3) links the transfer dropped are recreated (Harbor's upload leaves out a link that points
+    out of /app: a deletion nobody made); (4) git diffs the tracked files; (5) untracked files
+    the base's ignore rules do not cover are the new files, written as diffs here."""
+    facts: Dict[str, Any] = {}
+    work = walk_tree(root)
+    pieces: List[str] = []
+    touched: Set[str] = set()
+
+    # (2) git-steering files
+    steering = sorted(p for p in set(base) | set(work) if posixpath.basename(p) in GIT_STEERING_BASENAMES)
+    changed_steering: List[str] = []
+    for p in steering:
+        old = git.run("cat-file", "blob", base[p][1]) if p in base else None
+        new = _read_work(root, p, work.get(p), MAX_NEW_FILE_BYTES)
+        if old is not None and work.get(p) == "file" and old.replace(b"\r\n", b"\n") == (new or b"").replace(b"\r\n", b"\n"):
+            continue
+        changed_steering.append(p)
+        pieces.append(synth_diff(p, old, new))
+    git.why = RESTORE_FAILED
+    restore_paths(git, root, changed_steering, base)
+    git.why = DIFF_CAPTURE_FAILED
+    touched.update(changed_steering)
+    facts["git_steering_reset"] = changed_steering
+
+    # (3) links that point out of the tree and are gone: the transfer, not the agent
+    dropped = []
+    for p, (mode, oid) in sorted(base.items()):
+        if mode == "120000" and p not in work and not os.path.lexists(os.path.join(str(root), p)):
+            if _escapes(p, os.fsdecode(git.run("cat-file", "blob", oid))):
+                dropped.append(p)
+    git.why = RESTORE_FAILED
+    restore_paths(git, root, dropped, base)
+    git.why = DIFF_CAPTURE_FAILED
+    facts["links_recreated"] = dropped
+
+    # A fifo, socket or device where a tracked file was: git cannot hash it and `git diff` exits
+    # 128. It is taken out, so the file reads as deleted, which is what the agent did to it.
+    special = sorted(p for p, kind in work.items() if kind == "other" and p in base)
+    for p in special:
+        os.unlink(os.path.join(str(root), p))
+    facts["special_files_removed"] = special
+
+    # (4) tracked files, by git: the private index is the base tree, so this is tree against base
+    git.run("read-tree", "HEAD")
+    git.run("update-index", "-q", "--refresh", ok=(0, 1))
+    names = git.run("diff", *GIT_DIFF_ARGS, "--name-only", "-z", "HEAD")
+    touched.update(os.fsdecode(x) for x in names.split(b"\0") if x)
+    diff_path = Path(out_dir) / "agent.diff"
+    with open(diff_path, "wb") as f:
+        git.run("diff", *GIT_DIFF_ARGS, "HEAD", stdout=f)
+
+    # (5) new files: untracked, not ignored by the base's rules, not bytecode
+    untracked = sorted(p for p in work if p not in base and p not in changed_steering)
+    ignored: Set[str] = set()
+    askable = [p for p in untracked if not p.startswith(":")]
+    if askable:
+        try:
+            listed = git.run("check-ignore", "--no-index", "-z", "--stdin", literal=False, ok=(0, 1),
+                             input=b"\0".join(os.fsencode(p) for p in askable) + b"\0")
+            ignored = {os.fsdecode(x) for x in listed.split(b"\0") if x}
+        except PrestepError as e:          # count every untracked file rather than none
+            facts["check_ignore_failed"] = str(e)[:300]
+    new_files = [p for p in untracked if p not in ignored and not is_bytecode_path(p)]
+    facts["ignored_by_base_rules"] = len(ignored)
+    size = diff_path.stat().st_size
+    for p in new_files:
+        kind = work[p]
+        if size > MAX_DIFF_BYTES:
+            piece = synth_diff(p, None, b"", mode="120000" if kind == "link" else "100644") + "\\ content left out: diff size limit\n"
+        else:
+            content = _read_work(root, p, kind, MAX_NEW_FILE_BYTES + 1) or b""
+            piece = synth_diff(p, None, content[:MAX_NEW_FILE_BYTES], mode="120000" if kind == "link" else "100644",
+                               cut=len(content) > MAX_NEW_FILE_BYTES)
+        pieces.append(piece)
+        size += len(piece)
+    touched.update(new_files)
+    touched = {p for p in touched if not is_bytecode_path(p)}
+    with open(diff_path, "ab") as f:
+        f.write("".join(pieces).encode("utf-8", "surrogateescape"))
+    (Path(out_dir) / "agent.paths").write_bytes(b"".join(os.fsencode(p) + b"\0" for p in sorted(touched)))
+    facts.update(touched=len(touched), new_files=len(new_files))
+    return facts
+
+
+def apply_hidden_patch(git: BaseGit, root: Path, patch: Path, base: Dict[str, Tuple[str, str]]) -> List[str]:
+    """Reset every path hidden.patch names to base (gone when the base has none), then apply it to
+    the tree. The patch was made against the base, so after the reset it must apply: a failure is
+    the harness's (K4), never a conflict with the agent's edits. -> the paths it names."""
+    git.why = HIDDEN_PATCH_FAILED
+    names = sorted(changed_files(read_text(patch)))
+    restore_paths(git, root, names, base)
+    git.run("apply", "--whitespace=nowarn", str(Path(patch).resolve()))
+    return names
+
+
+def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, contract_file: Path) -> Dict[str, Any]:
+    """test.sh's pre-step. Raises PrestepError (a harness error) when any part cannot be done."""
+    check_image_contract(contract_file)
+    Path(verifier_dir).mkdir(parents=True, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix="calib-prestep-")
+    try:
+        git = BaseGit(base_git, app, Path(scratch) / "index")
+        git.run("rev-parse", "--verify", "-q", "HEAD^{commit}")
+        base = base_entries(git)
+        facts = capture_agent_diff(git, Path(app), Path(verifier_dir), base)
+        patch = Path(tests_dir) / "hidden.patch"
+        facts["hidden_patch_paths"] = apply_hidden_patch(git, Path(app), patch, base) if patch.is_file() else []
+        return facts
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _env_path(name: str, default: str) -> Path:
+    return Path(os.environ.get(name) or default)
+
+
+def run_prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, contract_file: Path) -> str:
+    """`prestep` with its outcome on disk: "" and prestep.json, or the error text, which is also
+    the `verifier_error` marker. Never raises: whatever went wrong is the harness's, said once."""
+    verifier = Path(verifier_dir)
+    marker = verifier / Path(VERIFIER_ERROR_MARKER).name
+    try:
+        verifier.mkdir(parents=True, exist_ok=True)
+        for stale in (marker, verifier / Path(AGENT_DIFF_FILE).name, verifier / Path(AGENT_PATHS_FILE).name,
+                      verifier / Path(PRESTEP_JSON).name):
+            if stale.exists():
+                stale.unlink()
+        facts = prestep(app, base_git, tests_dir, verifier, contract_file)
+        (verifier / Path(PRESTEP_JSON).name).write_text(json.dumps(facts, indent=1, sort_keys=True) + "\n")
+        return ""
+    except PrestepError as e:
+        text = str(e)
+    except Exception as e:
+        text = f"{PRESTEP_CRASHED}: {type(e).__name__}: {e}"
+    text = text.encode("utf-8", "replace").decode("utf-8")[:2000]
+    try:
+        marker.write_text(text + "\n")
+    except OSError:
+        pass
+    return text
+
+
+def prestep_main() -> int:
+    """`verify.py prestep`: paths from the environment (test.sh exports them; the defaults are the
+    container's). Exit 0, or 1 with the reason in the `verifier_error` marker."""
+    failed = run_prestep(_env_path("SA_APP_DIR", WORKDIR), _env_path("SA_BASE_GIT_DIR", BASE_GIT_DIR),
+                         _env_path("SA_TESTS_DIR", TESTS_DIR), _env_path("SA_VERIFIER_DIR", LOGS_VERIFIER),
+                         _env_path("SA_IMAGE_CONTRACT_FILE", IMAGE_CONTRACT_FILE))
+    if failed:
+        print(f"verifier: {failed}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["prestep"]:
+        return prestep_main()
+    print("usage: verify.py prestep", file=sys.stderr)
+    return 2
+
+
 __all__ = [n for n in dir() if not n.startswith("_") or n in ("_SECRET_SHAPES",)]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
