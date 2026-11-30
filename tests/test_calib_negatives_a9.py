@@ -193,3 +193,23 @@ def test_one_repository_under_two_names_gets_one_twin(tmp_path):
     assert res["built"] == ["P4-neg-neworg-pkg-fixed"] and res["tasks"][0].commit == fix2
     assert res["tasks"][0].project == "NewOrg/pkg"                      # the name the project has now
     assert [(x["entry"], x["reason"]) for x in res["excluded"]] == [("GHSA-oldd-oldd-oldd", "duplicate_project")]
+
+
+# --------------------------------------------------------------------- K3: fp_files is information
+
+def test_a_negative_is_not_excluded_for_having_no_fp_files(tmp_path):
+    """K3 (B4): any class finding on a negative is a false positive, on whatever file. fp_files
+    used to be the only place one counted, so a project with none was refused
+    (`no_http_client_files`); and the import scan behind it listed only fastapi's scripts/ and
+    missed httpx's own _client.py."""
+    clean = _repo(tmp_path, "clean")
+    head = _commit(clean, {"pkg/__init__.py": "", "pkg/core.py": "import json\n", "tests/test_core.py": TEST_OK}, "initial")
+    stub = negatives._clean_stub({"project": "example/quiet", "repo_url": str(clean), "commit": head}, CANARY)
+    neg = negatives.build_negative(stub, kind="clean", **_kw(tmp_path))
+    assert neg.task_id == "P4-neg-example-quiet-clean" and neg.is_negative and neg.fp_files == []
+    assert "no_http_client_files" not in negatives.NEGATIVE_EXCLUSION_REASONS
+    # still written when there is something to say
+    _commit(clean, {"pkg/net.py": "import requests\n"}, "a client")
+    head2 = _git(clean, "rev-parse", "HEAD")
+    stub2 = negatives._clean_stub({"project": "example/loud", "repo_url": str(clean), "commit": head2}, CANARY)
+    assert negatives.build_negative(stub2, kind="clean", **_kw(tmp_path)).fp_files == ["pkg/net.py"]

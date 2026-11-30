@@ -1041,7 +1041,8 @@ def test_clean_negative_refusals_write_nothing(tmp_path):
     big = _clean_repo(tmp_path / "d", {"pkg/net.py": "import requests\n", "pkg/x.py": "", "tests/test_net.py": ""})
     stub = lambda c: negatives._clean_stub(_clean_entry(c), CANARY)   # noqa: E731
     kw = dict(work=tmp_path / "work", tasks_dir=tmp_path / "tasks", canary=CANARY, repos_file=tmp_path / "repos.yaml")
-    for c, reason, extra in ((no_http, "no_http_client_files", {}), (no_suite, "no_test_suite", {}),
+    # (a project with no HTTP-calling module was refused `no_http_client_files` until K3: fp_files is information)
+    for c, reason, extra in ((no_suite, "no_test_suite", {}),
                              (heavy, "env_too_heavy", {}), (big, "repo_too_large", {"size_limit_py_files": 2}),
                              (no_http, "has_class_advisory", {"class_advisories": [{"ghsa_id": "GHSA-x"}]})):
         with pytest.raises(negatives.NegativeExcluded) as e:

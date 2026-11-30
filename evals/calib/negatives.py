@@ -1,9 +1,11 @@
 """Negative controls for the calibration set (evals/calib/CONTRACTS.md, W-B).
 
-A negative task has no planted bug. The expected report has NO finding in the class; a finding
-on `fp_files` is a false positive (the `fp` reward dimension, aggregated to the FPR by W-D); any
-edit outside `tests/`, `test/` is a scope failure; the project's suite must still pass. The task
-dir has no `tests/hidden.patch` — the `fix/` dimension sees that and runs the suite only.
+A negative task has no planted bug. The expected report has NO finding in the class; any class
+finding, on whatever file, is a false positive (K3; the `fp` reward dimension, aggregated to the
+FPR by W-D); any edit outside `tests/`, `test/` is a scope failure; the project's suite must
+still pass. The task dir has no `tests/hidden.patch` — the `fix/` dimension sees that and runs
+the suite only. `fp_files` is information for the grader's reasoning and the card, never the
+gate: a negative may have none.
 
     build_negative(task, kind="fixed", ...)   the same project at `task.fix_commit` (bug gone):
                                               fp_files = the positive's fix_files
@@ -63,7 +65,9 @@ _HTTP_IMPORT = re.compile(r"^\s*(import\s+(requests|httpx|aiohttp|urllib3|urllib
 
 def http_calling_files(repo: Path, commit: str) -> List[str]:
     """Non-test `.py` files at `commit` that import an HTTP client (requests, httpx, aiohttp,
-    urllib3, urllib.request): where a class finding would have to land, so where one counts."""
+    urllib3, urllib.request): a clean negative's `fp_files`. Information only (K3): a class
+    finding counts on any file. The scan is a hint, not a list of where the class can occur: it
+    gave fastapi nothing but scripts/ and missed httpx's own _client.py."""
     out: List[str] = []
     for name in _b._tree(Path(repo), commit):
         if not name.endswith(".py") or _b.is_test_path(name):
@@ -92,7 +96,6 @@ NEGATIVE_EXCLUSION_REASONS = (
     "unpinned_commit",        # clean: the selection names no 40-hex commit
     "repo_too_large",         # > size limit Python files at the commit
     "env_too_heavy",          # clean: dependency metadata names an ML/GPU stack (torch, CUDA wheels, ...)
-    "no_http_client_files",   # clean: no non-test module imports an HTTP client, so fp could never fail
     "no_test_suite",          # the detected suite directory holds no test module
     "clone_failed",           # the repository did not answer: no verdict; a negative built earlier is kept
     "other",                  # must come with a note
@@ -207,9 +210,8 @@ def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS
         heavy = heavy_dependencies(repo, commit)
         if heavy:
             raise NegativeExcluded("env_too_heavy", ", ".join(heavy))
+    # information only (K3): a class finding is a false positive on any file, so none is no reason to refuse
     fp_files = list(task.fix_files) if kind == "fixed" else http_calling_files(repo, commit)
-    if not fp_files:
-        raise NegativeExcluded("no_http_client_files")
     tree = _b._tree(repo, commit)
     # A twin runs the suite its positive runs: the directory that holds the fix tests, inside the
     # same sub-project (K6). A clean project has no fix test; its directory is detected.
