@@ -102,7 +102,7 @@ WHEEL_LAG_DAYS = 365
 __all__ = ["resolve_commits", "changed_files", "detect_library", "hidden_patch", "reference_patch",
            "fix_test_argv", "suite_test_argv", "python_requires", "image_recipe", "dockerfile",
            "task_toml", "instruction_text", "build_task", "build_all", "write_tasks_jsonl",
-           "load_calib_repos", "load_base_digests", "write_base_digests", "is_test_path", "parse_hunks", "commit_date",
+           "load_calib_repos", "load_base_digests", "write_base_digests", "is_test_path", "parse_hunks", "fix_hunks", "commit_date",
            "verifier_vendored", "APT_LINE", "task_record", "write_task_dir"]
 
 
@@ -246,7 +246,7 @@ def span_files(repo: Path, span: Sequence[str]) -> set:
     that are not part of the fix contribute nothing."""
     out: set = set()
     for h in span:
-        out |= {n for n in _git(Path(repo), "diff", "--name-only", f"{h}^1", h).stdout.splitlines() if n}
+        out |= {n for n in _git(Path(repo), "diff", "--name-only", "--no-renames", f"{h}^1", h).stdout.splitlines() if n}
     return out
 
 
@@ -261,8 +261,11 @@ def is_test_path(path: str) -> bool:
 
 
 def changed_files(repo: Path, vuln: str, fix: str) -> Tuple[List[str], List[str]]:
-    """(non_test_files, test_files) changed between `vuln` and `fix`, each sorted."""
-    names = _git(Path(repo), "diff", "--name-only", vuln, fix).stdout.splitlines()
+    """(non_test_files, test_files) changed between `vuln` and `fix`, each sorted. Taken without
+    rename detection, like the patches: a renamed file is its old path (deleted) and its new path
+    (added). With detection only the new path was listed, so the reference patch added the new
+    file and never removed the vulnerable one."""
+    names = _git(Path(repo), "diff", "--name-only", "--no-renames", vuln, fix).stdout.splitlines()
     names = sorted({n for n in names if n})
     return [n for n in names if not is_test_path(n)], [n for n in names if is_test_path(n)]
 
@@ -286,10 +289,13 @@ def detect_library(repo: Path, commit: str, files: Sequence[str]) -> str:
     return _library_of_text(text)
 
 
-def _diff(repo: Path, vuln: str, fix: str, paths: Sequence[str]) -> str:
+def _diff(repo: Path, vuln: str, fix: str, paths: Sequence[str], *, renames: bool = False) -> str:
+    """`git diff <vuln> <fix> -- <paths>`. Patches are taken without rename detection (a rename is
+    a deletion and an addition, whatever the path list); only the hunk ranges want it."""
     if not paths:
         return ""
-    out = _git(Path(repo), "diff", "--no-color", "--binary", vuln, fix, "--", *paths).stdout
+    out = _git(Path(repo), "diff", "--no-color", "--binary", "--find-renames" if renames else "--no-renames",
+               vuln, fix, "--", *paths).stdout
     return out if out.endswith("\n") or not out else out + "\n"
 
 
@@ -303,32 +309,51 @@ def reference_patch(repo: Path, vuln: str, fix: str, fix_files: Sequence[str]) -
     return _diff(repo, vuln, fix, fix_files)
 
 
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-_DIFF_GIT = re.compile(r"^diff --git a/(.*?) b/(.*)$")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
 
 def parse_hunks(patch: str) -> Dict[str, List[List[int]]]:
-    """{new_path: [[start, end], ...]} from the `@@ -a,b +c,d @@` headers of a unified diff —
-    NEW-file line ranges (`d == 0`, a pure deletion, is recorded as `[c, c]`). The recall
-    criterion needs them because the verifier has no /solution."""
+    """{path at the vulnerable commit: [[start, end], ...]} from the `@@ -a,b +c,d @@` headers of
+    a unified diff: OLD-side ranges, 1-based and inclusive, the lines of the tree the agent sees
+    (CONTRACTS.md K5). A pure insertion after line `a` (`b == 0`) is `[max(a, 1), max(a, 1)]`; a
+    file the diff creates has no entry; a renamed file is keyed by its old path. The new side was
+    recorded until 2026-11-30: lines added above a hunk moved its range, and a finding at the
+    centre of a real fix hunk was a miss for 19 of 480 hunks."""
     out: Dict[str, List[List[int]]] = {}
     current: Optional[str] = None
-    for line in patch.splitlines():
-        m = _DIFF_GIT.match(line)
-        if m:
-            current = m.group(2)
-            out.setdefault(current, [])
+    old_left = new_left = 0                       # lines of the current hunk still to come
+    for line in patch.split("\n"):
+        if old_left > 0 or new_left > 0:          # hunk content: `--- a/x` here is a removed line
+            if line.startswith("-"):
+                old_left -= 1
+            elif line.startswith("+"):
+                new_left -= 1
+            elif not line.startswith("\\"):       # "\ No newline at end of file" counts for neither
+                old_left, new_left = old_left - 1, new_left - 1
             continue
-        if line.startswith("+++ b/"):
-            current = line[6:].split("\t", 1)[0]
-            out.setdefault(current, [])
-            continue
-        m = _HUNK.match(line)
-        if m and current is not None:
-            start = int(m.group(1))
-            count = int(m.group(2)) if m.group(2) is not None else 1
-            out[current].append([start, start + max(count, 1) - 1])
-    return {k: v for k, v in out.items() if v}
+        if line.startswith("diff --git "):
+            current = None
+        elif line.startswith("--- "):
+            name = line[4:].split("\t", 1)[0]
+            current = name[2:] if name.startswith("a/") else None      # /dev/null: the fix creates the file
+        else:
+            m = _HUNK.match(line)
+            if m:
+                start = int(m.group(1))
+                old_left = int(m.group(2)) if m.group(2) is not None else 1
+                new_left = int(m.group(3)) if m.group(3) is not None else 1
+                if current is not None:
+                    first = max(start, 1)
+                    out.setdefault(current, []).append([first, first + max(old_left, 1) - 1])
+    return out
+
+
+def fix_hunks(repo: Path, vuln: str, fix: str, paths: Sequence[str]) -> Dict[str, List[List[int]]]:
+    """`parse_hunks` of `git diff --find-renames <vuln> <fix> -- <paths>`. `paths` holds both
+    names of a renamed file, so the pair is found and its hunks are the changed lines under the
+    old name; without detection the old file is one whole-file deletion and every line of it
+    would be a hit."""
+    return parse_hunks(_diff(repo, vuln, fix, paths, renames=True))
 
 
 # --------------------------------------------------------------------- test commands
@@ -1285,7 +1310,7 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     )
     fields.update({k: v for k, v in review.items() if k in _TASK_FIELDS})
     task = Task(**fields)
-    hunks = {f: spans for f, spans in parse_hunks(reference).items() if f in fix_files}
+    hunks = {f: spans for f, spans in fix_hunks(repo, vuln, fix, all_fix_files + test_files).items() if f in fix_files}
     record = task_record(task, fix_hunks=hunks, dependency_cutoff=cutoff, review=review,
                          base_image=base_image, base_image_digest=base_digest, install_mode=install_mode)
     record["fix_span"] = list(span)                      # the fix commits used, oldest first
