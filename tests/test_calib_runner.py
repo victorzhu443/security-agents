@@ -313,10 +313,32 @@ def _tasks_file(tmp_path: Path) -> Path:
     return p
 
 
+def _validity(tmp_path: Path, verdicts: Dict[str, str], *, complete: bool = True, name: str = "gate", keys=None) -> Path:
+    """A gate run dir holding validity.json: {task_id: "" (valid) | reason (quarantined)}."""
+    d = tmp_path / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "validity.json").write_text(json.dumps({
+        "run_id": name, "complete": complete, "keys": keys or {},
+        "results": [{"task_id": tid, "eval_id": EVAL_ID, "valid": not reason, "reason": reason, "details": {}}
+                    for tid, reason in verdicts.items()]}))
+    return d
+
+
+def _run_dirs(tmp_path: Path) -> Path:
+    d = tmp_path / "tasks"
+    for tid in TASKS:
+        if not (d / tid).is_dir():
+            (d / tid).mkdir(parents=True)
+            (d / tid / "task.toml").write_text("")
+    return d
+
+
 def _run(tmp_path: Path, **kw):
     args = dict(split="train", model="claude-sonnet-5-5", trials=2, budget_usd=5.0, condition="class-blind",
                 concurrency=2, ablation=None, anchor=False, unseal_test=False, out_dir=tmp_path / "res", dry_run=True,
-                tasks_path=_tasks_file(tmp_path), splits_dir=tmp_path / "splits", log=None)
+                tasks_path=_tasks_file(tmp_path), tasks_dir=_run_dirs(tmp_path), log=None)
+    if "validity" not in kw:
+        args["validity"] = str(_validity(tmp_path, {tid: "" for tid in TASKS}))
     args.update(kw)
     return R.run_calib(**args)
 
@@ -330,8 +352,15 @@ def test_run_calib_refuses_without_model_or_budget_and_sealed_test(tmp_path: Pat
         _run(tmp_path, budget_usd=None)
     with pytest.raises(R.SealedTestError):
         _run(tmp_path, split="test")
-    plan = _run(tmp_path, split="test", unseal_test=True)
-    assert plan["split"] == "test" and plan["unseal_test"] is True
+    sealed = _task("P4-ghsa-test", split="test")                    # a project the draw puts in test
+    jl = tmp_path / "with-test.jsonl"
+    jl.write_text(_tasks_file(tmp_path).read_text() + json.dumps({**sealed.to_record(), "split": ""}) + "\n")
+    (_run_dirs(tmp_path) / sealed.task_id).mkdir()
+    gate_dir = _validity(tmp_path, {sealed.task_id: ""}, name="gate-test")
+    with pytest.raises(R.SealedTestError):
+        _run(tmp_path, split="test", tasks_path=jl, validity=str(gate_dir))
+    plan = _run(tmp_path, split="test", unseal_test=True, tasks_path=jl, validity=str(gate_dir))
+    assert plan["split"] == "test" and plan["unseal_test"] is True and plan["tasks_selected"] == ["P4-ghsa-test"]
     with pytest.raises(R.CalibError, match="disabled"):
         _run(tmp_path, baseline="codex")
     with pytest.raises(R.CalibError, match="anchor list is empty"):
@@ -346,7 +375,9 @@ def test_run_calib_dry_run_prints_argv_and_writes_nothing(tmp_path: Path, capsys
     out = capsys.readouterr().out
     assert "argv: harbor run -p" in out and "dry run: nothing written" in out
     argv = plan["argv"]
-    assert argv[:6] == ["harbor", "run", "-p", str(tmp_path / "splits" / "train"), "-a", "evals.agent.harbor_agent:SecurityAgent"]
+    assert argv[:6] == ["harbor", "run", "-p", str(tmp_path / "tasks"), "-a", "evals.agent.harbor_agent:SecurityAgent"]
+    # every task is named: the split is derived, and a dir of the dataset that is not named does not run
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "-i"] == plan["tasks_selected"]
     assert argv[argv.index("-m") + 1] == "claude-sonnet-5-5" and argv[argv.index("-k") + 1] == "2"
     assert "--ak" in argv and "condition=class-blind" in argv and "version=0.1.1" in argv
     cap = [a for a in argv if a.startswith("budget_usd=")][0]
@@ -365,7 +396,9 @@ def test_run_calib_dry_run_prints_argv_and_writes_nothing(tmp_path: Path, capsys
 
 def test_calib_run_cli_exit_codes_and_dry_run(tmp_path: Path, capsys):
     out_dir = tmp_path / "res"
-    base = ["calib-run", "--split", "train", "--out", str(out_dir), "--dry-run"]
+    real = R.load_calib_tasks(R.TASKS_JSONL, R.load_calib_registry())
+    gate_dir = _validity(tmp_path, {t.task_id: "" for t in real})
+    base = ["calib-run", "--split", "train", "--out", str(out_dir), "--dry-run", "--validity", str(gate_dir)]
     assert cli(base + ["--budget-usd", "5"]) == 2                    # no --model
     assert "--model is required" in capsys.readouterr().err
     assert cli(base + ["--model", "m"]) == 2                         # no --budget-usd
@@ -375,10 +408,69 @@ def test_calib_run_cli_exit_codes_and_dry_run(tmp_path: Path, capsys):
     assert cli(base + ["--model", "m", "--budget-usd", "1"]) == 0
     out = capsys.readouterr().out
     assert "argv: harbor run -p" in out and "dry run" in out
+    # no gate run named and none recorded under --out: refused, never "every task is valid"
+    assert cli(base[:-2] + ["--model", "m", "--budget-usd", "1"]) == 2
+    assert "no gate run to take validity from" in capsys.readouterr().err
     assert not out_dir.exists()
     assert cli(["calib-nope"]) == 2
     with pytest.raises(SystemExit):
         cli(["calib-compare"])
+
+
+def test_calib_run_runs_only_tasks_the_gate_found_valid(tmp_path: Path):
+    """G3: validity.json had no reader. A task quarantined `noop_passes` (its hidden test passes
+    with no fix) stayed in tasks.jsonl, was split, and was run and scored by calib-run."""
+    train = ["P4-ghsa-aaaa", "P4-ghsa-bbbb", "P4-neg-a-fixed"]
+    gate_dir = _validity(tmp_path, {"P4-ghsa-aaaa": "", "P4-ghsa-bbbb": "noop_passes", "P4-neg-a-fixed": ""})
+    plan = _run(tmp_path, validity=str(gate_dir))
+    assert plan["tasks_selected"] == ["P4-ghsa-aaaa", "P4-neg-a-fixed"]
+    assert plan["tasks_quarantined"] == {"P4-ghsa-bbbb": "noop_passes"} and plan["validity"]["run_id"] == "gate"
+    argv = plan["argv"]
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "-i"] == ["P4-ghsa-aaaa", "P4-neg-a-fixed"]
+    assert float([a for a in argv if a.startswith("budget_usd=")][0].split("=")[1]) == round(5.0 / (2 * 2), 6)
+    # a task of the split with no verdict: refused, not assumed valid
+    with pytest.raises(R.CalibError, match="no verdict for 1 task"):
+        _run(tmp_path, validity=str(_validity(tmp_path, {"P4-ghsa-aaaa": "", "P4-neg-a-fixed": ""}, name="g2")))
+    # an unfinished gate run: refused, unless the caller asks to run on what is valid so far
+    partial = _validity(tmp_path, {"P4-ghsa-aaaa": ""}, complete=False, name="g3")
+    with pytest.raises(R.CalibError, match="not complete"):
+        _run(tmp_path, validity=str(partial))
+    plan = _run(tmp_path, validity=str(partial), allow_incomplete_validity=True)
+    assert plan["tasks_selected"] == ["P4-ghsa-aaaa"] and plan["tasks_no_verdict"] == ["P4-ghsa-bbbb", "P4-neg-a-fixed"]
+    assert plan["validity"]["complete"] is False
+    # nothing valid in the split: no argv at all (an argv with no -i runs every dir)
+    with pytest.raises(R.CalibError, match="nothing to run"):
+        _run(tmp_path, validity=str(_validity(tmp_path, {tid: "suite_fails_at_vuln" for tid in train}, name="g4")))
+    # no source at all
+    with pytest.raises(R.CalibError, match="no gate run"):
+        _run(tmp_path, validity="latest")
+    with pytest.raises(R.CalibError, match="no validity.json"):
+        _run(tmp_path, validity=str(tmp_path / "nowhere"))
+    # a verdict is about the content the gate saw: a task dir edited since has none
+    tasks_dir = _run_dirs(tmp_path)
+    keyed = _validity(tmp_path, {tid: "" for tid in train}, name="g5", keys={tid: R.task_key(tasks_dir / tid) for tid in train})
+    assert _run(tmp_path, validity=str(keyed))["tasks_selected"] == train
+    (tasks_dir / "P4-ghsa-bbbb" / "task.toml").write_text("# edited after the gate\n")
+    with pytest.raises(R.CalibError, match=r"no verdict for 1 task.*P4-ghsa-bbbb"):
+        _run(tmp_path, validity=str(keyed))
+    assert not (tmp_path / "res").exists()
+
+
+def test_latest_validity_is_the_last_complete_gate_run(tmp_path: Path):
+    """End to end: the gate quarantines one task; `--validity latest` under the same results dir
+    leaves it out, and the gate's validity.json carries the content keys."""
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    fake, calls = _harbor027(lambda tid, leg: (0, 0, "") if tid == "P4-t1" else _good(tid, leg))
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    gate = R.load_validity("latest", results_dir=tmp_path / "res")
+    assert gate["run_id"] == res["run_id"] and gate["complete"] and gate["results"]["P4-t1"]["reason"] == "noop_passes"
+    assert gate["keys"] == {tid: R.task_key(tasks_dir / tid) for tid in ("P4-t0", "P4-t1", "P4-t2", "P4-neg-n0")}
+    assert R.load_validity(res["run_id"], results_dir=tmp_path / "res")["run_id"] == res["run_id"]      # by run id
+    split = calib.split_of(calib.project_key("u", {}), 0)             # the fixture's records share one repo_url
+    plan = R.run_calib(split=split, model="m", trials=1, budget_usd=1.0, condition="class-blind", concurrency=1,
+                       ablation=None, anchor=False, unseal_test=True, out_dir=tmp_path / "res", dry_run=True,
+                       tasks_path=jl, tasks_dir=tasks_dir, log=None)
+    assert plan["tasks_selected"] == ["P4-t0", "P4-t2", "P4-neg-n0"] and plan["tasks_quarantined"] == {"P4-t1": "noop_passes"}
 
 
 def test_run_calib_runs_a_fake_harbor_and_writes_the_run_dir(tmp_path: Path):

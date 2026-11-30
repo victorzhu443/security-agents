@@ -6,15 +6,22 @@ results into the Layer-6 summary / report, and owns the splits, seal and compari
     python -m evals calib-validate [--dry-run]             nop + oracle jobs over tasks/ (the validity gate)
     python -m evals calib-split [--seed N] [--check] [--unseal-test]
     python -m evals calib-run --model ID --trials K --budget-usd N --condition class-blind|class-aware
-                              --split train|validation|test [--ablation no_verifier] [--anchor]
+                              --split train|validation|test [--validity latest|RUN_DIR]
+                              [--allow-incomplete-validity] [--ablation no_verifier] [--anchor]
                               [--baseline NAME] [--env docker|modal|daytona] [--unseal-test] [--dry-run]
     python -m evals calib-compare A B                      paired bootstrap + McNemar on two runs
 
 Refusals (exit 2, nothing written, nothing spent): `calib-run` without `--model` (unless the
 baseline is a control or a SAST tool, which call no model) or without a positive
 `--budget-usd`; `--split test` without `--unseal-test`; a disabled baseline without
-`--allow-disabled`; `--anchor` when the registry's anchor list is empty. `--dry-run` prints the
-exact `harbor run` argv and writes nothing. Harbor is invoked as a subprocess — this module never
+`--allow-disabled`; `--anchor` when the registry's anchor list is empty; no validity source, an
+unfinished one, or a task of the split the gate has no verdict for (`load_validity`). `--dry-run`
+prints the exact `harbor run` argv and writes nothing.
+
+Only gate-valid tasks run (K9): `calib-run` reads a gate run's validity.json (`--validity`, by
+default the run `latest-calib-validate.json` points at), leaves out every task quarantined there,
+and names the rest to Harbor with `-i`. The split of a task is derived from its project and the
+registry's seed (`load_calib_tasks`), never read from tasks.jsonl or from the splits/ dirs. Harbor is invoked as a subprocess — this module never
 imports `harbor`, so the unit tests run without it, without docker and without a key.
 
 Spending: Harbor itself caps nothing. Our agent receives `--ak budget_usd=<per-trial cap>`
@@ -65,7 +72,7 @@ from ..metrics import fmt_ci, fpr, pass_at_k, pass_pow_k, wilson_ci
 from ..registry import canary as registry_canary
 from ..run import RESULTS, git_sha, make_run_id, toolkit_version
 from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, EVAL_ID, HARBOR_VERSION, REGISTRY_FILE, REPO,
-               REWARD_DIMENSIONS, SELECTION_FILE, SPLITS_DIR, TASKS_DIR, TASKS_JSONL)
+               REWARD_DIMENSIONS, SELECTION_FILE, TASKS_DIR, TASKS_JSONL)
 from . import split as splitmod
 from .sast_host import _sast_main
 from .stats import clustered_stderr, compare, per_task_pass, power_note
@@ -691,13 +698,73 @@ def _rel(p: Path) -> str:
     return str(p.relative_to(REPO)) if p.is_relative_to(REPO) else str(p)
 
 
+VALIDITY_POINTER = "latest-calib-validate.json"
+
+
+def load_validity(source: str, *, results_dir: Path = RESULTS) -> Dict:
+    """A gate run's verdicts, from `latest` (the run `<results_dir>/latest-calib-validate.json`
+    points at) or a run dir (a path, or a run id under `results_dir`). -> {run_id, path, complete,
+    results: {task_id: result}, keys: {task_id: task_key at gate time}}. Refuses when there is no
+    such run: nothing downstream may assume a task valid (the gate's verdict had no reader at all,
+    so a task quarantined `noop_passes` was still split, run and scored)."""
+    source = str(source or "")
+    if source == "latest":
+        pointer = Path(results_dir) / VALIDITY_POINTER
+        if not pointer.is_file():
+            raise CalibError(f"no gate run to take validity from: {pointer} does not exist (run calib-validate, "
+                             "or name a run dir with --validity)")
+        doc = json.loads(pointer.read_text())
+        run_dir = Path(str(doc.get("path") or ""))
+        run_dir = run_dir if run_dir.is_absolute() else REPO / run_dir
+        if not (run_dir / "validity.json").is_file():
+            run_dir = Path(results_dir) / str(doc.get("run_id") or "")
+    else:
+        run_dir = Path(source) if Path(source).is_dir() else Path(results_dir) / source
+    vfile = run_dir / "validity.json"
+    if not source or not vfile.is_file():
+        raise CalibError(f"validity source {source!r}: no validity.json under {run_dir}")
+    doc = json.loads(vfile.read_text())
+    return {"run_id": str(doc.get("run_id") or run_dir.name), "path": _rel(run_dir), "complete": bool(doc.get("complete")),
+            "results": {str(r["task_id"]): r for r in doc.get("results") or [] if isinstance(r, dict) and r.get("task_id")},
+            "keys": dict(doc.get("keys") or {})}
+
+
+def gate_valid(tasks: Sequence[Task], validity: Dict, *, tasks_dir: Path, allow_incomplete: bool = False
+               ) -> Tuple[List[Task], Dict[str, str], List[str]]:
+    """The tasks a run may use -> (valid tasks, {quarantined id: reason}, ids with no verdict).
+    A verdict counts for a task only as the gate saw it: when validity.json recorded the task's
+    content key and the dir has changed since, the task has no verdict. Without `allow_incomplete`
+    an unfinished gate run, or any task with no verdict, is a refusal; with it the run goes on
+    with what is valid so far and the caller reports the rest."""
+    if not validity["complete"] and not allow_incomplete:
+        raise CalibError(f"gate run {validity['run_id']} is not complete (validity.json says complete: false); finish it, "
+                         "or pass --allow-incomplete-validity to run on what is valid so far")
+    valid, quarantined, unjudged = [], {}, []
+    for t in tasks:
+        r = validity["results"].get(t.task_id)
+        key = validity["keys"].get(t.task_id)
+        d = Path(tasks_dir) / t.task_id
+        if r is None or (key and d.is_dir() and task_key(d) != key):
+            unjudged.append(t.task_id)
+        elif r.get("valid") is True:
+            valid.append(t)
+        else:
+            quarantined[t.task_id] = str(r.get("reason") or "not valid")
+    if unjudged and not allow_incomplete:
+        raise CalibError(f"gate run {validity['run_id']} has no verdict for {len(unjudged)} task(s) as they are now "
+                         f"({unjudged[:10]}): run calib-validate, or pass --allow-incomplete-validity to leave them out")
+    return valid, quarantined, unjudged
+
+
 def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: float, condition: str, concurrency: int,
               ablation: Optional[str], anchor: bool, unseal_test: bool, out_dir: Path, dry_run: bool = False,
               harbor_bin: str = "harbor", env: str = "docker", baseline: str = "ours", allow_disabled: bool = False,
               registry_path: Path = REGISTRY_FILE, baselines_path: Path = BASELINES_FILE, tasks_path: Path = TASKS_JSONL,
-              splits_dir: Path = SPLITS_DIR, log: Optional[Callable] = print,
-              runner: Callable = subprocess.run) -> Dict:
-    """Refuse, plan, (dry-run: print and stop), run harbor, parse, summarise. See the module docstring."""
+              tasks_dir: Path = TASKS_DIR, validity: str = "latest", allow_incomplete_validity: bool = False,
+              log: Optional[Callable] = print, runner: Callable = subprocess.run) -> Dict:
+    """Refuse, plan, (dry-run: print and stop), run harbor, parse, summarise. See the module docstring.
+    The dataset is `tasks_dir` and every task is named with `-i`: the tasks of `split` (derived)
+    that are valid in the gate run `validity` names."""
     if split not in SPLITS:
         raise CalibError(f"--split must be one of {SPLITS}, got {split!r}")
     if env not in ENVS:
@@ -717,16 +784,23 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
         raise CalibError("--model is required (no default: every run names the model it spends on)")
     registry = load_calib_registry(registry_path)
     tasks = load_calib_tasks(tasks_path, registry)
-    selected = [t for t in tasks if t.split == split]
-    extra: List[str] = ["-e", env]
+    in_split = [t for t in tasks if t.split == split]
     if anchor:
         ids = [str(x) for x in (registry.get("anchor") or [])]
         if not ids:
             raise CalibError("--anchor: the registry's anchor list is empty (filled at step 7)")
-        selected = [t for t in selected if t.task_id in ids] or [t for t in tasks if t.task_id in ids]
-        for tid in ids:
-            extra += ["-i", tid]
-    n_planned = max(1, len(selected)) * trials
+        in_split = [t for t in in_split if t.task_id in ids] or [t for t in tasks if t.task_id in ids]
+    gate = load_validity(validity, results_dir=Path(out_dir))
+    selected, quarantined, unjudged = gate_valid(in_split, gate, tasks_dir=Path(tasks_dir),
+                                                 allow_incomplete=allow_incomplete_validity)
+    no_dir = sorted(t.task_id for t in selected if not (Path(tasks_dir) / t.task_id).is_dir())
+    if no_dir:
+        raise CalibError(f"gate-valid task(s) with no dir under {tasks_dir}: {no_dir[:10]}")
+    if not selected:                                      # an argv with no -i would run every dir (C16)
+        raise CalibError(f"split {split} has no gate-valid task in gate run {gate['run_id']} ({len(in_split)} in the split, "
+                         f"{len(quarantined)} quarantined, {len(unjudged)} with no verdict): nothing to run")
+    extra: List[str] = ["-e", env] + [x for t in selected for x in ("-i", t.task_id)]
+    n_planned = len(selected) * trials
     per_trial_cap = round(float(budget_usd) / n_planned, 6)
     agent_kwargs = dict(base["agent_kwargs"])
     if base["kind"] == "ours":
@@ -738,7 +812,7 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
     run_dir = Path(out_dir) / run_id
     jobs_dir = run_dir / "jobs"
     job_name = f"calib-{CLASS_NAME}-{split}-{cond_name}-{base['name']}"
-    argv = harbor_argv(dataset_dir=Path(splits_dir) / split, agent=base["harbor_agent"], model=model, trials=trials,
+    argv = harbor_argv(dataset_dir=Path(tasks_dir), agent=base["harbor_agent"], model=model, trials=trials,
                        concurrency=concurrency, jobs_dir=jobs_dir, job_name=job_name, agent_kwargs=agent_kwargs, extra=extra)
     argv[0] = harbor_bin
     provenance = {"backend": env, "baseline": base["name"], "baseline_kind": base["kind"], "harbor_agent": base["harbor_agent"],
@@ -749,11 +823,16 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
                   "harbor_version": HARBOR_VERSION, "toolkit_version": toolkit_version(), "toolkit_sha": git_sha()}
     plan = {"run_id": run_id, "argv": argv, "split": split, "condition": cond_name, "requires": list(requires),
             "model": model, "trials": trials, "budget_usd": float(budget_usd), "per_trial_cap_usd": per_trial_cap,
-            "tasks_selected": [t.task_id for t in selected], "anchor": anchor, "baseline": base["name"], "env": env,
+            "tasks_selected": [t.task_id for t in selected], "tasks_quarantined": quarantined, "tasks_no_verdict": unjudged,
+            "validity": {"run_id": gate["run_id"], "path": gate["path"], "complete": gate["complete"]},
+            "anchor": anchor, "baseline": base["name"], "env": env,
             "unseal_test": unseal_test, "dry_run": dry_run, "provenance": provenance}
     if log:
         log(f"plan: {len(selected)} task(s) x {trials} trial(s) in split {split}, condition {cond_name}, baseline {base['name']} "
             f"({base['kind']}), model {model}, per-trial cap ${per_trial_cap:.4f}, run cap ${float(budget_usd):.2f}, backend {env}")
+        log(f"validity: gate run {gate['run_id']}" + ("" if gate["complete"] else " (NOT complete)") + f" · {len(in_split)} task(s) in "
+            f"the split · {len(quarantined)} quarantined {dict(sorted(Counter(quarantined.values()).items()))} · "
+            f"{len(unjudged)} with no verdict, left out")
         if split == "test":
             log("WARNING: touching the sealed test split (--unseal-test); this is the one reported primary number")
         log("argv: " + shlex.join(argv))
@@ -976,11 +1055,14 @@ def build_cache_gb(runner: Callable) -> Optional[float]:
 
 
 def _write_validity(*, run_dir: Path, out_dir: Path, run_id: str, env: str, prebuilt: bool, images: Dict[str, Dict],
-                    results: Sequence[ValidityResult], reused: Sequence[str], complete: bool) -> Dict:
+                    results: Sequence[ValidityResult], reused: Sequence[str], complete: bool,
+                    keys: Optional[Dict[str, str]] = None) -> Dict:
     """validity.json + report.md of a gate run. Written after every batch (`complete` false until
-    the last), so a stopped run leaves the verdicts it reached."""
+    the last), so a stopped run leaves the verdicts it reached. `keys` is each judged task's
+    content key (`task_key`): a later run uses a verdict only for the content it was reached on."""
     doc = {"run_id": run_id, "generated": dt.datetime.now(dt.timezone.utc).isoformat(), "mode": "harbor", "backend": env,
            "prebuilt": prebuilt, "complete": complete, "images": images, "reused": sorted(reused),
+           "keys": {r.task_id: keys[r.task_id] for r in results if r.task_id in (keys or {})},
            "results": [r.to_record() for r in results], "valid": [r.task_id for r in results if r.valid],
            "quarantined": [{"task_id": r.task_id, "eval_id": r.eval_id, "reason": r.reason} for r in results if not r.valid]}
     (run_dir / "validity.json").write_text(json.dumps(doc, indent=1, default=str))
@@ -1096,7 +1178,7 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
             if r.task_id in reused:
                 r.details["reused_from"] = reused[r.task_id].get("run_id")
         return results, _write_validity(run_dir=run_dir, out_dir=Path(out_dir), run_id=run_id, env=env, prebuilt=prebuilt,
-                                        images=images, results=results, reused=list(reused), complete=complete)
+                                        images=images, results=results, reused=list(reused), complete=complete, keys=keys)
 
     for b, chunk in enumerate(chunks, 1):
         if env == "docker" and (len(chunks) > 1 or prebuilt):
@@ -1211,7 +1293,7 @@ def run_rejudge(run_dir: Path, *, tasks_path: Path = TASKS_JSONL, out_dir: Optio
     doc = _write_validity(run_dir=run_dir, out_dir=Path(out_dir) if out_dir else run_dir.parent,
                           run_id=str(prior.get("run_id") or run_dir.name), env=str(prior.get("backend") or "docker"),
                           prebuilt=bool(prior.get("prebuilt")), images=prior.get("images") or {}, results=results,
-                          reused=prior.get("reused") or [], complete=True)
+                          reused=prior.get("reused") or [], complete=True, keys=prior.get("keys") or {})
     if log:
         log(f"re-judged {len(results)} task(s): valid {len(doc['valid'])} · quarantined {len(doc['quarantined'])}")
     return {"run_id": doc["run_id"], "run_dir": str(run_dir), "valid": doc["valid"], "quarantined": doc["quarantined"]}
@@ -1736,6 +1818,10 @@ def _run_main(argv: List[str]) -> int:
     ap.add_argument("--ablation", default=None, choices=ABLATIONS)
     ap.add_argument("--anchor", action="store_true", help="only the registry's anchor tasks (monthly drift check)")
     ap.add_argument("--unseal-test", action="store_true", dest="unseal_test")
+    ap.add_argument("--validity", default="latest", metavar="latest|RUN_DIR",
+                    help="the gate run whose valid tasks are run (default: the one latest-calib-validate.json names)")
+    ap.add_argument("--allow-incomplete-validity", action="store_true", dest="allow_incomplete_validity",
+                    help="run on what is valid so far: accept an unfinished gate run and leave out tasks with no verdict")
     ap.add_argument("--baseline", default="ours", help="entry of evals/calib/baselines.yaml")
     ap.add_argument("--allow-disabled", action="store_true", dest="allow_disabled")
     ap.add_argument("--env", default="docker", choices=ENVS, help="Harbor environment backend (-e)")
@@ -1747,7 +1833,8 @@ def _run_main(argv: List[str]) -> int:
     run_calib(split=args.split, model=args.model, trials=args.trials, budget_usd=args.budget_usd, condition=args.condition,
               concurrency=args.concurrency, ablation=args.ablation, anchor=args.anchor, unseal_test=args.unseal_test,
               out_dir=Path(args.out), dry_run=args.dry_run, harbor_bin=args.harbor_bin, env=args.env,
-              baseline=args.baseline, allow_disabled=args.allow_disabled)
+              baseline=args.baseline, allow_disabled=args.allow_disabled, validity=args.validity,
+              allow_incomplete_validity=args.allow_incomplete_validity)
     return 0
 
 
