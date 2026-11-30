@@ -397,12 +397,17 @@ def test_run_calib_runs_a_fake_harbor_and_writes_the_run_dir(tmp_path: Path):
 # ----------------------------------------------------------------- validity gate
 
 def test_run_validate_dry_run_prints_two_argvs_and_writes_nothing(tmp_path: Path, capsys):
-    r = R.run_validate(out_dir=tmp_path / "res", dry_run=True, tasks_dir=Path("/t/tasks"))
+    tasks_dir = _task_dirs(tmp_path, 2)
+    r = R.run_validate(out_dir=tmp_path / "res", dry_run=True, tasks_dir=tasks_dir, tasks_path=_tasks_jsonl(tmp_path, 2))
     out = capsys.readouterr().out
-    assert "argv[nop]: harbor run -p /t/tasks -a nop" in out and "argv[oracle]: harbor run -p /t/tasks -a oracle" in out
+    assert f"argv[nop]: harbor run -p {tasks_dir} -a nop" in out and f"argv[oracle]: harbor run -p {tasks_dir} -a oracle" in out
     assert r["dry_run"] and set(r["argv"]) == {"nop", "oracle"} and not (tmp_path / "res").exists()
+    assert all(a[-4:] == ["-i", "P4-t0", "-i", "P4-t1"] for a in r["argv"].values())    # a pasted argv names its tasks
+    # no task dir: nothing to gate, so no argv at all (an argv with no -i would run the whole directory)
+    r = R.run_validate(out_dir=tmp_path / "res", dry_run=True, tasks_dir=Path("/t/tasks"), tasks_path=_tasks_jsonl(tmp_path, 2))
+    assert r["argv"] == {} and "argv[" not in capsys.readouterr().out
     assert cli(["calib-validate", "--dry-run", "--out", str(tmp_path / "res2")]) == 0
-    assert "argv[oracle]" in capsys.readouterr().out and not (tmp_path / "res2").exists()
+    assert "dry run" in capsys.readouterr().out and not (tmp_path / "res2").exists()
     with pytest.raises(R.CalibError):
         R.run_validate(out_dir=tmp_path, mode="local", dry_run=True)
 
@@ -438,12 +443,13 @@ def test_run_validate_batches_tasks_and_clears_the_build_cache_before_each_batch
 
     harbor = go("res", batch=2)
     prunes = [i for i, c in enumerate(calls) if c == R.PRUNE_BUILD_CACHE]
-    assert len(harbor) == 6 and len(prunes) == 3                       # 3 batches x (nop, oracle), one prune each
+    # 3 batches x (nop, oracle); the cache size cannot be read from this runner, so each batch clears
+    assert len(harbor) == 6 and len(prunes) == 3
     assert [c[c.index("-a") + 1] for c in harbor] == ["nop", "oracle"] * 3
     first = harbor[0]
     assert [first[i + 1] for i, x in enumerate(first) if x == "-i"] == ["P4-t0", "P4-t1"]   # the task dirs
     assert all(calls[i + 1][calls[i + 1].index("-a") + 1] == "nop" for i in prunes)      # before each batch
-    assert prunes[0] == 0                                               # the first batch too
+    assert all(calls[i - 1][:3] == ["docker", "system", "df"] for i in prunes) and prunes[0] == 1   # the first batch too
     assert len({c[c.index("--job-name") + 1] for c in harbor}) == 6
     assert len(go("res2", batch=2, env="modal")) == 6 and R.PRUNE_BUILD_CACHE not in calls   # no local cache
     harbor = go("res3")                                                  # unbatched: one job per leg
@@ -1003,3 +1009,219 @@ def test_unscored_verifier_mark_is_a_harness_reason_not_a_task_verdict():
     assert R.harness_problems([r]) == [r]
     from evals import calib
     assert "verifier_timeout" in calib.EXCLUSION_REASONS
+
+
+# ----------------------------------------------------------------- evidence, reuse, re-judge
+
+@pytest.fixture(autouse=True)
+def _distinct_run_ids(monkeypatch):
+    """Run ids have one-second resolution; tests start several runs within a second."""
+    import itertools
+    n = itertools.count(1)
+    real = R.make_run_id
+    monkeypatch.setattr(R, "make_run_id", lambda *a, **k: f"{real(*a, **k)}-{next(n):03d}")
+
+
+def _gate_fixture(tmp_path: Path, ids=("P4-t0", "P4-t1", "P4-t2", "P4-neg-n0")):
+    """Task dirs + tasks.jsonl for the gate tests: three positives and one negative."""
+    d = tmp_path / "tasks"
+    rows = []
+    for tid in ids:
+        (d / tid / "environment").mkdir(parents=True)
+        (d / tid / "task.toml").write_text("[environment]\nbuild_timeout_sec = 60\n")
+        (d / tid / "environment" / "Dockerfile").write_text(f"FROM python:3.12-slim\nRUN echo {tid}\n")
+        rows.append({"task_id": tid, "eval_id": EVAL_ID, "repo": "r", "repo_url": "u", "commit": "c", "property": "P4",
+                     "description": "", "file": "f", "find": "", "replace": "", "hidden_test": "", "suite_test": "",
+                     "container_test": [], "pythonpath": [], "agent": "a", "canary": "x", "is_negative": "neg" in tid})
+    jl = tmp_path / "tasks.jsonl"
+    jl.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return d, jl
+
+
+def _harbor027(outcome, *, cache="1.5GB", stop_at=None):
+    """A fake runner whose `harbor run` writes what Harbor 0.27 writes (shape from a real job dir):
+    <job>/result.json with stats only, <job>/<trial>/result.json per task named
+    `security-agents/<id>`, and the verifier's nested reward-details.json. `outcome(task, leg)` ->
+    (hidden rc, suite rc, reasoning prefix). `stop_at` = a job name at which the run is killed."""
+    import subprocess as sp
+    calls: List = []
+
+    def fake(argv, **kw):
+        calls.append(list(argv))
+        if argv[:3] == ["docker", "system", "df"]:
+            return sp.CompletedProcess(argv, 0, json.dumps({"Type": "Images", "Size": "7GB"}) + "\n"
+                                       + json.dumps({"Type": "Build Cache", "Size": cache}) + "\n", "")
+        if argv[1:2] == ["run"] and "--job-name" in argv:
+            leg, name = argv[argv.index("-a") + 1], argv[argv.index("--job-name") + 1]
+            if name == stop_at:
+                raise KeyboardInterrupt
+            job = Path(argv[argv.index("-o") + 1]) / name
+            job.mkdir(parents=True)
+            (job / "result.json").write_text(json.dumps({"stats": {"n_trials": 1}}))
+            for tid in [argv[i + 1] for i, x in enumerate(argv) if x == "-i"]:
+                h, su, pre = outcome(tid, leg)
+                trial = f"{tid}__AbC1234"
+                (job / trial / "verifier").mkdir(parents=True)
+                (job / trial / "result.json").write_text(json.dumps({
+                    "task_name": f"security-agents/{tid}", "trial_name": trial, "exception_info": None,
+                    "verifier_result": {"rewards": {"fix": 0.0, "fp": 1.0, "reward": 0.0}},
+                    "started_at": "2026-11-29T05:00:50Z", "finished_at": "2026-11-29T05:06:28Z"}))
+                hidden = ({"name": "hidden_test_passes", "value": 1.0, "reasoning": "not-applicable"} if "neg" in tid else
+                          {"name": "hidden_test_passes", "value": 1.0 if h == 0 else 0.0, "reasoning": f"{pre}rc={h}"})
+                suite = {"name": "suite_passes", "value": 1.0 if su == 0 else 0.0, "reasoning": f"rc={su}"}
+                (job / trial / "verifier" / "reward-details.json").write_text(json.dumps(
+                    {"fix": {"kind": "group", "components": [{"name": "fix", "detail": {"criteria": [hidden, suite]}}]}}))
+        return sp.CompletedProcess(argv, 0, "", "")
+    return fake, calls
+
+
+def _good(tid, leg):
+    return (1 if leg == "nop" else 0, 0, "")
+
+
+def _named(calls):
+    return [(c[c.index("-a") + 1], [c[i + 1] for i, x in enumerate(c) if x == "-i"]) for c in calls if "--job-name" in c]
+
+
+def test_negatives_run_one_leg_and_are_judged_on_it(tmp_path: Path):
+    """A negative's solve.sh changes nothing, so its oracle leg repeated its nop leg (22 trials)."""
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    fake, calls = _harbor027(_good)
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    assert _named(calls) == [("nop", ["P4-neg-n0", "P4-t0", "P4-t1", "P4-t2"]), ("oracle", ["P4-t0", "P4-t1", "P4-t2"])]
+    assert sorted(res["valid"]) == ["P4-neg-n0", "P4-t0", "P4-t1", "P4-t2"]
+    # only negatives in a batch: no oracle job at all
+    fake, calls = _harbor027(_good)
+    R.run_validate(out_dir=tmp_path / "res2", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake, only=["P4-neg-n0"])
+    assert _named(calls) == [("nop", ["P4-neg-n0"])]
+    # a negative with no record at all is still not valid
+    (r,) = R.validity_from_records([], [], [_task("P4-neg-x", negative=True)])
+    assert not r.valid and r.reason == "no_nop_result"
+
+
+def test_gate_reuses_clean_evidence_for_unchanged_tasks(tmp_path: Path):
+    """Every rerun after a fix repeated every build and both legs of every task (45 min for five
+    tasks, hours for all). Evidence is kept per task content; a rerun costs what changed."""
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    stopped = lambda tid, leg: (-9, 0, "unscored:verifier_timeout ") if tid == "P4-t2" else _good(tid, leg)
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, batch=2)
+    fake, calls = _harbor027(stopped)
+    first = R.run_validate(runner=fake, **kw)
+    rows = [json.loads(l) for l in (tmp_path / "res" / R.EVIDENCE_FILE).read_text().splitlines()]
+    assert {r["task_id"]: r["reusable"] for r in rows} == {"P4-neg-n0": True, "P4-t0": True, "P4-t1": True, "P4-t2": False}
+    assert next(r for r in rows if r["task_id"] == "P4-neg-n0")["oracle"] is None
+    # run 2: only the task without clean evidence runs; the verdicts are recomputed from stored records
+    fake, calls = _harbor027(_good)
+    second = R.run_validate(runner=fake, **kw)
+    assert _named(calls) == [("nop", ["P4-t2"]), ("oracle", ["P4-t2"])]
+    doc = json.loads((Path(second["run_dir"]) / "validity.json").read_text())
+    assert doc["complete"] and doc["reused"] == ["P4-neg-n0", "P4-t0", "P4-t1"] and len(doc["valid"]) == 4
+    assert {r["details"].get("reused_from") for r in doc["results"]} == {first["run_id"], None}
+    # run 3: nothing changed, so nothing is built or run, and the run still reports every task
+    fake, calls = _harbor027(_good)
+    third = R.run_validate(runner=fake, **kw)
+    assert calls == [] and len(third["valid"]) == 4 and (Path(third["run_dir"]) / "validity.json").is_file()
+    # any change to a task dir is a new key: that task runs again
+    (tasks_dir / "P4-t0" / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nRUN echo changed\n")
+    fake, calls = _harbor027(_good)
+    R.run_validate(runner=fake, **kw)
+    assert _named(calls) == [("nop", ["P4-t0"]), ("oracle", ["P4-t0"])]
+    fake, calls = _harbor027(_good)
+    R.run_validate(runner=fake, reuse=False, **kw)
+    assert sorted(t for _, ids in _named(calls) for t in ids if _ == "nop") == ["P4-neg-n0", "P4-t0", "P4-t1", "P4-t2"]
+
+
+def test_a_stopped_gate_run_keeps_the_batches_it_finished(tmp_path: Path):
+    """validity.json was written once, at the end: a run stopped after hours left no verdict."""
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, batch=2)
+    fake, calls = _harbor027(_good, stop_at=f"calib-{R.CLASS_NAME}-validate-nop-b02")
+    with pytest.raises(KeyboardInterrupt):
+        R.run_validate(runner=fake, **kw)
+    (run_dir,) = [d for d in (tmp_path / "res").iterdir() if d.is_dir()]
+    doc = json.loads((run_dir / "validity.json").read_text())
+    assert doc["complete"] is False and sorted(doc["valid"]) == ["P4-neg-n0", "P4-t0"]      # batch 1 only
+    fake, calls = _harbor027(_good)
+    res = R.run_validate(runner=fake, **kw)
+    assert _named(calls) == [("nop", ["P4-t1", "P4-t2"]), ("oracle", ["P4-t1", "P4-t2"])] and len(res["valid"]) == 4
+    # a line cut off mid-write is skipped, never fatal
+    with (tmp_path / "res" / R.EVIDENCE_FILE).open("a") as fh:
+        fh.write('{"task_id": "P4-t0", "key"')
+    assert len(R.load_evidence(tmp_path / "res" / R.EVIDENCE_FILE)) == 4
+
+
+def test_rejudge_recomputes_verdicts_from_saved_jobs(tmp_path: Path, capsys):
+    """A change to the judging rules needed a full rerun; the saved job dirs hold every fact the rules read."""
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    fake, calls = _harbor027(_good)
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    run_dir = Path(res["run_dir"])
+    (details,) = run_dir.glob("jobs/*-oracle/P4-t1__AbC1234/verifier/reward-details.json")
+    details.write_text(details.read_text().replace('"value": 1.0, "reasoning": "rc=0"', '"value": 0.0, "reasoning": "rc=1"', 1))
+    out = R.run_rejudge(run_dir, tasks_path=jl, log=None)
+    assert "P4-t1" not in out["valid"] and len(out["valid"]) == 3
+    doc = json.loads((run_dir / "validity.json").read_text())
+    assert next(r for r in doc["results"] if r["task_id"] == "P4-t1")["reason"] == "reference_fails" and doc["complete"]
+    with pytest.raises(R.CalibError, match="nothing to re-judge"):
+        R.run_rejudge(tmp_path / "empty", tasks_path=jl, log=None)
+
+
+def test_build_cache_is_cleared_only_above_the_limit(tmp_path: Path):
+    """Cleared before every batch, no two image builds shared a layer or a download."""
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    for size, cleared in (("1.5GB", 0), ("900MB", 0), ("12.4GB", 2)):
+        fake, calls = _harbor027(_good, cache=size)
+        R.run_validate(out_dir=tmp_path / size, tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake, batch=2)
+        assert sum(c == R.PRUNE_BUILD_CACHE for c in calls) == cleared, size
+    assert R.build_cache_gb(lambda a, **k: None) is None and R._size_gb("512kB") == pytest.approx(0.000512)
+
+
+def test_task_key_changes_with_any_file_and_ignores_bytecode(tmp_path: Path):
+    d = tmp_path / "t"
+    (d / "tests").mkdir(parents=True)
+    (d / "task.toml").write_text("a")
+    (d / "tests" / "verify.py").write_text("x = 1\n")
+    k = R.task_key(d)
+    (d / "tests" / "__pycache__").mkdir()
+    (d / "tests" / "__pycache__" / "verify.cpython-312.pyc").write_bytes(b"\0")
+    assert R.task_key(d) == k and len(k) == 64
+    (d / "tests" / "verify.py").write_text("x = 2\n")
+    assert R.task_key(d) != k
+    (d / "tests" / "verify.py").write_text("x = 1\n")
+    (d / "tests" / "verify.py").rename(d / "tests" / "verify2.py")
+    assert R.task_key(d) != k
+
+
+def test_local_builds_use_a_uv_cache_and_keep_their_logs(tmp_path: Path):
+    """Each image downloaded every wheel again (UV_NO_CACHE=1), and a build's output was dropped."""
+    import subprocess as sp
+    text = ("FROM python:3.9-slim@sha256:abc\nENV PYTHONUNBUFFERED=1 UV_LINK_MODE=copy UV_NO_CACHE=1\n"
+            "RUN apt-get update && apt-get install -y git\nRUN pip install --no-cache-dir uv\n"
+            "# The project at its pinned commit (network at BUILD time only; the task runs with none).\n"
+            "RUN git init -q /app\nWORKDIR /app\nRUN uv pip install --system -e .\nRUN pip install uvicorn\n")
+    fast = R.cached_dockerfile(text)
+    assert "UV_NO_CACHE" not in fast and "UV_LINK_MODE=copy" in fast
+    mounted = [ln for ln in fast.splitlines() if "--mount=type=cache" in ln]
+    assert len(mounted) == 2 and all(",target=/root/.cache/uv " in ln for ln in mounted)      # the two uv lines only
+    assert "RUN pip install uvicorn" in fast and "RUN git init -q /app" in fast
+    other = R.cached_dockerfile(text.replace("install -y git", "install -y git libpq-dev"))
+    ident = lambda t: re.search(r"id=(calib-uv-[0-9a-f]{12})", t).group(1)
+    assert ident(other) != ident(fast)                                    # other system packages: another cache
+    assert ident(R.cached_dockerfile(text.replace("-e .", "-e '.[test]'"))) == ident(fast)
+    task = tmp_path / "P4-t0"
+    (task / "environment").mkdir(parents=True)
+    (task / "task.toml").write_text("[environment]\nbuild_timeout_sec = 60\n")
+    (task / "environment" / "Dockerfile").write_text(text)
+    seen = []
+    ok, err, secs = R._docker_build(task, "tag:x", lambda a, **k: seen.append(a) or sp.CompletedProcess(a, 0, "#5 DONE 1.0s\n", ""),
+                                    log_dir=tmp_path / "builds")
+    assert ok and seen[0][seen[0].index("-f") + 1] == str(tmp_path / "builds" / "P4-t0.Dockerfile")
+    assert (tmp_path / "builds" / "P4-t0.Dockerfile").read_text() == fast
+    assert (tmp_path / "builds" / "P4-t0.log").read_text() == "#5 DONE 1.0s\n"
+    assert (task / "environment" / "Dockerfile").read_text() == text       # the tracked file is untouched
+
+
+def test_verifier_does_not_wait_for_the_network():
+    """Real runs: ~90 s of every verifier run was LiteLLM retrying a download with no network."""
+    sh = (REPO / "evals" / "calib" / "verifier_assets" / "test.sh").read_text()
+    assert sh.index("export LITELLM_LOCAL_MODEL_COST_MAP=True") < sh.index("exec /opt/rewardkit/bin/rewardkit")

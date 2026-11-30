@@ -801,7 +801,8 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
     """The rc rules of CONTRACTS.md on the two gate jobs. nop run (positives): `hidden_test_passes`
     score 0 with rc == 1 (tests failed, not a collection error) and `suite_passes` 1; oracle run:
     both 1, where a fix test that passes with no test run is `no_test_ran`; negatives:
-    `suite_passes` 1 in both runs. Reasons are categorical (evals.calib.EXCLUSION_REASONS)."""
+    `suite_passes` 1 in the nop run (an oracle record, when one exists, is judged too). Reasons
+    are categorical (evals.calib.EXCLUSION_REASONS)."""
     nop_by = {r["task_id"]: r for r in nop}
     ora_by = {r["task_id"]: r for r in oracle}
     out = []
@@ -811,7 +812,7 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
         reasons: List[str] = []
         if n is None:
             reasons.append("no_nop_result")
-        if o is None:
+        if o is None and not t.is_negative:             # a negative's reference leg changes nothing: nop only
             reasons.append("no_oracle_result")
         noop_fix = ref_fix = None
         if n is not None:
@@ -889,20 +890,118 @@ def _batches(ids: Sequence[str], size: int) -> List[List[str]]:
     return [list(ids[i:i + size]) for i in range(0, len(ids), size)]
 
 
+#: Evidence the gate keeps per task: the parsed records of its legs, appended after every batch.
+#: A later run reuses it for a task whose content (task_key) is unchanged, so a rerun costs what
+#: changed and a stopped run keeps what it finished.
+EVIDENCE_FILE = "evidence.jsonl"
+
+#: The build cache is cleared only above this size. Cleared before every batch, no two builds
+#: shared a layer or a download; never cleared, it reached 20 GB of the 40 GB VM disk and later
+#: builds failed.
+BUILD_CACHE_LIMIT_GB = 10.0
+
+
+def task_key(task_dir: Path) -> str:
+    """sha256 over a task dir's files (sorted relative path, size, bytes; bytecode ignored): any
+    change to the Dockerfile, a patch, a verifier file or task.toml is a new key."""
+    root, h = Path(task_dir), hashlib.sha256()
+    for f in sorted(x for x in root.rglob("*") if x.is_file()):
+        if "__pycache__" in f.parts or f.suffix == ".pyc":
+            continue
+        data = f.read_bytes()
+        h.update(f"{f.relative_to(root).as_posix()}\0{len(data)}\0".encode())
+        h.update(data)
+    return h.hexdigest()
+
+
+def evidence_reusable(*, is_negative: bool, nop: Optional[Dict], oracle: Optional[Dict], image: Optional[Dict]) -> bool:
+    """Clean evidence only: the image built, every leg the task needs has a record, and no record
+    carries a run error or an unscored criterion. Anything else is rerun, never trusted."""
+    if image is not None and not image.get("ok", True):
+        return False
+    need = [nop] if is_negative else [nop, oracle]
+    return all(r is not None and not r.get("error") and not r.get("unscored") for r in need)
+
+
+def load_evidence(path: Path) -> Dict[Tuple[str, str], Dict]:
+    """(task_id, key) -> the newest reusable evidence line of `path` ({} when absent). A line that
+    does not parse is skipped: a run stopped mid-write must not block the next one."""
+    out: Dict[Tuple[str, str], Dict] = {}
+    if not Path(path).is_file():
+        return out
+    for line in Path(path).read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("reusable") and row.get("task_id") and row.get("key"):
+            out[(row["task_id"], row["key"])] = row
+    return out
+
+
+_SIZE_UNITS = {"B": 1e-9, "KB": 1e-6, "MB": 1e-3, "GB": 1.0, "TB": 1e3}
+
+
+def _size_gb(text: str) -> Optional[float]:
+    m = re.fullmatch(r"\s*([\d.]+)\s*([kKMGT]?B)\s*", str(text or ""))
+    return float(m.group(1)) * _SIZE_UNITS[m.group(2).upper()] if m else None
+
+
+def build_cache_gb(runner: Callable) -> Optional[float]:
+    """Size of the docker build cache from `docker system df`, None when it cannot be read."""
+    try:
+        r = runner(["docker", "system", "df", "--format", "{{json .}}"], capture_output=True, text=True, check=False)
+        for line in str(getattr(r, "stdout", "") or "").splitlines():
+            row = json.loads(line)
+            if row.get("Type") == "Build Cache":
+                return _size_gb(row.get("Size"))
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return None
+
+
+def _write_validity(*, run_dir: Path, out_dir: Path, run_id: str, env: str, prebuilt: bool, images: Dict[str, Dict],
+                    results: Sequence[ValidityResult], reused: Sequence[str], complete: bool) -> Dict:
+    """validity.json + report.md of a gate run. Written after every batch (`complete` false until
+    the last), so a stopped run leaves the verdicts it reached."""
+    doc = {"run_id": run_id, "generated": dt.datetime.now(dt.timezone.utc).isoformat(), "mode": "harbor", "backend": env,
+           "prebuilt": prebuilt, "complete": complete, "images": images, "reused": sorted(reused),
+           "results": [r.to_record() for r in results], "valid": [r.task_id for r in results if r.valid],
+           "quarantined": [{"task_id": r.task_id, "eval_id": r.eval_id, "reason": r.reason} for r in results if not r.valid]}
+    (run_dir / "validity.json").write_text(json.dumps(doc, indent=1, default=str))
+    lines = [f"# Calibration validity gate · run `{run_id}`" + ("" if complete else " (in progress)"), "",
+             f"tasks: {len(results)} · valid: {len(doc['valid'])} · quarantined: {len(doc['quarantined'])}"
+             f" · reused: {len(doc['reused'])}", "",
+             "| task | valid | noop hidden | noop rc | noop suite rc | reference hidden | reference rc | reason |",
+             "|---|---|---|---|---|---|---|---|"]
+    for r in results:
+        d = r.details
+        lines.append(f"| {r.task_id} | {'yes' if r.valid else 'NO'} | {r.noop_fix} | {d.get('noop_rc')} | {d.get('noop_suite_rc')} | "
+                     f"{r.reference_fix} | {d.get('reference_rc')} | {r.reason or '-'} |")
+    (run_dir / "report.md").write_text("\n".join(lines) + "\n")
+    if complete:
+        (Path(out_dir) / "latest-calib-validate.json").write_text(json.dumps({"run_id": run_id, "path": _rel(run_dir)}, indent=1))
+    return doc
+
+
 def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: bool = False, env: str = "docker",
                  harbor_bin: str = "harbor", concurrency: int = 4, tasks_dir: Path = TASKS_DIR,
                  tasks_path: Path = TASKS_JSONL, batch: int = 0, log: Optional[Callable] = print,
                  runner: Callable = subprocess.run, prebuilt: bool = False, build_jobs: int = 4,
-                 only: Optional[Sequence[str]] = None) -> Dict:
-    """The validity gate as two Harbor jobs over tasks/: `-a nop` and `-a oracle`, then the rc
-    rules of `validity_from_records`. `mode` is recorded; only Harbor ("container") exists.
-    With `batch` N > 0 the tasks run N at a time (`-i <task>` per task, both legs per batch) and,
-    on the docker backend, the build cache is cleared before each batch (PRUNE_BUILD_CACHE).
+                 only: Optional[Sequence[str]] = None, reuse: bool = True) -> Dict:
+    """The validity gate as Harbor jobs over tasks/: `-a nop` for every task and `-a oracle` for
+    the positives (a negative's reference leg changes nothing, so it would repeat the nop leg),
+    then the rc rules of `validity_from_records`. `mode` is recorded; only Harbor ("container")
+    exists. With `batch` N > 0 the tasks run N at a time (`-i <task>` per task).
 
     `prebuilt` (docker): each batch's images are built once, `build_jobs` at a time, and both legs
     run on copies of the task dirs (under the run dir) whose task.toml names the image; then the
     images are removed. Without it Harbor builds every image four times per task (environment and
-    verifier, per leg). A failed build is recorded as `image_build_failed` and its task not run."""
+    verifier, per leg). A failed build is recorded as `image_build_failed` and its task not run.
+
+    `reuse`: a task whose content key (`task_key`) has clean evidence in `<out_dir>/evidence.jsonl`
+    is neither built nor run; its verdict is recomputed from the stored records. Evidence is
+    appended and validity.json rewritten after every batch."""
     if mode != "container":
         raise CalibError(f"calib-validate runs through Harbor only (mode container), got {mode!r}")
     if env not in ENVS:
@@ -920,32 +1019,40 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
         tasks = [t for t in tasks if t.task_id in set(only)]
     if not tasks and not dry_run:
         raise CalibError(f"no tasks at {tasks_path}: the gate would judge nothing (run calib-build first)")
-    # batches name the task dirs Harbor will run (task.toml present), so they cannot disagree with -p
     # tasks.jsonl is the task list: a dir with no record (a stopped build's leftover) is never built,
     # run or judged, and every job names its tasks with -i
     on_disk = {d.name for d in Path(tasks_dir).iterdir() if (d / "task.toml").is_file()} if Path(tasks_dir).is_dir() else set()
     ids = sorted(t.task_id for t in tasks if t.task_id in on_disk)     # no dirs on disk: nothing, never all
-    if log and on_disk - {t.task_id for t in tasks} - set(ids):
+    if log and only is None and on_disk - {t.task_id for t in tasks}:
         extra = sorted(on_disk - {t.task_id for t in tasks})
-        if only is None:
-            log(f"ignored {len(extra)} task dir(s) with no tasks.jsonl record: {extra[:10]}")
+        log(f"ignored {len(extra)} task dir(s) with no tasks.jsonl record: {extra[:10]}")
     no_dir = sorted(t.task_id for t in tasks if t.task_id not in on_disk)
     if not ids and not dry_run:                           # empty is never "everything" (C16)
         raise CalibError(f"no tasks.jsonl record has a task dir in {tasks_dir}: the gate would judge nothing")
-    chunks = _batches(ids, batch)
-    plan: List[Tuple[str, str, List[str]]] = []          # (leg, job_name, argv)
-    for b, ids in enumerate(chunks, 1):
+    negative = {t.task_id: bool(t.is_negative) for t in tasks}
+    keys = {tid: task_key(Path(tasks_dir) / tid) for tid in ids}
+    evidence_path = Path(out_dir) / EVIDENCE_FILE
+    stored = load_evidence(evidence_path) if reuse else {}
+    reused = {tid: stored[(tid, keys[tid])] for tid in ids if (tid, keys[tid]) in stored}
+    to_run = [tid for tid in ids if tid not in reused]
+    if log and reused:
+        log(f"reusing evidence for {len(reused)} unchanged task(s); running {len(to_run)}")
+    chunks = _batches(to_run, batch) if to_run else []    # nothing to run is no job, never a job with no -i
+    plan: List[Tuple[int, str, str, List[str]]] = []      # (batch, leg, job_name, task ids)
+    argvs: Dict[str, List[str]] = {}
+    for b, chunk in enumerate(chunks, 1):
         for leg in ("nop", "oracle"):
+            leg_ids = chunk if leg == "nop" else [i for i in chunk if not negative[i]]
+            if not leg_ids:
+                continue
             job = f"calib-{CLASS_NAME}-validate-{leg}" + (f"-b{b:02d}" if len(chunks) > 1 else "")
-            extra = ["-e", env] + [x for i in ids for x in ("-i", i)]
-            a = harbor_argv(dataset_dir=Path(tasks_dir), agent=leg, model=None, trials=1, concurrency=concurrency,
-                            jobs_dir=jobs_dir, job_name=job, agent_kwargs={}, extra=extra)
-            a[0] = harbor_bin
-            plan.append((leg, job, a))
+            plan.append((b, leg, job, leg_ids))
+            argvs[leg if len(chunks) == 1 else f"{leg}:{job}"] = _leg_argv(leg, job, leg_ids, Path(tasks_dir), env=env,
+                                                                         harbor_bin=harbor_bin, concurrency=concurrency,
+                                                                         jobs_dir=jobs_dir)
             if log:
-                log(f"argv[{leg}]" + (f" batch {b}/{len(chunks)}" if len(chunks) > 1 else "") + ": " + shlex.join(a))
-    prune = env == "docker" and (len(chunks) > 1 or prebuilt)
-    argvs = {leg: a for leg, _, a in plan} if len(chunks) == 1 else {f"{leg}:{job}": a for leg, job, a in plan}
+                log(f"argv[{leg}]" + (f" batch {b}/{len(chunks)}" if len(chunks) > 1 else "") + ": "
+                    + shlex.join(argvs[leg if len(chunks) == 1 else f"{leg}:{job}"]))
     if dry_run:
         if log:
             log("dry run: nothing written, nothing started")
@@ -954,21 +1061,46 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     recs: Dict[str, List[Dict]] = {"nop": [], "oracle": []}
     build_failed: Dict[str, str] = {}
     images: Dict[str, Dict] = {}
+    for tid, row in reused.items():
+        recs["nop"].append(row["nop"])
+        if row.get("oracle"):
+            recs["oracle"].append(row["oracle"])
+        if row.get("image"):
+            images[tid] = {**row["image"], "reused_from": row.get("run_id")}
+    done: List[str] = sorted(reused)
+
+    def judge(complete: bool) -> Tuple[List[ValidityResult], Dict]:
+        judged = tasks if complete else [t for t in tasks if t.task_id in set(done) | set(no_dir)]
+        results = validity_from_records(recs["nop"], recs["oracle"], judged)
+        for r in results:
+            if r.task_id in no_dir:                       # recorded but never run: not a run failure
+                r.valid, r.reason, r.noop_fix, r.reference_fix = False, "no_task_dir", None, None
+            if r.task_id in build_failed:                 # an image that did not build is not a task verdict
+                r.valid, r.reason = False, "image_build_failed"
+                r.details["build_error"] = build_failed[r.task_id][-2000:]
+            if r.task_id in reused:
+                r.details["reused_from"] = reused[r.task_id].get("run_id")
+        return results, _write_validity(run_dir=run_dir, out_dir=Path(out_dir), run_id=run_id, env=env, prebuilt=prebuilt,
+                                        images=images, results=results, reused=list(reused), complete=complete)
+
     for b, chunk in enumerate(chunks, 1):
-        legs = [(leg, job, a) for leg, job, a in plan if job.endswith(f"-b{b:02d}") or len(chunks) == 1]
-        if prune:                                         # before each batch, the first included: a
-            runner(PRUNE_BUILD_CACHE, check=False, capture_output=True)   # full disk fails the first build too
+        if env == "docker" and (len(chunks) > 1 or prebuilt):
+            size = build_cache_gb(runner)                 # unreadable: clear, as before
+            if size is None or size > BUILD_CACHE_LIMIT_GB:
+                runner(PRUNE_BUILD_CACHE, check=False, capture_output=True)
         tags: Dict[str, str] = {}
+        built = list(chunk)
+        dataset = Path(tasks_dir)
         if prebuilt:
-            copy_root = run_dir / "tasks"
+            dataset = run_dir / "tasks"
             for tid in chunk:
-                src, dst = Path(tasks_dir) / tid, copy_root / tid
+                src, dst = Path(tasks_dir) / tid, dataset / tid
                 shutil.copytree(src, dst, dirs_exist_ok=True)
                 tags[tid] = image_tag(src)
                 (dst / "task.toml").write_text(with_docker_image((src / "task.toml").read_text(), tags[tid]))
 
-            def build(tid: str) -> Tuple[str, bool, str, int]:
-                return (tid, *_docker_build(Path(tasks_dir) / tid, tags[tid], runner))
+            def build(tid: str, _tags: Dict[str, str] = tags) -> Tuple[str, bool, str, int]:
+                return (tid, *_docker_build(Path(tasks_dir) / tid, _tags[tid], runner, log_dir=run_dir / "builds"))
 
             with ThreadPoolExecutor(max_workers=max(1, build_jobs)) as pool:
                 for tid, ok, err, secs in pool.map(build, chunk):
@@ -978,50 +1110,76 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
                     if log:
                         log(f"image {tid}: {'built' if ok else 'BUILD FAILED'} ({secs}s)")
             built = [t for t in chunk if t not in build_failed]
-        for leg, job, a in legs:
-            if prebuilt:
-                if not built:
-                    continue
-                keep, i = [], 0
-                while i < len(a):                         # the copies hold failed builds too: name
-                    if a[i] == "-i":                      # exactly the tasks whose image built
-                        i += 2
-                        continue
-                    keep.append(a[i])
-                    i += 1
-                keep[keep.index("-p") + 1] = str(copy_root)
-                a = keep + [x for t in built for x in ("-i", t)]
-            runner(a, cwd=str(REPO), check=False)
+        batch_recs: Dict[str, Dict[str, Dict]] = {"nop": {}, "oracle": {}}
+        for pb, leg, job, leg_ids in plan:
+            run_ids = [i for i in leg_ids if i in built]
+            if pb != b or not run_ids:                    # exactly the tasks whose image built
+                continue
+            runner(_leg_argv(leg, job, run_ids, dataset, env=env, harbor_bin=harbor_bin, concurrency=concurrency,
+                             jobs_dir=jobs_dir), cwd=str(REPO), check=False)
             jd = jobs_dir / job
-            recs[leg] += parse_job(jd) if (jd / "result.json").is_file() else []
+            parsed = parse_job(jd) if (jd / "result.json").is_file() else []
+            recs[leg] += parsed
+            batch_recs[leg].update({r["task_id"]: r for r in parsed})
         if prebuilt and tags:
             runner(["docker", "rmi", "-f", *tags.values()], check=False, capture_output=True)
-    results = validity_from_records(recs["nop"], recs["oracle"], tasks)
-    for r in results:
-        if r.task_id in no_dir:                           # recorded but never run: not a run failure
-            r.valid, r.reason, r.noop_fix, r.reference_fix = False, "no_task_dir", None, None
-    for r in results:                                     # an image that did not build is not a task verdict
-        if r.task_id in build_failed:
-            r.valid, r.reason = False, "image_build_failed"
-            r.details["build_error"] = build_failed[r.task_id][-2000:]
-    doc = {"run_id": run_id, "generated": dt.datetime.now(dt.timezone.utc).isoformat(), "mode": "harbor", "backend": env,
-           "prebuilt": prebuilt, "images": images,
-           "results": [r.to_record() for r in results], "valid": [r.task_id for r in results if r.valid],
-           "quarantined": [{"task_id": r.task_id, "eval_id": r.eval_id, "reason": r.reason} for r in results if not r.valid]}
-    (run_dir / "validity.json").write_text(json.dumps(doc, indent=1, default=str))
-    lines = [f"# Calibration validity gate · run `{run_id}`", "",
-             f"tasks: {len(results)} · valid: {len(doc['valid'])} · quarantined: {len(doc['quarantined'])}", "",
-             "| task | valid | noop hidden | noop rc | noop suite rc | reference hidden | reference rc | reason |",
-             "|---|---|---|---|---|---|---|---|"]
-    for r in results:
-        d = r.details
-        lines.append(f"| {r.task_id} | {'yes' if r.valid else 'NO'} | {r.noop_fix} | {d.get('noop_rc')} | {d.get('noop_suite_rc')} | "
-                     f"{r.reference_fix} | {d.get('reference_rc')} | {r.reason or '-'} |")
-    (run_dir / "report.md").write_text("\n".join(lines) + "\n")
-    (Path(out_dir) / "latest-calib-validate.json").write_text(json.dumps({"run_id": run_id, "path": _rel(run_dir)}, indent=1))
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        with evidence_path.open("a") as fh:               # after every batch: a stopped run keeps it
+            for tid in chunk:
+                nop, ora = batch_recs["nop"].get(tid), batch_recs["oracle"].get(tid)
+                fh.write(json.dumps({"task_id": tid, "key": keys[tid], "run_id": run_id, "at": now, "nop": nop,
+                                     "oracle": ora, "image": images.get(tid),
+                                     "reusable": evidence_reusable(is_negative=negative[tid], nop=nop, oracle=ora,
+                                                                   image=images.get(tid))}, default=str) + "\n")
+        done += chunk
+        if b < len(chunks):
+            judge(False)
+    results, doc = judge(True)
     if log:
-        log(f"valid {len(doc['valid'])} · quarantined {len(doc['quarantined'])} · wrote {run_dir}")
-    return {"run_id": run_id, "run_dir": str(run_dir), "valid": doc["valid"], "quarantined": doc["quarantined"]}
+        log(f"valid {len(doc['valid'])} · quarantined {len(doc['quarantined'])} · reused {len(doc['reused'])} · wrote {run_dir}")
+    return {"run_id": run_id, "run_dir": str(run_dir), "valid": doc["valid"], "quarantined": doc["quarantined"],
+            "reused": doc["reused"]}
+
+
+def _leg_argv(leg: str, job: str, ids: Sequence[str], dataset: Path, *, env: str, harbor_bin: str, concurrency: int,
+              jobs_dir: Path) -> List[str]:
+    """One gate job: `harbor run -p <dataset> -a <leg> ... -e <env> -i <task>...` naming every task."""
+    a = harbor_argv(dataset_dir=dataset, agent=leg, model=None, trials=1, concurrency=concurrency, jobs_dir=jobs_dir,
+                    job_name=job, agent_kwargs={}, extra=["-e", env] + [x for i in ids for x in ("-i", i)])
+    a[0] = harbor_bin
+    return a
+
+
+def run_rejudge(run_dir: Path, *, tasks_path: Path = TASKS_JSONL, out_dir: Optional[Path] = None,
+                log: Optional[Callable] = print) -> Dict:
+    """Recompute a finished gate run's verdicts from its saved job dirs: nothing is built or run.
+    A job whose name contains `-nop` is the nop leg, `-oracle` the oracle leg. The run's image
+    facts, and the verdicts that never came from a job (`image_build_failed`, `no_task_dir`), are
+    kept. Used after a change to the judging rules."""
+    run_dir = Path(run_dir)
+    jobs = sorted(d for d in (run_dir / "jobs").iterdir() if d.is_dir()) if (run_dir / "jobs").is_dir() else []
+    if not jobs:
+        raise CalibError(f"no job dirs under {run_dir / 'jobs'}: nothing to re-judge")
+    recs: Dict[str, List[Dict]] = {"nop": [], "oracle": []}
+    for jd in jobs:
+        leg = "nop" if "-nop" in jd.name else "oracle" if "-oracle" in jd.name else None
+        if leg and (jd / "result.json").is_file():
+            recs[leg] += parse_job(jd)
+    prior = json.loads((run_dir / "validity.json").read_text()) if (run_dir / "validity.json").is_file() else {}
+    kept = {r["task_id"]: r for r in prior.get("results", []) if r.get("reason") in ("image_build_failed", "no_task_dir")}
+    seen = {r["task_id"] for leg in recs.values() for r in leg} | set(kept)
+    results = validity_from_records(recs["nop"], recs["oracle"], [t for t in _load_tasks(tasks_path) if t.task_id in seen])
+    for r in results:
+        if r.task_id in kept:
+            r.valid, r.reason, r.noop_fix, r.reference_fix = False, kept[r.task_id]["reason"], None, None
+            r.details.update(kept[r.task_id].get("details") or {})
+    doc = _write_validity(run_dir=run_dir, out_dir=Path(out_dir) if out_dir else run_dir.parent,
+                          run_id=str(prior.get("run_id") or run_dir.name), env=str(prior.get("backend") or "docker"),
+                          prebuilt=bool(prior.get("prebuilt")), images=prior.get("images") or {}, results=results,
+                          reused=prior.get("reused") or [], complete=True)
+    if log:
+        log(f"re-judged {len(results)} task(s): valid {len(doc['valid'])} · quarantined {len(doc['quarantined'])}")
+    return {"run_id": doc["run_id"], "run_dir": str(run_dir), "valid": doc["valid"], "quarantined": doc["quarantined"]}
 
 
 # ----------------------------------------------------------------- calib-preflight
@@ -1099,17 +1257,49 @@ def _build_error(log: str, limit: int = 4000) -> str:
     return (head + "\n...\n" if head else "") + "\n".join(lines[-20:])[-limit // 2:]
 
 
-def _docker_build(task_dir: Path, tag: str, runner: Callable) -> Tuple[bool, str, int]:
-    """`docker build` of a task's environment/ under its build_timeout_sec -> (ok, error, seconds)."""
+_FETCH_MARK = "# The project at its pinned commit"
+
+
+def cached_dockerfile(text: str) -> str:
+    """A task Dockerfile rewritten for local builds: uv keeps its cache in a BuildKit cache mount
+    instead of downloading every wheel again (`UV_NO_CACHE=1` in the tracked file, which stays
+    portable). The mount id hashes the base image and every apt line, so two builds share a cache
+    only when their system packages are identical (a wheel compiled against one image's libraries
+    is never reused in another)."""
+    lines = text.splitlines()
+    system = [ln for ln in lines if ln.startswith("FROM ") or "apt-get install" in ln]
+    mount = (f"RUN --mount=type=cache,id=calib-uv-{hashlib.sha256(chr(10).join(system).encode()).hexdigest()[:12]},"
+             "target=/root/.cache/uv ")
+    out = []
+    for ln in lines:
+        ln = ln.replace(" UV_NO_CACHE=1", "")
+        out.append(mount + ln[4:] if ln.startswith("RUN ") and re.search(r"\buv\b", ln) else ln)
+    return "\n".join(out) + "\n"
+
+
+def _docker_build(task_dir: Path, tag: str, runner: Callable, *, log_dir: Optional[Path] = None) -> Tuple[bool, str, int]:
+    """`docker build` of a task's environment/ under its build_timeout_sec -> (ok, error, seconds).
+    With `log_dir` the build uses `cached_dockerfile` (written beside the log) and the full
+    output is kept as `<log_dir>/<task>.log`."""
     limit = tomllib.loads((task_dir / "task.toml").read_text()).get("environment", {}).get("build_timeout_sec", 1800)
+    argv = ["docker", "build", "--progress=plain", "-t", tag]
+    if log_dir is not None:
+        Path(log_dir).mkdir(parents=True, exist_ok=True)
+        fast = Path(log_dir) / f"{task_dir.name}.Dockerfile"
+        fast.write_text(cached_dockerfile((task_dir / "environment" / "Dockerfile").read_text()))
+        argv += ["-f", str(fast)]
+    argv.append(str(task_dir / "environment"))
     t0 = dt.datetime.now()
     try:
-        r = runner(["docker", "build", "--progress=plain", "-t", tag, str(task_dir / "environment")],
-                   capture_output=True, text=True, timeout=float(limit), check=False)
-        ok, tail = r.returncode == 0, _build_error((r.stdout or "") + (r.stderr or ""))
+        r = runner(argv, capture_output=True, text=True, timeout=float(limit), check=False)
+        output = str(getattr(r, "stdout", "") or "") + str(getattr(r, "stderr", "") or "")
+        ok, tail = r.returncode == 0, _build_error(output)
     except subprocess.TimeoutExpired:
-        ok, tail = False, f"build passed build_timeout_sec {limit}"
-    return ok, tail, round((dt.datetime.now() - t0).total_seconds())
+        ok, tail, output = False, f"build passed build_timeout_sec {limit}", f"build passed build_timeout_sec {limit}\n"
+    secs = round((dt.datetime.now() - t0).total_seconds())
+    if log_dir is not None:
+        (Path(log_dir) / f"{task_dir.name}.log").write_text(output)
+    return ok, tail, secs
 
 
 def image_tag(task_dir: Path) -> str:
@@ -1227,9 +1417,11 @@ def _negatives_main(argv: List[str]) -> int:
                     help="also build the selection's clean_proposed entries")
     ap.add_argument("--selection", default=str(SELECTION_FILE))
     ap.add_argument("--candidates", default=str(CANDIDATES_FILE))
+    ap.add_argument("--fresh", action="store_true", help="delete and re-clone every repository (default: reuse clones)")
     args = ap.parse_args(argv)
     res = run_negatives(work=Path(args.work), selection_path=Path(args.selection), candidates_path=Path(args.candidates),
-                        built_path=Path(args.built) if args.built else None, include_proposed=args.include_proposed)
+                        built_path=Path(args.built) if args.built else None, include_proposed=args.include_proposed,
+                        fresh=args.fresh)
     return 0 if res["built"] else 1
 
 
@@ -1412,6 +1604,7 @@ def _build_main(argv: List[str]) -> int:
                     help="bake the SAST tools of enabled/disabled sast baselines into the images (A4)")
     ap.add_argument("--resolve-digests", action="store_true", dest="resolve_digests",
                     help="resolve python:<minor>-slim tags to sha256 digests (needs a RUNNING docker; never starts it)")
+    ap.add_argument("--fresh", action="store_true", help="delete and re-clone every repository (default: reuse clones)")
     args = ap.parse_args(argv)
     if args.resolve_digests:
         return resolve_digests(dry_run=args.dry_run)
@@ -1432,7 +1625,7 @@ def _build_main(argv: List[str]) -> int:
         cands = [c for c in (json.loads(l) for l in cpath.read_text().splitlines() if l.strip()) if "_meta" not in c]
     if not args.all:
         cands = [c for c in cands if c.get("status") == "selected"]
-    kwargs: Dict[str, Any] = {"work": Path(args.work), "dry_run": args.dry_run, "log": print}
+    kwargs: Dict[str, Any] = {"work": Path(args.work), "dry_run": args.dry_run, "log": print, "fresh": args.fresh}
     if args.with_sast:
         tools = sorted({t for b in load_baselines() if b["kind"] == "sast" for t in (b.get("needs_image_tools") or [])})
         kwargs["sast_tools"] = tools
@@ -1458,10 +1651,17 @@ def _validate_main(argv: List[str]) -> int:
     ap.add_argument("--only", nargs="+", default=None, metavar="TASK_ID", help="gate only these recorded tasks")
     ap.add_argument("--canary", action="store_true",
                     help="exit 1 unless every task is valid or quarantined only for a task reason (TASK_REASONS)")
+    ap.add_argument("--no-reuse", action="store_false", dest="reuse",
+                    help="run every task, even one whose content has clean evidence in <out>/evidence.jsonl")
+    ap.add_argument("--rejudge", default=None, metavar="RUN_DIR",
+                    help="recompute a finished run's verdicts from its saved jobs; nothing is built or run")
     args = ap.parse_args(argv)
-    res = run_validate(out_dir=Path(args.out), mode=args.mode, dry_run=args.dry_run, env=args.env,
-                       harbor_bin=args.harbor_bin, concurrency=args.concurrency, batch=args.batch,
-                       prebuilt=args.prebuilt, build_jobs=args.build_jobs, only=args.only)
+    if args.rejudge:
+        res = run_rejudge(Path(args.rejudge))
+    else:
+        res = run_validate(out_dir=Path(args.out), mode=args.mode, dry_run=args.dry_run, env=args.env,
+                           harbor_bin=args.harbor_bin, concurrency=args.concurrency, batch=args.batch,
+                           prebuilt=args.prebuilt, build_jobs=args.build_jobs, only=args.only, reuse=args.reuse)
     if args.canary and not args.dry_run:
         doc = json.loads((Path(res["run_dir"]) / "validity.json").read_text())
         bad = harness_problems(doc["results"])

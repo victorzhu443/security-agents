@@ -161,7 +161,7 @@ def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS
                    verify_source: Optional[Path] = None, repos_file: Path = calib.CALIB_REPOS_FILE,
                    sast_tools: Sequence[str] = (), install_mode: str = "uv",
                    class_advisories: Sequence[Dict] = (), size_limit_py_files: int = 3000,
-                   suite_deselect: Sequence[str] = ()) -> Task:
+                   suite_deselect: Sequence[str] = (), fresh: bool = False) -> Task:
     """Build the negative twin of `task` (see module docstring) and write its task dir. Raises
     ValueError on an unknown `kind` or a `fixed` twin of a task without `fix_commit`, and
     NegativeExcluded (before anything is written) when the clone shows it cannot be a valid control.
@@ -181,7 +181,7 @@ def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS
     if kind == "clean" and class_advisories:
         raise NegativeExcluded("has_class_advisory", ", ".join(sorted(str(a.get("ghsa_id")) for a in class_advisories)))
     task_id = negative_task_id(task.project or task.repo, kind)
-    repo = _b.clone_candidate(task.repo_url, commit, Path(work) / task_id, name=task_id)
+    repo = _b.clone_candidate(task.repo_url, commit, Path(work) / task_id, name=task_id, fresh=fresh)
     commit = _b._git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}").stdout.strip()
     _b._git(repo, "checkout", "--quiet", "--detach", commit)
     n_py = _b._count_py(repo, commit)

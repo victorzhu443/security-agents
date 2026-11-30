@@ -742,7 +742,7 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
     base = f"python:{python_requires(repo, commit)}-slim"
     tree = _tree(repo, commit)
     top = {n for n in tree if "/" not in n}
-    lines = ["pip install --no-cache-dir uv"]
+    lines = [UV_BOOTSTRAP]
     if install_mode == "timemachine":
         lines.append("pip install --no-cache-dir pypi-timemachine")
         proxy = f"pypi-timemachine {cutoff_date[:10]} --port {TIMEMACHINE_PORT} & sleep 3"
@@ -825,6 +825,18 @@ APT_LINE = ("(apt-get update || { " + ARCHIVE_APT_FIX + "; apt-get update; }) "
             "&& rm -rf /var/lib/apt/lists/*")
 
 
+#: The uv bootstrap line of every recipe.
+UV_BOOTSTRAP = "pip install --no-cache-dir uv"
+
+
+def _is_tool_step(step: str) -> bool:
+    """An install step that sets up a tool and never reads /app: uv itself, the RewardKit venv, the
+    SAST venv and its ruleset download. (pypi-timemachine and every project install stay with the
+    project.)"""
+    return (step == UV_BOOTSTRAP or step.startswith(f"uv venv --python 3.12 {REWARDKIT_VENV} ")
+            or step.startswith(f"uv venv --python 3.12 {SAST_VENV} ") or step.startswith(f"mkdir -p {SAST_VENV}/"))
+
+
 def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_digest: Optional[str] = None) -> str:
     """The task image: `base_image` (pinned by digest when `base_digest` is given: `FROM
     python:<minor>-slim@sha256:<digest>`), git and a C toolchain via apt (APT_LINE; the
@@ -848,15 +860,25 @@ def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_dige
         "ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 "
         "UV_LINK_MODE=copy UV_NO_CACHE=1",
     ]
+    # Tool layers that never read /app come before the project, so every task on the same base
+    # image shares them (after the clone, each task rebuilt apt, uv and RewardKit: no two shared).
+    shared = [step for step in install if _is_tool_step(step)]
+    project = [step for step in install if not _is_tool_step(step)]
+    qurl, wd = shlex.quote(url), calib.WORKDIR
+    lines += [f"RUN {APT_LINE}"]
+    lines += [f"RUN {step}" for step in shared]
     lines += [
-        f"RUN {APT_LINE}",
         "# The project at its pinned commit (network at BUILD time only; the task runs with none).",
-        f"RUN git clone --quiet {shlex.quote(url)} {calib.WORKDIR} && cd {calib.WORKDIR} "
+        # One commit, not the history: the history is deleted below, and a full clone of a large
+        # project took minutes. A server that refuses the single-commit fetch gets the full clone.
+        f"RUN (git init -q {wd} && cd {wd} && git remote add origin {qurl} "
+        f"&& git fetch --quiet --depth 1 origin {sha} && git checkout --quiet --detach FETCH_HEAD) "
+        f"|| (rm -rf {wd} && git clone --quiet {qurl} {wd} && cd {wd} "
         f"&& (git cat-file -e {sha}^{{commit}} 2>/dev/null || git fetch --quiet origin {sha}) "
-        f"&& git checkout --quiet --detach {sha}",
-        f"WORKDIR {calib.WORKDIR}",
+        f"&& git checkout --quiet --detach {sha})",
+        f"WORKDIR {wd}",
     ]
-    lines += [f"RUN {step}" for step in install]
+    lines += [f"RUN {step}" for step in project]
     lines += [
         "# Fresh single-commit history: no upstream objects remain, so the tree's own history cannot",
         "# reveal anything after this commit, and the verifier's `git diff` is exactly the agent's edits.",
@@ -1130,13 +1152,25 @@ def _fix_ref(cand: Dict) -> str:
     return ""
 
 
-def clone_candidate(url: str, commit: str, dest: Path, *, name: str) -> Path:
-    """`repos.clone_at` on a RepoConfig built from the candidate (read-only git; the local-checkout
-    shortcut never matches `.cache/calib/<id>`). A fresh clone every time: an older one is removed."""
+def clone_candidate(url: str, commit: str, dest: Path, *, name: str, fresh: bool = False) -> Path:
+    """The candidate's repository in `dest`, checked out at `commit` (read-only git; the
+    local-checkout shortcut never matches `.cache/calib/<id>`). An existing clone of the same
+    `url` is reused: it fetches `commit` only when it lacks it. Re-cloning every repository on
+    every run took 10-14 min for 99. `fresh` (or a dest that is not a clone of `url`) removes
+    `dest` and clones again via `repos.clone_at`."""
     dest = Path(dest)
+    want = commit or "HEAD"
+    if dest.exists() and not fresh:
+        origin = _git(dest, "config", "--get", "remote.origin.url", check=False)
+        if origin.returncode == 0 and origin.stdout.strip() == url:
+            have = _git(dest, "rev-parse", "--verify", "--quiet", f"{want}^{{commit}}", check=False)
+            if have.returncode != 0:
+                _git(dest, "fetch", "--quiet", "origin", want)
+            _git(dest, "checkout", "--quiet", "--detach", want)
+            return dest
     if dest.exists():
         shutil.rmtree(dest)
-    cfg = RepoConfig(name=name, url=url, local_path=f".cache/calib/{name}", commit=commit or "HEAD")
+    cfg = RepoConfig(name=name, url=url, local_path=f".cache/calib/{name}", commit=want)
     return clone_at(cfg, dest)
 
 
@@ -1156,7 +1190,8 @@ def _review(cand: Dict) -> Dict[str, int]:
 
 def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: str,
                verify_source: Optional[Path] = None, size_limit_py_files: int = 3000,
-               repos_file: Path = CALIB_REPOS_FILE, sast_tools: Sequence[str] = ()) -> Tuple[Optional[Task], Optional[str]]:
+               repos_file: Path = CALIB_REPOS_FILE, sast_tools: Sequence[str] = (),
+               fresh: bool = False) -> Tuple[Optional[Task], Optional[str]]:
     """One candidate -> `(task, None)` with its task dir written under `tasks_dir`, or
     `(None, reason)` with a reason from `evals.calib.EXCLUSION_REASONS`.
 
@@ -1179,7 +1214,7 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     m = _COMMIT_URL.search(ref)
     sha_hint = ref if _SHA.match(ref) else (m.group(1) if m else "")
     try:
-        repo = clone_candidate(str(cand["repo_url"]), sha_hint, work / task_id, name=task_id)
+        repo = clone_candidate(str(cand["repo_url"]), sha_hint, work / task_id, name=task_id, fresh=fresh)
     except subprocess.CalledProcessError:
         return None, "fix_ref_unresolvable"
     try:

@@ -34,4 +34,7 @@ fi
 # Test commands run under the IMAGE's python (project + pytest installed); RewardKit lives in
 # its own venv and must not be the interpreter the project's tests see.
 export CALIB_PROJECT_PYTHON="$(command -v python)"
+# No network here: without this LiteLLM (a RewardKit dependency) retries a price-table download
+# three times, about 90 s of every verifier run (measured from test-stdout timestamps).
+export LITELLM_LOCAL_MODEL_COST_MAP=True
 exec /opt/rewardkit/bin/rewardkit /tests
