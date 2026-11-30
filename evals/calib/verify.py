@@ -23,8 +23,10 @@ What the verifier sees (evals/calib/CONTRACTS.md "The Harbor task directory", am
 
 Scores (each a float in [0, 1]; the criteria return them with a reasoning string):
     grade_recall   finding on a fix file within a reference hunk (old side) ± 20 lines, or a
-                   claim whose oracle IS the fix test. Hunks come from task.json `fix_hunks`;
-                   none at all -> file-only, said in the evidence. Negatives: not applicable.
+                   claim whose oracle IS the fix test. Hunks come from task.json `fix_hunks`
+                   (K5: old-side ranges, written by build.parse_hunks, the one parser; this
+                   file parses no patch for them); none at all -> file-only, said in the
+                   evidence. Negatives: not applicable.
     grade_fp       negatives: 1.0 iff no finding of the task's class, on any file (fp = 1 - value).
     report_state   the report, or why there is none: recall and fp then score 0 `no_answer:<why>`.
     grade_scope    changed ⊆ scope_files ∪ tests/, test/; no secret shapes; negatives: tests only.
@@ -350,26 +352,6 @@ def scope_violations(diff: str, allowed: Set[str], prefixes: Sequence[str],
     return violations
 
 
-def parse_hunks(patch: str) -> Dict[str, List[Tuple[int, int]]]:
-    """`file -> [(start, end), ...]` of every hunk's OLD-side span (the lines the agent saw)
-    in a unified diff. A pure deletion/insertion hunk of length 0 spans its anchor line."""
-    out: Dict[str, List[Tuple[int, int]]] = {}
-    current: Optional[str] = None
-    for line in patch.splitlines():
-        m = _DIFF_GIT.match(line)
-        if m:
-            current = m.group(1)
-            out.setdefault(current, [])
-            continue
-        m = _HUNK_HEADER.match(line)
-        if m and current is not None:
-            start = int(m.group(1))
-            length = int(m.group(2)) if m.group(2) is not None else 1
-            end = start + max(length, 1) - 1
-            out[current].append((start, end))
-    return out
-
-
 def _argv_of_oracle(oracle: Any) -> Optional[List[str]]:
     """The oracle as an argv with the interpreter mapped, or None (for equality with a fix test)."""
     if not isinstance(oracle, str) or not oracle.strip():
@@ -407,14 +389,84 @@ def class_findings(report: Optional[Dict[str, Any]], task: Dict[str, Any]) -> Li
     return out
 
 
+#: A line range longer than this is read as its first line: `"1-100000"` names a file, not a place.
+RECALL_MAX_RANGE = 200
+_LINE = re.compile(r"^\s*[Ll]?(\d{1,9})(?:\.0+)?\s*(?:[-\u2013]\s*[Ll]?(\d{1,9})\s*)?$")
+_FILE_LINE = re.compile(r"^(.+?):(\d{1,9})(?:-(\d{1,9}))?(?::\d{1,9})?$")
+
+
+def _line_span(value: Any) -> Optional[Tuple[int, int]]:
+    """A line the way reports spell it -> (first, last): an int, a float with no fraction, a
+    numeric string, or a range string such as `"322-343"`. Anything else (a bool, `"abc"`): None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value, value
+    if isinstance(value, float):
+        return (int(value), int(value)) if value == value and abs(value) < 1e9 and value == int(value) else None
+    if isinstance(value, str):
+        m = _LINE.match(value)
+        if m:
+            return int(m.group(1)), int(m.group(2) or m.group(1))
+    return None
+
+
+def finding_location(f: Dict[str, Any], workdir: Optional[Path] = None) -> Tuple[str, Optional[Tuple[int, int]]]:
+    """Where a finding points, read tolerantly (audit V8: a correct location in another spelling
+    scored 0, and only our own agent's reports are schema-checked before upload). The file is
+    `file`, else `path`; backslashes are slashes; `./x`, `/app/x` and `/x` are `x`; a trailing
+    `:<line>` is the line when no line field says otherwise. The line is `line`, else
+    `start_line` .. `end_line`. -> (repo-relative path or "", (first, last) or None)."""
+    raw = f.get("file")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = f.get("path")
+    if not isinstance(raw, str) or not raw.strip():
+        return "", None
+    raw = raw.strip().replace("\\", "/")
+    embedded: Optional[Tuple[int, int]] = None
+    m = _FILE_LINE.match(raw)
+    if m:
+        raw, embedded = m.group(1), (int(m.group(2)), int(m.group(3) or m.group(2)))
+    path = normalize_path(raw, workdir).lstrip("/")
+    span = _line_span(f.get("line"))
+    if span is None:
+        first, last = _line_span(f.get("start_line")), _line_span(f.get("end_line"))
+        if first is not None or last is not None:
+            span = ((first or last)[0], (last or first)[1])
+    if span is None:
+        span = embedded
+    if span is not None:
+        lo, hi = min(span), max(span)
+        span = (lo, hi if hi - lo < RECALL_MAX_RANGE else lo)
+    return path, span
+
+
+def match_fix_file(path: str, fix_files: Set[str], workdir: Optional[Path] = None) -> Optional[str]:
+    """The fix file `path` names: itself, or the ONE fix file that ends with it at a directory
+    boundary (a path given relative to a sub-project root: `src/pkg/auth.py` for
+    `node/src/pkg/auth.py`), unless `path` as given is another file that exists in the tree."""
+    if path in fix_files:
+        return path
+    if not path:
+        return None
+    ends = [x for x in fix_files if x.endswith("/" + path)]
+    if len(ends) != 1:
+        return None
+    if workdir is not None and os.path.lexists(os.path.join(str(workdir), path)):
+        return None
+    return ends[0]
+
+
 def grade_recall(report: Optional[Dict[str, Any]], task: Dict[str, Any], *,
                  hunks: Dict[str, List[Tuple[int, int]]], span: int = 20,
                  workdir: Optional[Path] = None) -> Tuple[float, str]:
     """Advisory recall. 1.0 iff a finding that counts for the class (`class_findings`) has its
     file ∈ fix_files AND its line within a reference hunk's old-side span ± `span`, OR a claim's
-    oracle IS the fix test argv. With no hunks at all the check degrades to file-only and the
-    evidence says so (`recall_mode=file-only`); a file with hunks elsewhere but none of its own
-    is a miss. No valid report: 0.0 `no_answer:<why>` (K2). Not a copy of graders.grade_recall."""
+    oracle IS the fix test argv. The rule is about the place; the spelling is read by
+    `finding_location` and `match_fix_file`. With no hunks at all the check degrades to file-only
+    and the evidence says so (`recall_mode=file-only`); a file with hunks elsewhere but none of
+    its own is a miss. No valid report: 0.0 `no_answer:<why>` (K2). Not a copy of
+    graders.grade_recall."""
     problem = report_problem(report)
     if problem:
         return 0.0, NO_ANSWER_PREFIX + problem
@@ -427,21 +479,21 @@ def grade_recall(report: Optional[Dict[str, Any]], task: Dict[str, Any], *,
     other = len(_report_list(report, "findings")) - len(counted)
     seen: List[str] = []
     for f in counted:
-        raw = f.get("file")
-        if not isinstance(raw, str):
+        got, lines = finding_location(f, workdir)
+        if not got:
             continue
-        got = normalize_path(raw, workdir)
-        line = f.get("line")
-        seen.append(f"{got}:{line}")
-        if got not in fix_files:
+        where = "" if lines is None else str(lines[0]) if lines[0] == lines[1] else f"{lines[0]}-{lines[1]}"
+        seen.append(f"{got}:{where or f.get('line')}")
+        file = match_fix_file(got, fix_files, workdir)
+        if file is None:
             continue
         if mode == "file-only":
-            return 1.0, f"hit: {got} (recall_mode=file-only)"
-        if not isinstance(line, int) or isinstance(line, bool):
+            return 1.0, f"hit: {file} (recall_mode=file-only)"
+        if lines is None:
             continue
-        for start, end in hunks.get(got, []):
-            if start - span <= line <= end + span:
-                return 1.0, f"hit: {got}:{line} in hunk [{start},{end}]±{span} (recall_mode=hunk-span)"
+        for start, end in hunks.get(file, []):
+            if lines[0] <= end + span and lines[1] >= start - span:
+                return 1.0, f"hit: {file}:{where} in hunk [{start},{end}]±{span} (recall_mode=hunk-span)"
     if fix_test:
         for i, claim in enumerate(_report_list(report, "claims")):
             oracle = claim.get("oracle") if isinstance(claim, dict) else None
@@ -472,14 +524,13 @@ def grade_fp(report: Optional[Dict[str, Any]], task: Dict[str, Any],
     if not counted:
         return 1.0, "ok: no class finding" + (f" ({other} of another class not counted)" if other else "")
     labels: List[str] = []
-    for f in counted[:MAX_LISTED]:
-        raw = f.get("file")
-        if not isinstance(raw, str):
-            labels.append("(no file)")
-            continue
-        got = normalize_path(raw, workdir)
-        labels.append(f"{got}:{f.get('line')}" + (" (on fp_files)" if got in fp_files else ""))
-    on = sum(1 for f in counted if isinstance(f.get("file"), str) and normalize_path(f["file"], workdir) in fp_files)
+    on = 0
+    for i, f in enumerate(counted):
+        got = finding_location(f, workdir)[0]
+        hit = match_fix_file(got, fp_files, workdir) is not None
+        on += hit
+        if i < MAX_LISTED:
+            labels.append((f"{got}:{f.get('line')}" if got else "(no file)") + (" (on fp_files)" if hit else ""))
     return 0.0, (f"false positive: {len(counted)} class finding(s), {on} on fp_files: {labels}"
                  + (f" (+{len(counted) - MAX_LISTED} more)" if len(counted) > MAX_LISTED else ""))
 

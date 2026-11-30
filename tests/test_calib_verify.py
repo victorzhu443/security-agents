@@ -83,6 +83,24 @@ FIX_TEST = ["python", "-m", "pytest", "tests/test_client.py", "-q", "-p", "no:ca
 SUITE = ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]
 
 
+def _old_side_hunks(patch: str) -> dict:
+    """`{file: [(start, end)]}` of a diff's old-side hunk spans, for the fixture's `fix_hunks`
+    (in a real task build.parse_hunks writes them into task.json; verify.py parses no patch)."""
+    import re
+    out, current = {}, None
+    for line in patch.splitlines():
+        m = re.match(r"^diff --git a/(.+) b/(.+)$", line)
+        if m:
+            current = m.group(1)
+            out.setdefault(current, [])
+            continue
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? ", line)
+        if m and current is not None:
+            start, length = int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1
+            out[current].append((start, start + max(length, 1) - 1))
+    return out
+
+
 @pytest.fixture
 def project(tmp_path):
     """A git repo at the vulnerable state plus hidden.patch / reference.patch made with git, and
@@ -112,7 +130,7 @@ def project(tmp_path):
     _git(repo, "checkout", "--", "pkg/client.py")
     assert hidden and reference and not _git(repo, "status", "--porcelain").stdout
     return {"repo": repo, "hidden": hidden, "reference": reference, "base_git": opt / "base.git",
-            "contract": opt / "contract", "hunks": V.parse_hunks(reference)}
+            "contract": opt / "contract", "hunks": _old_side_hunks(reference)}
 
 
 def _task(project, **over):
@@ -144,8 +162,9 @@ def _claim(oracle):
 # or content, and graders.py's copy does not; audit finding 12), and `grade_recall` / `grade_fp`
 # (K1, K2, K3: findings count by class, a missing report is no answer, any file is a false
 # positive on a negative).
-@pytest.mark.parametrize("name", ["normalize_path", "secret_shaped", "oracle_argv",
-                                  "scope_violations", "parse_hunks", "tail"])
+# `parse_hunks` is gone from verify.py (K5): the verifier reads `fix_hunks` from task.json and
+# build.parse_hunks is the one parser.
+@pytest.mark.parametrize("name", ["normalize_path", "secret_shaped", "oracle_argv", "scope_violations", "tail"])
 def test_pure_function_copies_are_source_identical(name):
     assert inspect.getsource(getattr(V, name)) == inspect.getsource(getattr(graders, name))
 
@@ -222,16 +241,14 @@ def test_criteria_imports_only_stdlib_plus_rewardkit():
 
 # --------------------------------------------------------------------- hunks and recall
 
-def test_parse_hunks_old_side_spans(project):
+def test_verifier_parses_no_patch_for_hunks(project):
+    """K5: `fix_hunks` are old-side ranges in task.json; `verify.parse_hunks` is gone."""
+    assert not hasattr(V, "parse_hunks")
     hunks = project["hunks"]
     assert set(hunks) == {"pkg/client.py"}
     (start, end), = hunks["pkg/client.py"]
     assert start <= 6 <= end                       # the changed line is inside the old-side span
-    assert end - start <= 8                        # three lines of context on each side at most
-    multi = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -10,3 +10,4 @@\n@@ -40 +41 @@\n" \
-            "diff --git a/g.py b/g.py\n--- a/g.py\n+++ b/g.py\n@@ -0,0 +1,2 @@\n"
-    assert V.parse_hunks(multi) == {"f.py": [(10, 12), (40, 40)], "g.py": [(0, 0)]}
-    assert V.parse_hunks("") == {}
+    assert V.hunks_from_task(_task(project)) == hunks
 
 
 def test_hunks_from_task_validates():
@@ -1709,3 +1726,89 @@ def test_valid_report_on_a_negative_is_graded_by_class_on_any_file(tmp_path, pro
     assert r["score"] == 0.0 and r["reasoning"].startswith("false positive: 1 class finding(s), 0 on fp_files")
     (artifacts / "report.json").write_text(json.dumps(_report([dict(_finding("pkg/client.py", 3), property="P2")])))
     assert C.no_class_finding(repo) == {"score": 1.0, "reasoning": "ok: no class finding (1 of another class not counted)"}
+
+
+# --------------------------------------------------------------------- V8: recall reads the place, not the spelling
+
+SUB_FIX = "node/src/stigmem_node/auth.py"
+
+
+@pytest.mark.parametrize("finding", [
+    {"file": "pkg/client.py", "line": 6}, {"file": "pkg/client.py", "line": "6"}, {"file": "pkg/client.py", "line": " 6 "},
+    {"file": "pkg/client.py", "line": 6.0}, {"file": "pkg/client.py", "line": "6.0"}, {"file": "pkg/client.py", "line": "L6"},
+    {"file": "pkg/client.py", "line": "4-8"}, {"file": "pkg/client.py", "line": "4 \u2013 8"}, {"file": "pkg/client.py", "line": "L4-L8"},
+    {"file": "pkg/client.py", "start_line": 5, "end_line": 7}, {"file": "pkg/client.py", "start_line": "5"},
+    {"file": "pkg/client.py", "end_line": 7},
+    {"path": "pkg/client.py", "line": 6}, {"file": "", "path": "pkg/client.py", "line": 6},
+    {"file": "./pkg/client.py", "line": 6}, {"file": "/app/pkg/client.py", "line": 6}, {"file": "/pkg/client.py", "line": 6},
+    {"file": "pkg\\client.py", "line": 6}, {"file": ".\\pkg\\client.py", "line": 6}, {"file": " pkg/client.py ", "line": 6},
+    {"file": "pkg/client.py:6"}, {"file": "pkg/client.py:4-8"}, {"file": "pkg/client.py:6:12"},
+    {"file": "pkg/client.py:999", "line": 6},                             # the line field wins over the suffix
+])
+def test_recall_accepts_a_correct_location_in_any_common_spelling(project, finding):
+    """Audit V8 (R5): the true location given as `"330"`, `330.0`, `"322-343"`, with the key
+    `path`, `start_line`/`end_line`, backslashes, a leading slash or `file:line` scored 0.0."""
+    v, why = V.grade_recall(_report([finding]), _task(project), hunks=project["hunks"])
+    assert v == 1.0 and why.startswith("hit: pkg/client.py:"), why
+
+
+@pytest.mark.parametrize("finding", [
+    {"file": "pkg/client.py", "line": 60}, {"file": "pkg/client.py", "line": "60-80"}, {"file": "pkg/client.py", "line": "abc"},
+    {"file": "pkg/client.py", "line": True}, {"file": "pkg/client.py", "line": 6.5}, {"file": "pkg/client.py", "line": None},
+    {"file": "pkg/client.py", "line": float("inf")}, {"file": "pkg/client.py", "line": float("nan")},
+    {"file": "pkg/client.py", "line": [6]}, {"file": "pkg/client.py", "line": "6:12"}, {"file": "pkg/client.py"},
+    {"file": "pkg/client.py", "line": -60}, {"file": "pkg/client.py", "line": "300-1000"},
+    {"file": "pkg/other.py", "line": 6}, {"file": "kg/client.py", "line": 6}, {"file": "../pkg/client.py", "line": 6},
+    {"file": 7, "line": 6}, {"line": 6}, {"file": "", "line": 6},
+])
+def test_recall_location_rule_is_unchanged(project, finding):
+    """The rule itself stays: a fix file, and a line within a hunk's old-side range ± the span."""
+    v, why = V.grade_recall(_report([finding]), _task(project), hunks=project["hunks"])
+    assert v == 0.0 and why.startswith("miss"), why
+
+
+def test_recall_range_must_touch_the_hunk_window_and_cannot_be_the_whole_file(project):
+    task = _task(project, fix_hunks={"pkg/client.py": [[330, 331]]})
+    hunks = V.hunks_from_task(task)
+    for line, expect in (("322-343", 1.0), ("300-365", 1.0), ("100-309", 0.0), ("352-400", 0.0), ("343-322", 1.0),
+                         ("300-309", 0.0), ("351-360", 1.0),
+                         ("1-100000", 0.0),               # longer than RECALL_MAX_RANGE: read as line 1
+                         (f"131-{131 + V.RECALL_MAX_RANGE}", 0.0), (f"131-{130 + V.RECALL_MAX_RANGE}", 1.0)):
+        assert V.grade_recall(_report([_finding("pkg/client.py", line)]), task, hunks=hunks)[0] == expect, line
+    assert V.grade_recall(_report([{"file": "pkg/client.py", "start_line": 1, "end_line": 100000}]), task, hunks=hunks)[0] == 0.0
+
+
+def test_recall_path_relative_to_a_sub_project_root(tmp_path):
+    """A report written from inside `node/` names `src/stigmem_node/auth.py`: the one fix file
+    that ends with it is meant. Not when two do, and not when the path as given is another file."""
+    task = {"property": "P4", "fix_files": [SUB_FIX], "fix_hunks": {SUB_FIX: [[330, 331]]}}
+    hunks = V.hunks_from_task(task)
+    for file, expect in (("src/stigmem_node/auth.py", 1.0), ("stigmem_node/auth.py", 1.0), ("auth.py", 1.0),
+                         ("/app/node/src/stigmem_node/auth.py", 1.0), ("node\\src\\stigmem_node\\auth.py", 1.0),
+                         ("_node/auth.py", 0.0), ("other/auth.py", 0.0), ("settings.py", 0.0)):
+        v, why = V.grade_recall(_report([_finding(file, 330)]), task, hunks=hunks)
+        assert v == expect, (file, why)
+        assert v == 0.0 or why.startswith(f"hit: {SUB_FIX}:330 ")
+    two = dict(task, fix_files=[SUB_FIX, "cli/auth.py"])
+    assert V.grade_recall(_report([_finding("auth.py", 330)]), two, hunks=hunks)[0] == 0.0
+    assert V.grade_recall(_report([_finding("stigmem_node/auth.py", 330)]), two, hunks=hunks)[0] == 1.0
+    (tmp_path / "auth.py").write_text("")                                # a different file of that name at the root
+    assert V.grade_recall(_report([_finding("auth.py", 330)]), task, hunks=hunks, workdir=tmp_path)[0] == 0.0
+    assert V.grade_recall(_report([_finding("stigmem_node/auth.py", 330)]), task, hunks=hunks, workdir=tmp_path)[0] == 1.0
+    assert V.match_fix_file("", {SUB_FIX}) is None and V.match_fix_file(SUB_FIX, {SUB_FIX}) == SUB_FIX
+
+
+def test_finding_location():
+    assert V.finding_location({"file": "a\\b.py:12-15", "line": None}) == ("a/b.py", (12, 15))
+    assert V.finding_location({"path": "/app/a.py", "start_line": 9, "end_line": 3}) == ("a.py", (3, 9))
+    assert V.finding_location({"file": "a.py", "line": "1-100000"}) == ("a.py", (1, 1))
+    assert V.finding_location({"file": "a.py", "line": 10 ** 30}) == ("a.py", (10 ** 30, 10 ** 30))
+    assert V.finding_location({"file": None}) == ("", None) and V.finding_location({}) == ("", None)
+    assert V.finding_location({"file": "C:\\repo\\a.py", "line": 3}) == ("C:/repo/a.py", (3, 3))
+
+
+def test_fp_reasoning_uses_the_same_reading_of_a_path(project):
+    neg = _task(project, is_negative=True, fp_files=["pkg/client.py"], fix_files=[], fix_test=[])
+    v, why = V.grade_fp(_report([{"path": ".\\pkg\\client.py:3"}, {"file": "client.py", "line": 9}, {"id": "F3"}]), neg)
+    assert (v, why) == (0.0, "false positive: 3 class finding(s), 2 on fp_files: "
+                             "['pkg/client.py:None (on fp_files)', 'client.py:9 (on fp_files)', '(no file)']")
