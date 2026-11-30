@@ -1037,10 +1037,12 @@ GIT_CONFIG_ARGS: Tuple[str, ...] = ("-c", "core.fileMode=false", "-c", "core.fsm
 GIT_DIFF_ARGS: Tuple[str, ...] = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
                                   "--ignore-submodules=all")
 GIT_TIMEOUT_S = 120
-#: Files in the work tree that steer git itself. The agent's copies are recorded as edits and put
-#: back to base BEFORE git reads the tree: a `.gitignore` holding `*` hides itself and every new
-#: file next to it, and `* working-tree-encoding` in a `.gitattributes` makes `git diff` exit 128.
-GIT_STEERING_BASENAMES: Tuple[str, ...] = (".gitignore", ".gitattributes")
+#: Files in the work tree that steer how git reads tracked files. The agent's copies are recorded
+#: as edits and put back to base BEFORE git diffs the tree: `* working-tree-encoding` in a
+#: `.gitattributes` makes `git diff` exit 128. (`.gitignore` is not here: ignore rules are never
+#: read from the agent's tree at all, see `base_ignored`.)
+GIT_STEERING_BASENAMES: Tuple[str, ...] = (".gitattributes",)
+GIT_IGNORE_BASENAME = ".gitignore"
 #: A new file's content past this is left out of agent.diff (its path is always listed).
 MAX_NEW_FILE_BYTES = 1_000_000
 MAX_SYNTH_DIFF_BYTES = 200_000
@@ -1073,10 +1075,11 @@ class BaseGit:
         return env
 
     def run(self, *args: str, input: Optional[bytes] = None, ok: Sequence[int] = (0,), literal: bool = True,
-            stdout: Optional[BinaryIO] = None) -> bytes:
-        cmd = ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.work_tree}", *GIT_CONFIG_ARGS, *args]
+            stdout: Optional[BinaryIO] = None, work_tree: Optional[Path] = None) -> bytes:
+        tree = self.work_tree if work_tree is None else str(work_tree)
+        cmd = ["git", f"--git-dir={self.git_dir}", f"--work-tree={tree}", *GIT_CONFIG_ARGS, *args]
         try:
-            r = subprocess.run(cmd, cwd=self.work_tree, env=self.env(literal), input=input,
+            r = subprocess.run(cmd, cwd=tree, env=self.env(literal), input=input,
                                stdout=subprocess.PIPE if stdout is None else stdout, stderr=subprocess.PIPE,
                                timeout=GIT_TIMEOUT_S)
         except (OSError, ValueError, subprocess.TimeoutExpired) as e:
@@ -1231,24 +1234,69 @@ def _escapes(rel: str, target: str) -> bool:
     return posixpath.normpath(posixpath.join(posixpath.dirname(rel), target)).split("/")[0] == ".."
 
 
-def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path,
-                       base: Dict[str, Tuple[str, str]]) -> Tuple[Dict[str, Any], Set[str], Dict[str, str]]:
+def base_ignored(git: BaseGit, base: Dict[str, Tuple[str, str]], scratch: Path, paths: Sequence[str],
+                 facts: Dict[str, Any]) -> Set[str]:
+    """The paths among `paths` that the BASE's ignore rules cover. The rules are read from the
+    base commit, never from the agent's tree: every `.gitignore` the base tracks is written into
+    an otherwise empty directory and `git check-ignore` answers there (it needs no file to
+    exist). So a `.gitignore` the agent wrote or edited hides nothing (one holding `*` hid itself
+    and every new file next to it), and what the image build left in a directory the base
+    ignores (node_modules/, an egg-info) stays ignored whatever files it holds."""
+    rules = Path(scratch) / "base-ignore-rules"
+    rules.mkdir(parents=True, exist_ok=True)
+    for p, (mode, oid) in base.items():
+        if posixpath.basename(p) == GIT_IGNORE_BASENAME and mode.startswith("100"):
+            target = rules.joinpath(*_safe_parts(p))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(git.run("cat-file", "blob", oid))
+    askable = [p for p in paths if not p.startswith(":")]      # check-ignore reads a leading `:` as pathspec magic
+    if not askable:
+        return set()
+    try:
+        listed = git.run("check-ignore", "--no-index", "-z", "--stdin", literal=False, ok=(0, 1), work_tree=rules,
+                         input=b"\0".join(os.fsencode(p) for p in askable) + b"\0")
+    except PrestepError as e:              # count every untracked file rather than none
+        facts["check_ignore_failed"] = str(e)[:300]
+        return set()
+    return {os.fsdecode(x) for x in listed.split(b"\0") if x}
+
+
+def _diff_tracked(git: BaseGit, diff_path: Path) -> Set[str]:
+    """git's own diff of the tracked files against the base commit -> the paths it names; the
+    text goes to `diff_path`. The private index is the base tree, so this is tree against base."""
+    git.run("read-tree", "HEAD")
+    git.run("update-index", "-q", "--refresh", ok=(0, 1))
+    names = git.run("diff", *GIT_DIFF_ARGS, "--name-only", "-z", "HEAD")
+    with open(diff_path, "wb") as f:
+        git.run("diff", *GIT_DIFF_ARGS, "HEAD", stdout=f)
+    return {os.fsdecode(x) for x in names.split(b"\0") if x}
+
+
+def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, Tuple[str, str]],
+                       scratch: Path) -> Tuple[Dict[str, Any], Set[str], Dict[str, str]]:
     """Write agent.diff and agent.paths: the agent's edits against the BASE COMMIT (`base` is its
     entries), whatever the agent staged, committed, ignored or configured (K4). -> (facts for
     prestep.json, the touched paths, the walk of the tree as the agent left it).
 
-    Order matters: (1) the base's own entries and a walk of the tree, with no git ignore rule;
-    (2) git-steering files compared here and put back, so the next steps read the base's rules;
-    (3) links the transfer dropped are recreated (Harbor's upload leaves out a link that points
-    out of /app: a deletion nobody made); (4) git diffs the tracked files; (5) untracked files
-    the base's ignore rules do not cover are the new files, written as diffs here."""
+    Order matters: (1) a walk of the tree with no git ignore rule, and which untracked files the
+    BASE's rules ignore; (2) attributes files compared here and put back, so git reads tracked
+    files the way it did when the base was made; (3) links the transfer dropped are recreated
+    (Harbor's upload leaves out a link that points out of /app: a deletion nobody made); (4) git
+    diffs the tracked files; (5) untracked files the base's rules do not ignore are the new
+    files, written as diffs here."""
     facts: Dict[str, Any] = {}
     work = walk_tree(root)
     pieces: List[str] = []
     touched: Set[str] = set()
+    untracked = sorted(p for p in work if p not in base)
+    ignored = base_ignored(git, base, scratch, untracked, facts)
+    facts["ignored_by_base_rules"] = len(ignored)
 
-    # (2) git-steering files
-    steering = sorted(p for p in set(base) | set(work) if posixpath.basename(p) in GIT_STEERING_BASENAMES)
+    # (2) attributes files. One inside a directory the base ignores came with the image build (a
+    # package under node_modules/ ships its own): git read it when the base was made, nobody
+    # edited it, and it is left alone. The first real nop leg recorded such a file as an edit.
+    steering = sorted(p for p in set(base) | set(work)
+                      if posixpath.basename(p) in GIT_STEERING_BASENAMES and p not in ignored)
     changed_steering: List[str] = []
     for p in steering:
         if p in base and base[p][0] == "160000":       # a submodule of that name: nothing to read
@@ -1283,28 +1331,23 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path,
         os.unlink(os.path.join(str(root), p))
     facts["special_files_removed"] = special
 
-    # (4) tracked files, by git: the private index is the base tree, so this is tree against base
-    git.run("read-tree", "HEAD")
-    git.run("update-index", "-q", "--refresh", ok=(0, 1))
-    names = git.run("diff", *GIT_DIFF_ARGS, "--name-only", "-z", "HEAD")
-    touched.update(os.fsdecode(x) for x in names.split(b"\0") if x)
+    # (4) tracked files, by git. An ignored directory can still hold tracked files, and then an
+    # attributes file left alone in (2) reaches them: if git cannot diff, those are taken out and
+    # the diff is tried once more, so an attributes file there cannot unscore the trial.
     diff_path = Path(out_dir) / "agent.diff"
-    with open(diff_path, "wb") as f:
-        git.run("diff", *GIT_DIFF_ARGS, "HEAD", stdout=f)
+    try:
+        touched.update(_diff_tracked(git, diff_path))
+    except PrestepError:
+        left_alone = sorted(p for p in ignored if posixpath.basename(p) in GIT_STEERING_BASENAMES)
+        if not left_alone:
+            raise
+        for p in left_alone:
+            clear_path(root, p)
+        facts["ignored_attributes_removed"] = left_alone
+        touched.update(_diff_tracked(git, diff_path))
 
     # (5) new files: untracked, not ignored by the base's rules, not bytecode
-    untracked = sorted(p for p in work if p not in base and p not in changed_steering)
-    ignored: Set[str] = set()
-    askable = [p for p in untracked if not p.startswith(":")]
-    if askable:
-        try:
-            listed = git.run("check-ignore", "--no-index", "-z", "--stdin", literal=False, ok=(0, 1),
-                             input=b"\0".join(os.fsencode(p) for p in askable) + b"\0")
-            ignored = {os.fsdecode(x) for x in listed.split(b"\0") if x}
-        except PrestepError as e:          # count every untracked file rather than none
-            facts["check_ignore_failed"] = str(e)[:300]
-    new_files = [p for p in untracked if p not in ignored and not is_bytecode_path(p)]
-    facts["ignored_by_base_rules"] = len(ignored)
+    new_files = [p for p in untracked if p not in ignored and p not in changed_steering and not is_bytecode_path(p)]
     size = diff_path.stat().st_size
     for p in new_files:
         kind = work[p]
@@ -1371,7 +1414,7 @@ def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, cont
         git = BaseGit(base_git, app, Path(scratch) / "index")
         git.run("rev-parse", "--verify", "-q", "HEAD^{commit}")
         base = base_entries(git)
-        facts, touched, work = capture_agent_diff(git, Path(app), Path(verifier_dir), base)
+        facts, touched, work = capture_agent_diff(git, Path(app), Path(verifier_dir), base, Path(scratch))
         try:
             task = load_task(Path(tests_dir) / "task.json")
         except (OSError, ValueError) as e:

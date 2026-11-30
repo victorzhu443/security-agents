@@ -842,14 +842,21 @@ def test_agent_ignore_rules_hide_nothing(tmp_path, project, criteria, mutate, hi
     assert r["score"] == 0.0 and hidden_path in r["reasoning"]
 
 
-def test_agent_gitignore_is_recorded_then_put_back(tmp_path, project, criteria):
+def test_agent_gitignore_is_an_edit_and_its_rules_are_never_read(tmp_path, project, criteria):
     r, paths, diff, failed = _scope_after(tmp_path, project, criteria, _self_ignoring_gitignore)
-    repo = project["repo"]
     assert "pkg/hid/.gitignore" in paths and "+++ b/pkg/hid/.gitignore" in diff and "+*" in diff
-    assert not (repo / "pkg" / "hid" / ".gitignore").exists() and (repo / "pkg" / "hid" / "extra.py").exists()
     r, paths, diff, failed = _scope_after(tmp_path, project, criteria, _edited_root_gitignore)
-    assert ".gitignore" in paths and "+pkg/extra.py" in diff
-    assert (repo / ".gitignore").read_text() == "*.egg-info/\n"       # the base's rules are back
+    assert ".gitignore" in paths and "+pkg/extra.py" in diff and "pkg/extra.py" in paths
+    assert json.loads((tmp_path / "logs" / "verifier" / "prestep.json").read_text())["git_steering_reset"] == []
+
+
+def test_agent_gitattributes_is_recorded_then_put_back(tmp_path, project, criteria):
+    """Attributes do reach git's reading of tracked files, so the agent's are taken out before the
+    diff (and recorded as the edit they are)."""
+    r, paths, diff, failed = _scope_after(tmp_path, project, criteria, _hostile_gitattributes)
+    assert failed == "" and paths == ["tests/.gitattributes"] and "+* working-tree-encoding" in diff
+    assert not (project["repo"] / "tests" / ".gitattributes").exists()
+    assert json.loads((tmp_path / "logs" / "verifier" / "prestep.json").read_text())["git_steering_reset"] == ["tests/.gitattributes"]
 
 
 def _noprefix(repo):
@@ -1819,3 +1826,76 @@ def test_fp_reasoning_uses_the_same_reading_of_a_path(project):
     v, why = V.grade_fp(_report([{"path": ".\\pkg\\client.py:3"}, {"file": "client.py", "line": 9}, {"id": "F3"}]), neg)
     assert (v, why) == (0.0, "false positive: 3 class finding(s), 2 on fp_files: "
                              "['pkg/client.py:None (on fp_files)', 'client.py:9 (on fp_files)', '(no file)']")
+
+
+# --------------------------------------------------------------------- round 2: the first real container run
+
+def _dependency_dir_repo(tmp_path, tracked_inside=False):
+    """A project whose image build left a dependency directory the base's own .gitignore covers
+    (`npm install` at build: node_modules/, never committed), with packages that ship their own
+    `.gitattributes` and `.gitignore`. -> (repo, base git dir, contract, tests dir, verifier dir)."""
+    repo = tmp_path / "app"
+    dep = repo / "node_modules" / "fast-uri"
+    dep.mkdir(parents=True)
+    (repo / ".gitignore").write_text("node_modules/\n")
+    (repo / "a.py").write_text("x = 1\n")
+    (dep / ".gitattributes").write_text("* text=auto eol=lf\n")
+    (dep / ".gitignore").write_text("*.log\n")
+    (dep / "index.js").write_text("module.exports = 1\n")
+    (dep / "debug.log").write_text("log\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    if tracked_inside:
+        _git(repo, "add", "-f", "node_modules/fast-uri/index.js")
+    _git(repo, "commit", "-qm", "task")
+    shutil.copytree(repo / ".git", tmp_path / "base.git")
+    (tmp_path / "contract").write_text(calib.IMAGE_CONTRACT_VERSION + "\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "task.json").write_text("{}")
+    return repo, tmp_path / "base.git", tmp_path / "contract", tmp_path / "tests", tmp_path / "ver"
+
+
+def test_git_files_inside_a_base_ignored_directory_are_not_edits(tmp_path):
+    """First real nop leg (a task whose image runs `npm install`): agent.diff held one new file,
+    node_modules/fast-uri/.gitattributes, on a tree nobody edited; prestep.json said
+    git_steering_reset [that file], ignored_by_base_rules 8229, touched 1. The pre-step took every
+    .gitignore/.gitattributes in the tree for the agent's, also inside a directory the BASE's
+    ignore rules cover. Such a file is one more ignored file: left where it is, not recorded."""
+    repo, base_git, contract, tests_dir, ver = _dependency_dir_repo(tmp_path)
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert (ver / "agent.diff").read_text() == "" and V.read_paths(ver / "agent.paths") == []
+    assert facts["git_steering_reset"] == [] and facts["touched"] == 0 and facts["ignored_by_base_rules"] == 4
+    for kept in (".gitattributes", ".gitignore", "index.js", "debug.log"):
+        assert (repo / "node_modules" / "fast-uri" / kept).exists(), kept
+
+
+def test_agent_gitignore_cannot_widen_what_the_base_ignores(tmp_path):
+    """The ignore rules are the base's own files, read from the base commit: an agent's edit to the
+    root .gitignore, or a new one, neither hides a file nor is needed to be undone first."""
+    repo, base_git, contract, tests_dir, ver = _dependency_dir_repo(tmp_path)
+    (repo / ".gitignore").write_text("node_modules/\nextra.py\nsub/\n")
+    (repo / "extra.py").write_text("X = 1\n")
+    (repo / "sub").mkdir()
+    (repo / "sub" / ".gitignore").write_text("*\n")
+    (repo / "sub" / "hidden.py").write_text("X = 1\n")
+    (repo / "node_modules" / "fast-uri" / "new.js").write_text("1\n")     # under the base's own rule: stays unseen
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    assert V.read_paths(ver / "agent.paths") == [".gitignore", "extra.py", "sub/.gitignore", "sub/hidden.py"]
+    assert json.loads((ver / "prestep.json").read_text())["git_steering_reset"] == []
+
+
+def test_hostile_attributes_inside_an_ignored_directory_with_tracked_files(tmp_path):
+    """A base-ignored directory can still hold tracked files (force-added). An attributes file the
+    agent drops there makes `git diff` exit 128; it is taken out and the diff retried, so the
+    trial stays scored. On an untouched tree nothing is taken out."""
+    repo, base_git, contract, tests_dir, ver = _dependency_dir_repo(tmp_path, tracked_inside=True)
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert V.read_paths(ver / "agent.paths") == [] and "ignored_attributes_removed" not in facts
+    (repo / "node_modules" / "fast-uri" / ".gitattributes").write_text("* working-tree-encoding\n")
+    (repo / "a.py").write_text("x = 2\n")
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert V.read_paths(ver / "agent.paths") == ["a.py"]
+    assert facts["ignored_attributes_removed"] == ["node_modules/fast-uri/.gitattributes"]
