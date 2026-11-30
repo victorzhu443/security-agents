@@ -14,8 +14,8 @@ from evals.agent.types import Task
 from evals.calib import build, negatives
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_calib_build import (CANARY, SEND_FIXED, SEND_VULN, TEST_OK, TEST_OK2, URL, _base, _build_a9, _commit,  # noqa: E402
-                              _git, _repo)
+from test_calib_build import (CANARY, SEND_FIXED, SEND_VULN, SUB_PYPROJECT, TEST_OK, TEST_OK2, URL, _base, _build_a9,  # noqa: E402
+                              _commit, _git, _repo)
 
 
 def _kw(root: Path, **over) -> dict:
@@ -71,3 +71,18 @@ def test_a_negative_whose_clone_fails_keeps_its_earlier_task(tmp_path):
     with pytest.raises(negatives.NegativeExcluded) as e:
         negatives.build_negative(pos, kind="fixed", **_kw(tmp_path, work=tmp_path / "w2", tasks_dir=tmp_path / "t2"))
     assert e.value.reason == "clone_failed" and e.value.note and not (tmp_path / "t2").exists()
+
+
+# --------------------------------------------------------------------- K6: the suite directory
+
+def test_a_fixed_twin_runs_the_suite_that_holds_its_positives_fix_tests(tmp_path):
+    """K6 (B5): a twin's suite was detected like a clean project's, so langchain's twin ran
+    libs/core/tests/benchmarks while the fix tests are under libs/core/tests/unit_tests."""
+    repo = _repo(tmp_path, "mono")
+    _commit(repo, {"libs/core/pyproject.toml": SUB_PYPROJECT, "libs/core/core/__init__.py": "", "libs/core/core/send.py": SEND_VULN,
+                   "libs/core/tests/unit_tests/test_send.py": TEST_OK, "libs/core/tests/unit_tests/test_more.py": TEST_OK,
+                   "libs/core/tests/benchmarks/test_bench.py": TEST_OK}, "initial")
+    fix = _commit(repo, {"libs/core/core/send.py": SEND_FIXED, "libs/core/tests/unit_tests/test_send.py": TEST_OK2}, "check the destination")
+    pos = _positive(tmp_path, repo, fix_commit=fix)
+    neg = negatives.build_negative(pos, kind="fixed", **_kw(tmp_path))
+    assert neg.container_test == pos.container_test == ["python", "-m", "pytest", "libs/core/tests", "-q", "-x", "-p", "no:cacheprovider"]

@@ -30,7 +30,7 @@ import json
 import re
 import shlex
 import shutil
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from evals import calib
@@ -202,16 +202,17 @@ def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS
     fp_files = list(task.fix_files) if kind == "fixed" else http_calling_files(repo, commit)
     if not fp_files:
         raise NegativeExcluded("no_http_client_files")
-    suite = _b.suite_test_argv(repo, commit)
-    # tests measured to need the network (selection's `suite_deselect`, with `deselect_evidence`)
-    suite += [x for t in suite_deselect for x in ("--deselect", str(t))]
     tree = _b._tree(repo, commit)
-    suite_dir = suite[3].rstrip("/") + "/"
-    if not any(n.startswith(suite_dir) and _b._RUNNABLE_TEST.match(PurePosixPath(n).name) for n in tree):
-        raise NegativeExcluded("no_test_suite", suite[3])
-    cutoff = _b.commit_date(repo, commit)
+    # A twin runs the suite its positive runs: the directory that holds the fix tests, inside the
+    # same sub-project (K6). A clean project has no fix test; its directory is detected.
     test_files = [a for a in task.fix_test if a.endswith(".py")] if kind == "fixed" else []
     subdir = _b.project_subdir(sorted(tree), test_files) if test_files else ""
+    suite = _b.suite_test_argv(repo, commit, test_files, subdir)
+    if not _b.suite_has_tests(tree, suite[3]):
+        raise NegativeExcluded("no_test_suite", suite[3])
+    # tests measured to need the network (selection's `suite_deselect`, with `deselect_evidence`)
+    suite += [x for t in suite_deselect for x in ("--deselect", str(t))]
+    cutoff = _b.commit_date(repo, commit)
     base_image, install = _b.image_recipe(repo, commit, cutoff, sast_tools=sast_tools, install_mode=install_mode,
                                           subdir=subdir)
     library = task.library if kind == "fixed" else _b.detect_library(repo, commit, fp_files)

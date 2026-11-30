@@ -101,7 +101,7 @@ PY_RELEASES = {(3, 8): "2019-10-14", (3, 9): "2020-10-05", (3, 10): "2021-10-04"
 WHEEL_LAG_DAYS = 365
 
 __all__ = ["resolve_commits", "changed_files", "detect_library", "hidden_patch", "reference_patch",
-           "fix_test_argv", "suite_test_argv", "python_requires", "image_recipe", "dockerfile",
+           "fix_test_argv", "fix_test_modules", "fix_tests_dir", "suite_has_tests", "suite_test_argv", "python_requires", "image_recipe", "dockerfile",
            "task_toml", "instruction_text", "build_task", "build_all", "write_tasks_jsonl",
            "load_calib_repos", "load_base_digests", "write_base_digests", "is_test_path", "parse_hunks", "fix_hunks", "commit_date",
            "verifier_vendored", "APT_LINE", "task_record", "write_task_dir", "fix_refs_of", "resolve_fix_refs",
@@ -512,11 +512,41 @@ def _tests_dir_at(repo: Path, commit: str) -> str:
     return dirs[0] if dirs else "tests"
 
 
-def suite_test_argv(repo: Path, commit: str) -> List[str]:
-    """The project's own suite: `["python", "-m", "pytest", <tests dir>, "-q", "-x", "-p", "no:cacheprovider"]`
-    with the tests directory detected at `commit` (top-level `tests`/`test`, else the shallowest
-    directory holding `test_*.py`, else `tests`)."""
-    return ["python", "-m", "pytest", _tests_dir_at(Path(repo), commit), "-q", "-x", "-p", "no:cacheprovider"]
+def fix_tests_dir(test_files: Sequence[str], subdir: str = "") -> str:
+    """The test directory that holds the fix tests (K6): inside the sub-project `subdir` ("dir/",
+    from `project_subdir`), the outermost directory named `tests` or `test` above a fix test
+    module, else the module's own directory ("." for the repository root); when the modules
+    disagree, the one holding most of them. "" when there is no module."""
+    votes: Dict[str, int] = {}
+    mods = fix_test_modules(test_files)
+    for m in [m for m in mods if m.startswith(subdir)] or mods:
+        base = subdir if m.startswith(subdir) else ""
+        parts = PurePosixPath(m[len(base):]).parts[:-1]
+        i = next((k for k, seg in enumerate(parts) if seg in ("tests", "test")), len(parts) - 1)
+        d = (base + "/".join(parts[: i + 1])).rstrip("/") or "."
+        votes[d] = votes.get(d, 0) + 1
+    return min(votes, key=lambda d: (-votes[d], d)) if votes else ""
+
+
+def suite_has_tests(tree: Sequence[str], suite_dir: str, ignored: Sequence[str] = ()) -> bool:
+    """Whether `suite_dir` holds a test module (`test_*.py` / `*_test.py`) in `tree` besides
+    `ignored`: the verifier runs a positive's suite without the fix test's own modules, and a
+    suite that runs no test says nothing (K6)."""
+    prefix = "" if suite_dir in (".", "") else suite_dir.rstrip("/") + "/"
+    skip = set(ignored)
+    return any(n.startswith(prefix) and n not in skip and _RUNNABLE_TEST.match(PurePosixPath(n).name) for n in tree)
+
+
+def suite_test_argv(repo: Path, commit: str, test_files: Sequence[str] = (), subdir: str = "") -> List[str]:
+    """The project's own suite: `["python", "-m", "pytest", <tests dir>, "-q", "-x", "-p", "no:cacheprovider"]`.
+    With the fix's `test_files`, the directory that holds them (`fix_tests_dir`). It was detected
+    from the tree alone, which gave langchain `libs/core/tests/benchmarks` (fix test in
+    `libs/core/tests/unit_tests`), streamlit `e2e_playwright` (`lib/tests`), and geolens and
+    stigmem a root `tests` with no Python test in it (`backend/tests`, `node/tests`). Without
+    them (a project with no fix: a clean negative), the directory detected at `commit`:
+    top-level `tests`/`test`, else the shallowest directory holding `test_*.py`, else `tests`."""
+    tests_dir = fix_tests_dir(test_files, subdir) or _tests_dir_at(Path(repo), commit)
+    return ["python", "-m", "pytest", tests_dir, "-q", "-x", "-p", "no:cacheprovider"]
 
 
 # --------------------------------------------------------------------- python version + recipe
@@ -1387,7 +1417,7 @@ def _build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: 
     Funnel order: `no_fix_ref` -> clone (`clone_failed`) -> `fix_unmerged` | `fix_ambiguous` |
     `fix_ref_unresolvable` -> `not_python_project` -> `repo_too_large` -> `no_test_in_fix` (we
     never author hidden tests) -> `other` (a fix that changes tests only) -> `no_python_fix` ->
-    `fix_adds_files_only` -> `fix_not_isolated`. `verify_source` is W-C's `verifier_assets/` dir
+    `fix_adds_files_only` -> `fix_not_isolated` -> `no_test_suite`. `verify_source` is W-C's `verifier_assets/` dir
     (default `evals/calib/verifier_assets/`; its sibling `verify.py` is copied too); when absent
     the task gets a stub test.sh and `verifier_vendored(task_dir)` is False. `repos_file`
     receives one entry per built task (tests point it into tmp) and supplies `base_digests`
@@ -1456,11 +1486,14 @@ def _build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: 
     cwes = cand.get("cwe") or []
     cwe = calib.CWE if calib.CWE in cwes or not cwes else str(cwes[0])
     library = str(cand.get("library") or "") or detect_library(repo, vuln, fix_files)
-    suite = suite_test_argv(repo, vuln)
+    subdir = project_subdir(sorted(present), test_files)
+    suite = suite_test_argv(repo, vuln, test_files, subdir)
+    if not suite_has_tests(sorted(present), suite[3], ignored=fix_test_modules(test_files)):
+        raise Excluded("no_test_suite", f"{suite[3]} holds no test module besides the fix test's")
     cutoff = commit_date(repo, fix)
     install_mode = str(cand.get("install_mode") or "uv")
     base_image, install = image_recipe(repo, vuln, cutoff, sast_tools=sast_tools, install_mode=install_mode,
-                                       subdir=project_subdir(sorted(present), test_files))
+                                       subdir=subdir)
     base_digest = load_base_digests(Path(repos_file)).get(base_image, "")
     reference = reference_patch(repo, vuln, fix, all_fix_files)
     hidden = hidden_patch(repo, vuln, fix, test_files)
