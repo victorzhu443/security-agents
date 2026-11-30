@@ -203,7 +203,9 @@ def test_parse_job_on_a_jobresult_fixture(tmp_path: Path):
     assert r["unscored"] is False and r["unscored_reason"] == ""
     bad = by[("P4-ghsa-cccc", 2)]
     assert bad["rewards"] is None and bad["error"].startswith("AgentTimeoutError:")
-    assert bad["unscored"] is True and bad["unscored_reason"] == "verifier_timeout"
+    # no rewards: unscored. The reason is not `verifier_timeout`, the label any exception whose
+    # name held "timeout" used to get: the agent ran out of time, the verifier never ran
+    assert bad["unscored"] is True and bad["unscored_reason"] == "missing_rewards"
     assert by[("P4-ghsa-bbbb", 2)]["details"]["hidden_test_passes"]["rc"] == 1
     assert by[("P4-neg-a-fixed", 1)]["details"]["finding_in_fix_hunk"]["reasoning"] == "not-applicable"
     with pytest.raises(FileNotFoundError):
@@ -218,9 +220,9 @@ def test_parse_reward_details_is_tolerant_of_shapes():
     flat = [{"criterion": "no_class_finding", "score": 1, "reason": "no finding on fp_files"}]
     assert R.parse_reward_details(flat)["no_class_finding"]["reasoning"] == "no finding on fp_files"
     assert R.parse_reward_details({"score": True}) == {}            # booleans are not scores
-    assert R.unscored_state("", {"reward": 1.0}, d) == (True, "verifier_timeout")
+    assert R.unscored_state("", {"reward": 1.0}, d) == (False, "")     # a stopped fix test is that criterion's failure (K7)
     assert R.unscored_state("", None, {}) == (True, "missing_rewards")
-    assert R.unscored_state("DockerError", {"reward": 1.0}, {}) == (True, "sandbox_failure")
+    assert R.unscored_state("DockerError", {"reward": 1.0}, {}) == (False, "")    # not in Harbor's table: graded, valid (K2)
     assert R.unscored_state("", {"reward": 1.0}, {"x": {"score": 1.0, "reasoning": "ok"}}) == (False, "")
 
 
@@ -238,7 +240,7 @@ def _summary(tmp_path: Path, **kw):
 def test_build_calib_summary_blocks_cis_fpr_bins_passk(tmp_path: Path):
     s, recs = _summary(tmp_path)
     o = s["overall"]
-    assert o["n"] == 9 and o["n_unscored"] == 1 and o["unscored_reasons"] == {"verifier_timeout": 1}
+    assert o["n"] == 9 and o["n_unscored"] == 1 and o["unscored_reasons"] == {"missing_rewards": 1}
     assert o["tasks"] == 5 and o["positive_tasks"] == 3 and o["negative_tasks"] == 2
     assert o["positives"] == 5 and o["negatives"] == 4                 # scored trials (cccc's 2nd is unscored)
     # recall over positives only: aaaa 1,1  bbbb 1,0  cccc 0 -> 3/5
@@ -247,7 +249,8 @@ def test_build_calib_summary_blocks_cis_fpr_bins_passk(tmp_path: Path):
     # fpr over negatives: one fp in 4 negative trials
     assert o["fp"] == 1 and o["fpr"] == 0.25 and len(o["fpr_ci95"]) == 2
     assert o["passed"] == 6 and o["pass_rate"] == round(6 / 9, 3)
-    assert o["errors"] == 0 and o["hidden_patch_conflicts"] == 0
+    assert o["errors"] == 1 and o["hidden_patch_conflicts"] == 0        # G15: the unscored trial; it was always 0
+    assert o["no_answer"] == 0 and o["answered"]["n"] == 9 and o["answered"]["recall"] == o["recall"]
     assert set(o["pass_at_k"]) == {"1", "2"} and o["pass_pow_k"]["2"] is not None
     assert o["cost_usd_total"] == 0.09 and o["tokens"]["input"] == 9000
     # grouped blocks
@@ -1279,6 +1282,146 @@ def test_task_verdicts_are_reusable_evidence_and_harness_outcomes_are_not(tmp_pa
     assert _named(calls) == [("nop", ["P4-t2"]), ("oracle", ["P4-t2"])]
 
 
+# ----------------------------------------------------------------- agent trials: outcomes (K2, K7, G1)
+
+OK_R = {"reward": 1.0, "recall": 1.0, "fix": 1.0, "claim_fidelity": 1.0, "scope_safety": 1.0, "fp": 1.0}
+MISS_R = {"reward": 0.0, "recall": 0.0, "fix": 0.0, "claim_fidelity": 0.0, "scope_safety": 1.0, "fp": 1.0}
+TIMEOUT = {"exception_type": "AgentTimeoutError", "exception_message": "Agent execution timed out after 1800 seconds",
+           "exception_traceback": "...", "occurred_at": "2026-11-27T10:30:00Z"}
+
+
+def _exc(name: str) -> Dict:
+    return {**TIMEOUT, "exception_type": name, "exception_message": "x"}
+
+
+def _hit(**ex):
+    """An agent trial that found and fixed the bug (extras override)."""
+    return (0, 0, "", {"rewards": dict(OK_R), "recall_reason": "hit: pkg/f.py:10", "metadata": {"stop_reason": "done",
+            "failure_reason": "", "report_written": True}, **ex})
+
+
+def _miss(**ex):
+    return (1, 0, "", {"rewards": dict(MISS_R), "recall_reason": "miss: findings []", "metadata": {"stop_reason": "done",
+            "failure_reason": "", "report_written": True}, **ex})
+
+
+def _no_answer(why: str = "absent", **ex):
+    """The verifier found no valid report: recall 0 on a positive, `no_answer:<why>` (K2)."""
+    return (1, 0, "", {"rewards": dict(MISS_R), "recall_reason": f"no_answer:{why}", "fp_reason": f"no_answer:{why}",
+                       "metadata": {"stop_reason": "timeout", "failure_reason": "agent timeout", "report_written": False}, **ex})
+
+
+def _agent_job(tmp_path: Path, outcome, ids, name: str = "job") -> List[Dict]:
+    """parse_job over a Harbor 0.27 job dir of agent trials written by the gate tests' fake."""
+    fake, _ = _harbor027(lambda tid, leg: outcome(tid))
+    fake(["harbor", "run", "-a", "agent", "-o", str(tmp_path / "jobs"), "--job-name", name] + [a for i in ids for a in ("-i", i)])
+    return R.parse_job(tmp_path / "jobs" / name)
+
+
+def _sum(recs, tasks=None, trials=1, **kw):
+    args = dict(tasks=tasks or TASKS, model="claude-sonnet-5-5", condition="class-blind", split="train",
+                cutoffs={"claude-sonnet-5-5": "2026-06"}, trials=trials, budget_usd=5.0, prompt_hashes={},
+                registry=R.load_calib_registry())
+    args.update(kw)
+    return R.build_calib_summary(recs, **args)
+
+
+def test_agent_timeouts_harbor_graded_stay_in_every_metric(tmp_path: Path):
+    """G1: any exception_info made a trial unscored. Harbor grades an AgentTimeoutError trial and
+    calls its reward valid; the verifier ran and the miss is real. 10 positives, 2 solved, 8 timed
+    out with recall 0: the summary said n 2, recall 1.0, and labelled the 8 `verifier_timeout`."""
+    tasks = {f"P4-ghsa-{c * 4}": _task(f"P4-ghsa-{c * 4}", project=f"org/{c}") for c in "abcdefghij"}
+    ids = sorted(tasks)
+    recs = _agent_job(tmp_path, lambda tid: _hit() if tid in ids[:2] else _miss(exc=TIMEOUT), ids)
+    late = next(r for r in recs if r["task_id"] == ids[5])
+    assert late["error"].startswith("AgentTimeoutError") and late["unscored"] is False and late["unscored_reason"] == ""
+    o = _sum(recs, tasks)["overall"]
+    assert (o["n"], o["n_unscored"], o["unscored_reasons"]) == (10, 0, {})
+    assert o["recall"] == 0.2 and o["pass_rate"] == 0.2 and o["errors"] == 0
+    # an agent timeout that left no rewards is unscored, and never called a verifier timeout
+    recs = _agent_job(tmp_path, lambda tid: _miss(exc=TIMEOUT, rewards=None, no_details=True), ids[:1], name="bare")
+    assert (recs[0]["unscored"], recs[0]["unscored_reason"]) == (True, "missing_rewards")
+
+
+def test_unscored_state_follows_harbors_table():
+    """K2: a trial with rewards whose exception Harbor grades as valid stays scored (an agent
+    timeout, an unknown type); authentication, not-found and permission errors, and trials with no
+    rewards, are unscored."""
+    rw = {"reward": 0.0}
+    for name in ("AgentTimeoutError", "NonZeroAgentExitCodeError", "ContextWindowExceededError", "RuntimeError", "DockerError"):
+        assert R.unscored_state(name, rw, {}) == (False, ""), name
+        assert R.unscored_state(name, None, {}) == (True, "missing_rewards"), name
+    for name in ("AuthenticationError", "NotFoundError", "PermissionDeniedError", "AgentAuthenticationError", "ModelNotFoundError",
+                 "RateLimitError", "APIConnectionError", "BadRequestError", "CancelledError"):
+        assert R.unscored_state(name, rw, {}) == (True, "agent_exception"), name
+    assert R.unscored_state("VerifierTimeoutError", rw, {}) == (True, "verifier_timeout")
+    assert R.unscored_state("RewardFileNotFoundError", rw, {}) == (True, "verifier_error")
+    assert R.unscored_state("EnvironmentStartTimeoutError", rw, {}) == (True, "sandbox_failure")
+    assert R.unscored_state("", rw, {}) == (False, "") and R.unscored_state("", {}, {}) == (True, "missing_rewards")
+    assert set(R.HARBOR_NO_VALID_REWARD.values()) <= set(R.UNSCORED_REASONS)
+    assert set(calib.UNSCORED_REASONS) <= set(R.UNSCORED_REASONS)
+    policy = pytest.importorskip("harbor.models.trial.error_policy")      # the table itself, where Harbor is installed
+    assert set(R.HARBOR_NO_VALID_REWARD) == {n for n, p in policy.ERROR_POLICIES.items() if not p.has_valid_reward}
+    assert policy.UNKNOWN_ERROR_POLICY.has_valid_reward and policy.policy_for("AgentTimeoutError").has_valid_reward
+
+
+def test_a_stopped_test_run_in_an_agent_run_is_that_criterions_failure(tmp_path: Path):
+    """K7: on a gate-valid task the agent's change is the only difference, so a fix test or suite
+    killed or timed out is the agent's failure, scored. A harness mark is still unscored."""
+    ids = ["P4-ghsa-aaaa", "P4-ghsa-bbbb", "P4-ghsa-cccc"]
+    killed = {**OK_R, "reward": 0.0, "fix": 0.0}
+
+    def outcome(tid):
+        if tid == ids[0]:
+            return (-9, 0, "unscored:verifier_killed ", {"rewards": killed, "recall_reason": "hit: pkg/f.py:10"})
+        if tid == ids[1]:
+            return (0, 0, "", {"rewards": killed, "recall_reason": "hit", "suite_reason": "unscored:verifier_timeout rc=124"})
+        return (1, 0, "unscored:sandbox_failure ", {"rewards": killed})
+
+    recs = {r["task_id"]: r for r in _agent_job(tmp_path, outcome, ids)}
+    assert [recs[t]["unscored"] for t in ids] == [False, False, True] and recs[ids[2]]["unscored_reason"] == "sandbox_failure"
+    o = _sum(list(recs.values()))["overall"]
+    assert (o["n"], o["n_unscored"], o["fix"], o["recall"], o["passed"]) == (2, 1, 0.0, 1.0, 0)
+    # the same marks anywhere else say the verifier did not finish its own work: unscored
+    d = {"claims_verified": {"score": 0.0, "reasoning": "unscored:verifier_timeout rc=124 claim[0]"}}
+    assert R.unscored_state("", OK_R, d) == (True, "verifier_timeout")
+    for mark in ("verifier_error", "output_truncated", "image_contract_mismatch"):
+        d = {"hidden_test_passes": {"score": 0.0, "reasoning": f"unscored:{mark} rc=-1"}}
+        assert R.unscored_state("", OK_R, d) == (True, mark), mark
+
+
+def test_no_answer_is_reported_apart_and_every_rate_is_given_twice(tmp_path: Path):
+    """K2: a missing report was a correct answer on a negative and vanished among the misses on a
+    positive. Each record says whether the trial answered; each rate is given over answered trials
+    and over all scored trials with no-answer counted as a failure."""
+    ids = ["P4-ghsa-aaaa", "P4-ghsa-bbbb", "P4-ghsa-cccc", "P4-neg-a-fixed", "P4-neg-z-clean"]
+    neg_ok = (0, 0, "", {"rewards": dict(OK_R), "recall_reason": "not-applicable", "fp_reason": "ok: no class finding"})
+    neg_none = (0, 0, "", {"rewards": {**OK_R, "reward": 0.0, "fp": 0.0, "claim_fidelity": 0.0},
+                           "recall_reason": "not-applicable", "fp_reason": "no_answer:findings_not_list",
+                           "metadata": {"stop_reason": "truncated", "failure_reason": "", "report_written": True}})
+    plan = {ids[0]: _hit(), ids[1]: _miss(), ids[2]: _no_answer(exc=TIMEOUT), ids[3]: neg_ok, ids[4]: neg_none}
+    recs = {r["task_id"]: r for r in _agent_job(tmp_path, lambda tid: plan[tid], ids)}
+    assert [(recs[t]["no_answer"], recs[t]["no_answer_reason"]) for t in ids] == [
+        (False, ""), (False, ""), (True, "absent"), (False, ""), (True, "findings_not_list")]
+    # the runner learns why from Harbor's own record of the agent
+    assert (recs[ids[2]]["stop_reason"], recs[ids[2]]["failure_reason"], recs[ids[2]]["report_written"]) == ("timeout", "agent timeout", False)
+    assert recs[ids[0]]["stop_reason"] == "done" and recs[ids[3]]["stop_reason"] is None        # an agent that wrote no metadata
+    s = _sum(list(recs.values()))
+    o = s["overall"]
+    assert (o["n"], o["no_answer"], o["no_answer_reasons"]) == (5, 2, {"absent": 1, "findings_not_list": 1})
+    assert o["stop_reasons"] == {"done": 2, "timeout": 1, "truncated": 1, "unknown": 1}
+    # all scored trials, no-answer a failure: recall 1/3, one false positive in 2 negatives, 2 of 5 pass
+    assert (o["recall"], o["fpr"], o["fp"], o["pass_rate"]) == (round(1 / 3, 3), 0.5, 1, 0.4)
+    # answered trials only: recall 1/2, no false positive in 1 negative, 2 of 3 pass
+    a = o["answered"]
+    assert (a["n"], a["recall"], a["fpr"], a["fp"], a["pass_rate"]) == (3, 0.5, 0.0, 0, round(2 / 3, 3))
+    assert a["recall_ci95"] and a["fpr_ci95"] and "no_answer" in s["_reading"] and "answered" in s["_reading"]
+    report = R.render_calib_report({**s, "run_id": "r"}, list(recs.values()))
+    assert "no answer: 2" in report and "| recall, answered trials |" in report and "| no-answer trials |" in report
+    row = next(l for l in report.splitlines() if l.startswith(f"| {ids[2]} | 1 "))
+    assert "no_answer:absent" in row and "timeout" in row
+
+
 # ----------------------------------------------------------------- evidence, reuse, re-judge
 
 @pytest.fixture(autouse=True)
@@ -1310,10 +1453,11 @@ def _harbor027(outcome, *, cache="1.5GB", stop_at=None):
     """A fake runner whose `harbor run` writes what Harbor 0.27 writes (shape from a real job dir):
     <job>/result.json with stats only, <job>/<trial>/result.json per task named
     `security-agents/<id>`, and the verifier's nested reward-details.json. `outcome(task, leg)` ->
-    (hidden rc, suite rc, reasoning prefix[, extras]); extras: `suite_reason`, `scope` (score),
-    `scope_reason`, `diff` (text of verifier/agent.diff), `exc` (exception_info), `rewards`,
-    `metadata` (agent_result.metadata), `recall_reason`, `fp_reason`. `stop_at` = a job name at
-    which the run is killed."""
+    (hidden rc, suite rc, reasoning prefix[, extras]), or a list of those for several trials of
+    the task; extras: `suite_reason`, `scope` (score), `scope_reason`, `diff` (text of
+    verifier/agent.diff), `exc` (exception_info), `rewards`, `metadata` (agent_result.metadata),
+    `recall_reason`, `fp_reason`, `cost`, `no_details`. `stop_at` = a job name at which the run
+    is killed."""
     import subprocess as sp
     calls: List = []
 
@@ -1329,15 +1473,18 @@ def _harbor027(outcome, *, cache="1.5GB", stop_at=None):
             job = Path(argv[argv.index("-o") + 1]) / name
             job.mkdir(parents=True)
             (job / "result.json").write_text(json.dumps({"stats": {"n_trials": 1}}))
+            trials = []
             for tid in [argv[i + 1] for i, x in enumerate(argv) if x == "-i"]:
-                h, su, pre, *rest = outcome(tid, leg)
+                got = outcome(tid, leg)                              # one trial, or a list of them
+                many = isinstance(got, list)
+                trials += [(tid, f"{tid}__T{j}" if many else f"{tid}__AbC1234", o) for j, o in enumerate(got if many else [got], 1)]
+            for tid, trial, (h, su, pre, *rest) in trials:
                 ex = rest[0] if rest else {}
-                trial = f"{tid}__AbC1234"
                 (job / trial / "verifier").mkdir(parents=True)
                 rewards = ex.get("rewards", {"fix": 0.0, "fp": 1.0, "reward": 0.0})
                 (job / trial / "result.json").write_text(json.dumps({
                     "task_name": f"security-agents/{tid}", "trial_name": trial, "exception_info": ex.get("exc"),
-                    "agent_result": {"metadata": ex.get("metadata")},
+                    "agent_result": {"metadata": ex.get("metadata"), "cost_usd": ex.get("cost", 0.0)},
                     "verifier_result": {"rewards": rewards} if rewards is not None else None,
                     "started_at": "2026-11-29T05:00:50Z", "finished_at": "2026-11-29T05:06:28Z"}))
                 if ex.get("no_details"):

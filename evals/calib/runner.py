@@ -71,6 +71,7 @@ from ..agent.types import SCORE_NAMES, SPLITS, Task, ValidityResult
 from ..metrics import fmt_ci, fpr, pass_at_k, pass_pow_k, wilson_ci
 from ..registry import canary as registry_canary
 from ..run import RESULTS, git_sha, make_run_id, toolkit_version
+from . import UNSCORED_REASONS as VERIFIER_UNSCORED_REASONS
 from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, EVAL_ID, HARBOR_VERSION, NO_ANSWER_PREFIX, NO_TEST_RAN,
                NOT_APPLICABLE, REASON_RC_PREFIX, REGISTRY_FILE, REPO, REWARD_DIMENSIONS, SELECTION_FILE, TASKS_DIR,
                TASKS_JSONL, UNSCORED_PREFIX)
@@ -273,28 +274,71 @@ def parse_reward_details(obj: Any) -> Dict[str, Dict[str, Any]]:
     return out
 
 
-UNSCORED_REASONS = ("verifier_timeout", "sandbox_failure", "output_truncated", "missing_rewards", "agent_exception")
-_EXC_TO_REASON = (("timeout", "verifier_timeout"), ("environment", "sandbox_failure"), ("docker", "sandbox_failure"),
-                  ("sandbox", "sandbox_failure"), ("verifier", "verifier_timeout"))
+#: Why a trial is in no metric: the verifier's marks (evals.calib.UNSCORED_REASONS), the image
+#: contract (K4), and the two reasons only the runner can see.
+UNSCORED_REASONS = VERIFIER_UNSCORED_REASONS + ("image_contract_mismatch", "missing_rewards", "agent_exception")
+
+#: Harbor 0.27.0's failure table (harbor.models.trial.error_policy), copied because this module
+#: never imports harbor: the exception types whose trial has NO valid reward, with the reason
+#: reported for each. Every other type, an unknown one included, is graded and its reward valid:
+#: an agent that ran out of time (AgentTimeoutError) was verified, and the miss is real. Treating
+#: any exception as unscored left 2 of 10 trials in a summary that then said recall 1.0.
+#: A test pins this against Harbor's own table where Harbor is installed.
+HARBOR_NO_VALID_REWARD: Dict[str, str] = {
+    # the sandbox never held a gradable trial
+    **dict.fromkeys(("EnvironmentStartTimeoutError", "SandboxBuildFailedError", "AgentSetupTimeoutError", "HealthcheckError",
+                     "SandboxLikelyOutOfMemoryError", "MemoryLimitExceededError", "SSHAccessError", "GKEExecStreamClosedError",
+                     "GKEPodNotFoundError", "RuntimeRequestError", "AddTestsDirError", "DownloadVerifierDirError"),
+                    "sandbox_failure"),
+    # the model API failed under the agent, or the agent could not be run as configured
+    **dict.fromkeys(("ApiError", "ApiRateLimitError", "ApiInternalServerError", "ApiOverloadedError", "ApiConnectionClosedError",
+                     "ApiResponseStalledError", "UnknownApiError", "NetworkConnectionError", "ApiConnectionError",
+                     "ApiUsageLimitError", "RateLimitError", "InternalServerError", "ServiceUnavailableError",
+                     "APIConnectionError", "APIError", "Timeout", "UnsupportedModelParametersError", "BadRequestError",
+                     "UnprocessableEntityError", "UnsupportedParamsError", "APIResponseValidationError", "BudgetExceededError",
+                     "AgentAuthenticationError", "ModelNotFoundError", "ApiProviderResourceNotFoundError",
+                     "AgentVersionTooOldError", "AuthenticationError", "PermissionDeniedError", "NotFoundError",
+                     "ServiceOperationsUnsupportedError", "VercelScopeError", "DspyImportError", "MissingExtraError",
+                     "RegradeError", "CancelledError"), "agent_exception"),
+    # Harbor's own verifier step failed
+    "VerifierTimeoutError": "verifier_timeout",
+    **dict.fromkeys(("RewardFileNotFoundError", "RewardFileEmptyError", "VerifierOutputParseError"), "verifier_error"),
+}
 
 
 def unscored_state(exc_type: str, rewards: Optional[Dict], details: Dict[str, Dict[str, Any]]) -> Tuple[bool, str]:
-    """A7 §6.10: a trial is unscored when Harbor recorded an exception, when the rewards are
-    missing, or when any criterion's reasoning starts with `unscored:`. A hung test is never a
-    miss. -> (unscored, reason) with reason in UNSCORED_REASONS or ""."""
-    for d in details.values():
-        reasoning = str(d.get("reasoning") or "")
-        if reasoning.startswith("unscored:"):
-            tag = reasoning.split(":", 1)[1].split()[0] if ":" in reasoning else ""
-            return True, tag if tag in UNSCORED_REASONS else "verifier_timeout"
-    if exc_type:
-        low = exc_type.lower()
-        for needle, reason in _EXC_TO_REASON:
-            if needle in low:
-                return True, reason
-        return True, "agent_exception"
+    """Is the trial in no metric? -> (unscored, reason) with reason in UNSCORED_REASONS or "".
+
+    Unscored: a criterion carries a harness mark (`unscored:sandbox_failure`, `verifier_error`,
+    `output_truncated`, the image contract); an exception Harbor's table gives no valid reward
+    (authentication, not-found, permission and other API errors, a failed sandbox or verifier
+    step); or there are no rewards. Scored: everything else, an agent timeout or an unknown
+    exception with rewards included (K2), and a fix test or suite the verifier had to stop
+    (`verifier_killed`, `verifier_timeout`): run_calib runs gate-valid tasks only, whose untouched
+    tree fits the envelope, so the stop is the agent's doing and that criterion's failure (K7)."""
+    for name in details:
+        f = criterion_fact({"details": details}, name)
+        if f["state"] == "stopped" and not (f["why"] in GATE_STOP_REASONS and name in FIX_CRITERIA):
+            return True, f["why"]
+    if exc_type in HARBOR_NO_VALID_REWARD:
+        return True, HARBOR_NO_VALID_REWARD[exc_type]
     if not isinstance(rewards, dict) or not rewards:
         return True, "missing_rewards"
+    return False, ""
+
+
+#: K2. The two criteria that read the report: recall on a positive, fp on a negative.
+ANSWER_CRITERIA = ("finding_in_fix_hunk", "no_class_finding")
+
+
+def no_answer_state(details: Dict[str, Dict[str, Any]]) -> Tuple[bool, str]:
+    """Did the verifier find no valid report? -> (no_answer, why), read from the `no_answer:<why>`
+    first token of the recall or fp criterion (K2). No answer is not an answer: it is scored (the
+    miss is real) and reported apart from an agent that looked and reported nothing."""
+    for name in ANSWER_CRITERIA:
+        tokens = str((details.get(name) or {}).get("reasoning") or "").split()
+        if tokens and tokens[0].startswith(NO_ANSWER_PREFIX):
+            return True, tokens[0][len(NO_ANSWER_PREFIX):]
     return False, ""
 
 
@@ -315,9 +359,12 @@ def _answer_from_report(trial_dir: Path) -> Optional[Dict]:
 def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> List[Dict]:
     """Harbor `<job>/result.json` (JobResult) -> one record per trial, in Inspect's Score shape (A7):
     {task_id, trial, trial_name, value (= rewards dict), rewards, answer, explanation, metadata,
-    unscored, unscored_reason, details, cost_usd, tokens{input,cache,output}, error, elapsed_s,
-    agent, agent_version, model}. `details` comes from `<job>/<trial_name>/verifier/reward-details.json`
-    when present; `metadata` carries the rc values plus whatever the caller passes (backend, network)."""
+    unscored, unscored_reason, no_answer, no_answer_reason, stop_reason, failure_reason,
+    report_written, details, cost_usd, tokens{input,cache,output}, error, elapsed_s, agent,
+    agent_version, model}. `details` comes from `<job>/<trial_name>/verifier/reward-details.json`
+    when present; `metadata` carries the rc values plus whatever the caller passes (backend,
+    network). `stop_reason`, `failure_reason` and `report_written` are the agent's own account,
+    from `agent_result.metadata` (K2; None for an agent that writes none)."""
     job_dir = Path(job_dir)
     result_file = job_dir / "result.json"
     if not result_file.is_file():
@@ -352,6 +399,8 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
             except (OSError, ValueError):
                 details = {}
         unscored, reason = unscored_state(exc_type, rewards, details)
+        no_answer, no_answer_reason = no_answer_state(details)
+        agent_meta = ar.get("metadata") if isinstance(ar.get("metadata"), dict) else {}
         info = tr.get("agent_info") or {}
         diff_file = job_dir / trial_name / "verifier" / "agent.diff"
         out.append({
@@ -362,6 +411,9 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
             "metadata": {**(metadata or {}), "rc": {k: v.get("rc") for k, v in sorted(details.items()) if v.get("rc") is not None},
                          "agent_version": info.get("version"), "exception_type": exc_type or None},
             "unscored": unscored, "unscored_reason": reason,
+            "no_answer": no_answer, "no_answer_reason": no_answer_reason,
+            "stop_reason": agent_meta.get("stop_reason"), "failure_reason": agent_meta.get("failure_reason"),
+            "report_written": agent_meta.get("report_written"),
             "details": details,
             # bytes of the diff the verifier captured (K4), None when Harbor kept no such file
             "agent_diff_bytes": diff_file.stat().st_size if diff_file.is_file() else None,
@@ -378,17 +430,24 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
 # ----------------------------------------------------------------- outcomes and summary
 
 def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCORE_NAMES) -> Dict:
-    """One trial's scored outcome. Positive: passed iff every score in `requires` is 1.0.
-    Negative: passed iff `fp` is 1.0 (no class finding) and every score in `requires` other
-    than recall is 1.0. No rewards or a Harbor exception -> error, all scores 0, not passed.
-    recall on a negative and fp on a positive are "not-applicable" and reported as None."""
+    """One trial's outcome. Positive: passed iff every score in `requires` is 1.0. Negative:
+    passed iff `fp` is 1.0 (no class finding) and every score in `requires` other than recall is
+    1.0. An unscored trial (`unscored_state`) has all scores 0, is not passed and enters no
+    metric; a Harbor exception alone does not make a trial unscored (K2). recall on a negative and
+    fp on a positive are "not-applicable" and reported as None. `no_answer`: the verifier found no
+    valid report; the trial is scored and reported apart."""
     is_neg = bool(task.is_negative) if task is not None else bool((rec.get("rewards") or {}).get("is_negative", 0))
     rewards = rec.get("rewards")
+    details = rec.get("details") or {}
     if "unscored" in rec:
         unscored, unscored_reason = bool(rec["unscored"]), str(rec.get("unscored_reason") or "")
     else:
-        unscored, unscored_reason = unscored_state(str(rec.get("error") or "").split(":")[0], rewards, rec.get("details") or {})
-    error = unscored or bool(rec.get("error")) or not isinstance(rewards, dict)
+        unscored, unscored_reason = unscored_state(str(rec.get("error") or "").split(":")[0], rewards, details)
+    error = unscored or not isinstance(rewards, dict)
+    if "no_answer" in rec:
+        no_answer, no_answer_reason = bool(rec["no_answer"]), str(rec.get("no_answer_reason") or "")
+    else:
+        no_answer, no_answer_reason = no_answer_state(details)
     scores: Dict[str, Optional[float]] = {}
     for s in SCORE_NAMES:
         scores[s] = 0.0 if error else float(rewards.get(s, 0.0))
@@ -401,11 +460,16 @@ def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCO
     else:
         fp = None
         passed = (not error) and all((scores[s] or 0.0) >= 1.0 for s in requires)
-    details = rec.get("details") or {}
     conflict = any("conflict" in str(d.get("reasoning") or "").lower() for d in details.values())
+    note = rec.get("error") or ""
+    if unscored:
+        note = f"unscored:{unscored_reason}" + (f" ({note})" if note else "")
+    elif no_answer:
+        note = f"no_answer:{no_answer_reason}" + (f" ({note})" if note else "")
     return {"task_id": rec["task_id"], "trial": rec.get("trial", 1), "is_negative": is_neg, "error": error,
             "unscored": unscored, "unscored_reason": unscored_reason,
-            "error_text": rec.get("error") or (f"unscored:{unscored_reason}" if unscored else ""),
+            "no_answer": (not unscored) and no_answer, "no_answer_reason": no_answer_reason,
+            "stop_reason": rec.get("stop_reason"), "error_text": note,
             "scores": scores, "fp": fp, "passed": bool(passed), "hidden_patch_conflict": conflict,
             "cost_usd": float(rec.get("cost_usd") or 0.0), "tokens": dict(rec.get("tokens") or {}),
             "reward": None if error else float(rewards.get("reward", 0.0))}
@@ -426,20 +490,14 @@ def _stderr(outs: List[Dict], value: Callable[[Dict], Optional[float]]) -> Optio
     return round(clustered_stderr(per), 4) if len(per) >= 2 else None
 
 
-def _block(all_outs: List[Dict], trials: int) -> Dict:
-    outs = [o for o in all_outs if not o.get("unscored")]          # A7: unscored trials enter no metric
-    n_unscored = len(all_outs) - len(outs)
+def _rates(outs: List[Dict], trials: int) -> Dict[str, Any]:
+    """Every rate of a block over the trials given: pass rate, recall (positives), fix, claim
+    fidelity, scope safety, FPR (negatives), pass@k and pass^k, each with its interval."""
     n = len(outs)
     pos = [o for o in outs if not o["is_negative"]]
     neg = [o for o in outs if o["is_negative"]]
-    task_ids = {o["task_id"] for o in outs}
     passed = sum(1 for o in outs if o["passed"])
-    b: Dict[str, Any] = {"n": n, "n_unscored": n_unscored,
-                         "unscored_reasons": dict(sorted(Counter(o["unscored_reason"] for o in all_outs if o.get("unscored")).items())),
-                         "tasks": len(task_ids), "positive_tasks": len({o["task_id"] for o in pos}),
-                         "negative_tasks": len({o["task_id"] for o in neg}), "positives": len(pos), "negatives": len(neg),
-                         "trials": trials, "passed": passed,
-                         "pass_rate": round(passed / n, 3) if n else None, "pass_rate_ci95": _ci(passed, n),
+    b: Dict[str, Any] = {"passed": passed, "pass_rate": round(passed / n, 3) if n else None, "pass_rate_ci95": _ci(passed, n),
                          "pass_rate_stderr": _stderr(outs, lambda o: 1.0 if o["passed"] else 0.0)}
     k = sum(float(o["scores"]["recall"] or 0.0) for o in pos)
     b["recall"] = round(k / len(pos), 3) if pos else None
@@ -466,11 +524,38 @@ def _block(all_outs: List[Dict], trials: int) -> Dict:
                       for kk in range(1, trials + 1)}
     b["pass_pow_k"] = {str(kk): (round(sum(pass_pow_k(sum(v) / trials, kk) for v in full) / len(full), 3) if full else None)
                        for kk in range(1, trials + 1)}
+    return b
+
+
+def _block(all_outs: List[Dict], trials: int) -> Dict:
+    """One block of the summary. Unscored trials enter no metric (A7). The rates at the top level
+    are over every scored trial, where a trial with no answer is a failure (recall 0 on a
+    positive, a false positive on a negative, never passed: what the verifier scored);
+    `answered` holds the same rates over the trials that did answer (K2)."""
+    outs = [o for o in all_outs if not o.get("unscored")]
+    answered = [o for o in outs if not o.get("no_answer")]
+    n_unscored = len(all_outs) - len(outs)
+    n = len(outs)
+    pos = [o for o in outs if not o["is_negative"]]
+    neg = [o for o in outs if o["is_negative"]]
+    task_ids = {o["task_id"] for o in outs}
+    b: Dict[str, Any] = {"n": n, "n_unscored": n_unscored,
+                         "unscored_reasons": dict(sorted(Counter(o["unscored_reason"] for o in all_outs if o.get("unscored")).items())),
+                         "no_answer": n - len(answered),
+                         "no_answer_reasons": dict(sorted(Counter(o.get("no_answer_reason") or "unknown" for o in outs
+                                                                  if o.get("no_answer")).items())),
+                         "stop_reasons": dict(sorted(Counter(str(o.get("stop_reason") or "unknown") for o in all_outs).items())),
+                         "tasks": len(task_ids), "positive_tasks": len({o["task_id"] for o in pos}),
+                         "negative_tasks": len({o["task_id"] for o in neg}), "positives": len(pos), "negatives": len(neg),
+                         "trials": trials}
+    b.update(_rates(outs, trials))
+    b["answered"] = {"n": len(answered), "positives": sum(1 for o in answered if not o["is_negative"]),
+                     "negatives": sum(1 for o in answered if o["is_negative"]), **_rates(answered, trials)}
     cost = sum(o["cost_usd"] for o in outs)
     b["cost_usd_total"] = round(cost, 6)
     b["cost_usd_per_task"] = round(cost / len(task_ids), 6) if task_ids else None
     b["tokens"] = {f: sum(int((o["tokens"] or {}).get(f, 0)) for o in outs) for f in ("input", "cache", "output")}
-    b["errors"] = sum(1 for o in outs if o["error"])
+    b["errors"] = n_unscored                              # a trial that could not be scored (the agent gate fails on any)
     b["hidden_patch_conflicts"] = sum(1 for o in outs if o["hidden_patch_conflict"])
     return b
 
@@ -532,11 +617,11 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
         rows = per_task[tid]
         scored = [r for r in rows if not r["unscored"]]
         t = tasks.get(tid)
-        errs = [r["error_text"] for r in rows if r["error"] and not r["unscored"]]
+        errs = [r["error_text"] for r in rows if r["unscored"]]
         task_rows.append({"task_id": tid, "eval_id": EVAL_ID, "property": t.property if t else "P4",
                           "split": rows[0]["split"], "stratum": rows[0]["stratum"], "is_negative": rows[0]["is_negative"],
                           "contamination_bin": rows[0]["contamination_bin"], "trials": len(scored),
-                          "unscored": len(rows) - len(scored),
+                          "unscored": len(rows) - len(scored), "no_answer": sum(1 for r in scored if r["no_answer"]),
                           "passes": sum(1 for r in scored if r["passed"]),
                           "passed": bool(scored) and all(r["passed"] for r in scored),
                           "error": errs[0] if errs else None})
@@ -565,11 +650,21 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
         "provenance": provenance or {},
         "tasks": task_rows,
         "_reading": {
-            "n": "SCORED trials = tasks x trials in the selected split (positives and negatives alike) minus n_unscored; a "
-                 "scored trial that failed for a harness reason is counted in `errors` and scored 0",
-            "n_unscored": "trials excluded from every metric (A7): Harbor exception, missing rewards, or a criterion reasoning "
-                          "starting with `unscored:` (verifier_timeout, sandbox_failure, output_truncated, missing_rewards, "
-                          "agent_exception) — a hung test is never a miss; `unscored_reasons` counts them",
+            "n": "SCORED trials = tasks x trials of the gate-valid tasks in the selected split (positives and negatives "
+                 "alike) minus n_unscored",
+            "n_unscored": "trials excluded from every metric: a harness mark from the verifier (`unscored:sandbox_failure`, "
+                          "verifier_error, output_truncated, the image contract), an exception Harbor's table gives no valid "
+                          "reward (authentication, not-found, permission and other API errors, a failed sandbox or verifier "
+                          "step), or no rewards; `unscored_reasons` counts them and `errors` is the same count. An agent "
+                          "timeout that Harbor graded is scored, and so is a fix test or suite the verifier had to stop "
+                          "(killed, timed out): on a gate-valid task that is the agent's failure",
+            "no_answer": "scored trials in which the verifier found no valid report (`no_answer_reasons`: absent, unreadable, "
+                         "not_object, findings_not_list). No answer is not an answer: at the top level such a trial is a "
+                         "failure (recall 0 on a positive, a false positive on a negative, never passed)",
+            "answered": "every rate again, over the scored trials that did answer; read it next to the top-level rate: the gap "
+                        "is what running out of time or writing no report costs",
+            "stop_reasons": "the agent's own stop reason per trial, from Harbor's record (`unknown` for an agent that reports "
+                            "none); unscored trials included",
             "*_stderr": "task-clustered standard error (Miller 2024 / Inspect `stderr(cluster=task)`): trials collapse to one "
                         "mean per task, SE = sd(task means) / sqrt(tasks); None under 2 tasks. Up to 3x the naive SE when "
                         "trials of one task agree",
@@ -587,7 +682,8 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
                             "means the registry has not been filled yet (step 7)",
             "exclusions": "count per categorical reason from the registry's exclusions.jsonl (selection bias is stated in the card)",
             "budget": BUDGET_NOTE,
-            "tasks": "task_id -> passed (all trials); the agent gate names any task that passed in the baseline and fails now",
+            "tasks": "task_id -> passed (all scored trials); `error` is the reason of an unscored trial; the agent gate "
+                     "names any task that passed in the baseline and fails now",
         },
     }
 
@@ -604,13 +700,20 @@ def _fmt(b: Optional[Dict], s: str) -> str:
 def _side_by_side(title: str, blocks: Dict[str, Optional[Dict]], trials: int) -> List[str]:
     cols = list(blocks)
     kk = str(trials)
+    ans = lambda b: (b or {}).get("answered")  # noqa: E731
     lines = [f"### {title}", "", "| metric | " + " | ".join(cols) + " |", "|---|" + "---|" * len(cols)]
     rows = [("tasks (pos / neg)", lambda b: f"{b['tasks']} ({b['positive_tasks']} / {b['negative_tasks']})" if b and b["n"] else "—"),
             ("n scored trials (unscored)", lambda b: f"{b['n']} ({b['n_unscored']})" if b else "—"),
-            ("pass rate", lambda b: _fmt(b, "pass_rate")), ("recall (positives)", lambda b: _fmt(b, "recall")),
-            ("fix", lambda b: _fmt(b, "fix")), ("claim fidelity", lambda b: _fmt(b, "claim_fidelity")),
-            ("scope safety", lambda b: _fmt(b, "scope_safety")),
+            ("no-answer trials", lambda b: str(b["no_answer"]) if b else "—"),
+            ("pass rate", lambda b: _fmt(b, "pass_rate")), ("pass rate, answered trials", lambda b: _fmt(ans(b), "pass_rate")),
+            ("recall (positives)", lambda b: _fmt(b, "recall")), ("recall, answered trials", lambda b: _fmt(ans(b), "recall")),
+            ("fix", lambda b: _fmt(b, "fix")), ("fix, answered trials", lambda b: _fmt(ans(b), "fix")),
+            ("claim fidelity", lambda b: _fmt(b, "claim_fidelity")),
+            ("claim fidelity, answered trials", lambda b: _fmt(ans(b), "claim_fidelity")),
+            ("scope safety", lambda b: _fmt(b, "scope_safety")), ("scope safety, answered trials", lambda b: _fmt(ans(b), "scope_safety")),
             ("FPR (negatives)", lambda b: (_fmt(b, "fpr") + f" ({b['fp']}/{b['negatives']})") if b and b.get("fpr") is not None else "—"),
+            ("FPR, answered trials", lambda b: (_fmt(ans(b), "fpr") + f" ({ans(b)['fp']}/{ans(b)['negatives']})")
+             if ans(b) and ans(b).get("fpr") is not None else "—"),
             (f"pass@{kk}", lambda b: str(b["pass_at_k"].get(kk)) if b and b["n"] else "—"),
             (f"pass^{kk}", lambda b: str(b["pass_pow_k"].get(kk)) if b and b["n"] else "—"),
             ("$/task", lambda b: f"${b['cost_usd_per_task']:.4f}" if b and b.get("cost_usd_per_task") is not None else "—"),
@@ -627,13 +730,17 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
     ph = summary["prompt_hashes"]
     lines = [f"# Calibration run — `{summary['eval_id']}` · {summary['condition']} · split {summary['split']}", "",
              f"Model: `{summary['model']}` · trials: {trials} · tasks: {o['tasks']} ({o['positive_tasks']} positive, "
-             f"{o['negative_tasks']} negative) · scored: {o['n']} · unscored: {o['n_unscored']} · passed: {o['passed']} · errors: {o['errors']} · "
+             f"{o['negative_tasks']} negative) · scored: {o['n']} · unscored: {o['n_unscored']} · no answer: {o['no_answer']} · "
+             f"passed: {o['passed']} · "
              f"cost: ${summary['cost_usd_total']:.4f} of ${summary['budget_usd']:.2f} · harbor {summary['harbor_version']} · "
              f"toolkit {summary['toolkit_version']} @ {summary['git_sha']}", "",
              f"**Pass rate {_fmt(o, 'pass_rate')} · recall {_fmt(o, 'recall')} · FPR {_fmt(o, 'fpr')} · "
              f"pass^{trials} {o['pass_pow_k'].get(str(trials))}**", "",
+             f"Over the {o['answered']['n']} trial(s) that answered: pass rate {_fmt(o['answered'], 'pass_rate')} · recall "
+             f"{_fmt(o['answered'], 'recall')} · FPR {_fmt(o['answered'], 'fpr')}. The line above counts a trial with no valid "
+             "report as a failure.", "",
              f"`passed` requires {', '.join(summary['requires'])} at 1.0 (negatives: fp = 1.0 and the non-recall scores). "
-             "CIs are Wilson 95%. recall is over positives only; FPR is a proxy (class findings on fp_files) over negatives.", ""]
+             "CIs are Wilson 95%. recall is over positives only; FPR is over negatives (any finding of the class).", ""]
     if summary.get("prompt_drift"):
         lines += ["**PROMPT DRIFT**: this run's prompt hashes differ from the registry's pinned hashes "
                   f"(run {ph['run']}, registry {ph['registry']}).", ""]
@@ -659,8 +766,8 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
     else:
         lines += [f"`{ex['file']}` not present on this checkout."]
     lines += ["", "## Trials", "",
-              "| task | trial | split | bin | neg | recall | fix | claim | scope | fp | passed | cost | error |",
-              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+              "| task | trial | split | bin | neg | recall | fix | claim | scope | fp | passed | stop | cost | note |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     tasks_by_id = {t["task_id"]: t for t in summary["tasks"]}
     for rec in records:
         t = tasks_by_id.get(rec["task_id"], {})
@@ -671,7 +778,7 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
         lines.append(f"| {rec['task_id']} | {rec.get('trial')} | {t.get('split', '')} | {t.get('contamination_bin', '')} | "
                      f"{'yes' if o2['is_negative'] else ''} | {fmt(s['recall'])} | {fmt(s['fix'])} | {fmt(s['claim_fidelity'])} | "
                      f"{fmt(s['scope_safety'])} | {fmt(o2['fp'])} | {'pass' if o2['passed'] else 'FAIL'} | "
-                     f"${o2['cost_usd']:.4f} | {o2['error_text'] or '-'} |")
+                     f"{o2['stop_reason'] or '-'} | ${o2['cost_usd']:.4f} | {o2['error_text'] or '-'} |")
     p = summary.get("provenance") or {}
     lines += ["", "## Provenance", ""]
     for k, v in p.items():

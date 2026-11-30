@@ -232,9 +232,13 @@ NOT_MEASURED = [
     "**SAST baselines have no external comparison.** No published SSRF numbers exist for semgrep, CodeQL, "
     "bandit or Pysa on any Python benchmark; their scores here can be compared with each other and with the "
     "agent, not with any outside result.",
-    "**Unscored trials.** A trial whose verifier timed out, whose sandbox failed, whose output was truncated "
-    "or whose rewards are missing is excluded from every metric and counted as `n_unscored`; a hung test is "
-    "never a miss, and the agent's behaviour on those trials is not measured.",
+    "**Unscored trials.** A trial whose sandbox or verifier failed, whose output was truncated, whose model "
+    "API call failed (authentication, not-found, permission, rate limit) or whose rewards are missing is "
+    "excluded from every metric and counted as `n_unscored` (and as `errors`); the agent's behaviour on "
+    "those trials is not measured. An agent that ran out of time is scored, and so is a fix test or suite "
+    "the verifier had to stop on a gate-valid task: both are the agent's result.",
+    "**No answer.** A scored trial with no valid report counts as a failure in the headline rates and is "
+    "left out of the `answered` rates; neither says what the agent would have reported with more time.",
 ]
 
 
