@@ -1167,10 +1167,18 @@ def test_resolve_fix_span_uses_default_branch_commits_oldest_to_newest(tmp_path)
     assert build.span_files(repo, [f1, f2]) == {"pkg/fetch.py", "tests/test_ssrf.py"}    # not pkg/other.py
     assert x not in build.resolve_fix_span(repo, [f1, f2, f2])[2]                     # duplicates collapse
     assert build.resolve_fix_span(repo, [f1]) == (a, f1, [f1])                         # one commit: as before
-    with pytest.raises(build.FixUnmerged):
-        build.resolve_fix_span(repo, [url + b])                                        # backports only
+    # None on the default branch: the listed commit is still the fix, on its own line of history.
+    # Real clones: gradio/airflow/fides cite a PR commit that was squash-merged (on no branch);
+    # vllm/streamlit cite a release-branch commit. Excluding them as "unmerged" dropped 7 tasks.
+    assert build.resolve_fix_span(repo, [url + b]) == (a, b, [b])
+    assert build.on_default_branch(repo, b) is False and build.on_default_branch(repo, f2) is True
+    _git(repo, "checkout", "-q", "-b", "release2", a)
+    b2 = commit({"pkg/fetch.py": "def f(u):\n    other(u)\n    return u\n"}, "backport 2")
+    with pytest.raises(build.FixAmbiguous):
+        build.resolve_fix_span(repo, [url + b, url + b2])                              # two lines of history
+    assert build.resolve_fix_span(repo, [url + b, url + b2, f1])[1] == f1              # a main commit wins
     with pytest.raises(build.FixUnmerged):
         build.resolve_fix_span(repo, ["https://github.com/example/demo/pull/99"])      # PR never merged
     with pytest.raises(ValueError):
         build.resolve_fix_span(repo, [url + "0" * 40])
-    assert "fix_unmerged" in calib.EXCLUSION_REASONS
+    assert {"fix_unmerged", "fix_ambiguous"} <= set(calib.EXCLUSION_REASONS)

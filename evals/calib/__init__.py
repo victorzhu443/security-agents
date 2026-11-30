@@ -75,7 +75,8 @@ EXCLUSION_REASONS = (
     "verifier_timeout",       # the verifier stopped a test run (rc 124/137/-9): unjudged, a harness outcome
     "sandbox_failure",        # the verifier could not run the command at all
     "output_truncated",       # the verifier lost the output it needed to judge
-    "fix_unmerged",           # no listed fix commit is on the default branch (unmerged PR, backports only)
+    "fix_unmerged",           # the only fix ref is a pull request that was never merged
+    "fix_ambiguous",          # several fix commits off the default branch, on different lines of history
     "no_test_in_fix",         # fix commit changes no test file (we do not author hidden tests)
     "not_python_project",     # repository is not a Python project at the fix
     "build_fails_at_vuln",    # date-pinned install fails at vuln_commit

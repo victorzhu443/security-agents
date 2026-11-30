@@ -188,15 +188,32 @@ def fix_refs_of(cand: Dict) -> List[str]:
     return refs
 
 
+class FixAmbiguous(ValueError):
+    """Several listed fix commits, none on the default branch, on different lines of history."""
+
+
+def on_default_branch(repo: Path, sha: str) -> Optional[bool]:
+    """Whether `sha` is in the default branch's history; None when the clone has no origin/HEAD."""
+    head = _git(Path(repo), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD", check=False).stdout.strip()
+    if not head:
+        return None
+    return _git(Path(repo), "merge-base", "--is-ancestor", sha, head, check=False).returncode == 0
+
+
 def resolve_fix_span(repo: Path, refs: Sequence[str]) -> Tuple[str, str, List[str]]:
     """(vuln_commit, fix_commit, span) for an advisory that may list several fix commits.
 
-    Only commits on the default branch (`origin/HEAD`) count; a backport to a release branch is
-    the same fix, not a different one. With several, the fix spans them: `vuln` is the earliest's
-    first parent and `fix` the latest; `span` lists them oldest first. Taking the FIRST listed
-    ref instead built two tasks from backports and others from one step of a multi-step fix.
-    Raises FixUnmerged when no listed commit is on the default branch, ValueError when none
-    resolves at all."""
+    The listed order means nothing (OSV lists refs unordered). When any listed commit is on the
+    default branch, only those count: the others are backports of the same fix. With several, the
+    fix spans them: `vuln` is the earliest's first parent and `fix` the latest; `span` lists them
+    oldest first. Taking the FIRST listed ref built two tasks from backports and others from one
+    step of a multi-step fix.
+
+    When none is on the default branch the listed commit is still the fix, on its own line of
+    history: a PR commit the project later squash-merged (gradio, airflow, fides) or a
+    release-branch fix (vllm, streamlit). One such commit, or several in one line, is used as is;
+    several on different lines raise FixAmbiguous. FixUnmerged is only for a PR ref with no
+    merge commit and no commit that resolves; ValueError when nothing resolves at all."""
     repo = Path(repo)
     shas: List[str] = []
     unmerged = 0
@@ -208,16 +225,20 @@ def resolve_fix_span(repo: Path, refs: Sequence[str]) -> Tuple[str, str, List[st
             continue
         if sha not in shas:
             shas.append(sha)
-    head = _git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD", check=False).stdout.strip()
-    main = [h for h in shas if not head
-            or _git(repo, "merge-base", "--is-ancestor", h, head, check=False).returncode == 0]
-    if not main:
-        if shas or unmerged:
-            raise FixUnmerged(f"no fix commit on the default branch ({len(shas)} resolved, {unmerged} unmerged PRs)")
+    if not shas:
+        if unmerged:
+            raise FixUnmerged(f"{unmerged} pull request ref(s) with no merge commit, and no commit ref")
         raise ValueError("no fix ref resolves in the clone")
-    main.sort(key=lambda h: int(_git(repo, "rev-list", "--count", h).stdout.strip()))
-    vuln = resolve_commits(repo, main[0])[0]
-    return vuln, main[-1], main
+    chosen = [h for h in shas if on_default_branch(repo, h) is not False]
+    if not chosen:
+        chosen = list(shas)
+    chosen.sort(key=lambda h: int(_git(repo, "rev-list", "--count", h).stdout.strip()))
+    for older, newer in zip(chosen, chosen[1:]):
+        if _git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode != 0:
+            if on_default_branch(repo, chosen[0]) is False:
+                raise FixAmbiguous(f"{len(chosen)} fix commits off the default branch on different lines of history")
+    vuln = resolve_commits(repo, chosen[0])[0]
+    return vuln, chosen[-1], chosen
 
 
 def span_files(repo: Path, span: Sequence[str]) -> set:
@@ -1165,6 +1186,8 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
         vuln, fix, span = resolve_fix_span(repo, refs)
     except FixUnmerged:
         return None, "fix_unmerged"
+    except FixAmbiguous:
+        return None, "fix_ambiguous"
     except ValueError:
         return None, "fix_ref_unresolvable"
     _git(repo, "checkout", "--quiet", "--detach", vuln)
@@ -1229,7 +1252,8 @@ def build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: s
     hunks = {f: spans for f, spans in parse_hunks(reference).items() if f in fix_files}
     record = task_record(task, fix_hunks=hunks, dependency_cutoff=cutoff, review=review,
                          base_image=base_image, base_image_digest=base_digest, install_mode=install_mode)
-    record["fix_span"] = list(span)                      # the default-branch fix commits, oldest first
+    record["fix_span"] = list(span)                      # the fix commits used, oldest first
+    record["fix_on_default_branch"] = on_default_branch(repo, fix)   # False: squashed PR commit or release branch
     write_task_dir(task, task_dir=Path(tasks_dir) / task_id,
                    dockerfile_text=dockerfile({"repo_url": task.repo_url, "vuln_commit": vuln}, base_image, install,
                                               base_digest=base_digest or None),
