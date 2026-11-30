@@ -1722,3 +1722,19 @@ def test_a_build_that_shells_out_to_npm_gets_node():
     assert build.system_packages([pyproject]) == ["nodejs", "npm"]
     assert build.system_packages(["subprocess.run(['npm', 'install'])", "run('npm install')"]) == ["nodejs", "npm"]
     assert build.system_packages(["requests>=2\n# npm install is not needed\npynpm==1.0\nnpm-check\n"]) == []
+
+
+def test_pdm_dev_dependencies_are_test_groups_too(tmp_path):
+    """Real canary (firefighter-incident): `ModuleNotFoundError: No module named 'pytest_django'`
+    while loading tests/conftest.py, in both gate legs. The plugin is only in
+    `[tool.pdm.dev-dependencies] tests`, a table the recipe never read."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _write(repo, "pyproject.toml", '[project]\nname = "x"\nversion = "1"\n[tool.pdm.dev-dependencies]\n'
+                                    'tests = ["pytest-django>=4.7.0", "pytest-mock", "-e file:///${PROJECT_ROOT}/plugin"]\n'
+                                    'docs = ["mkdocs"]\n')
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c")
+    names, reqs = build._groups_at(repo, _git(repo, "rev-parse", "HEAD"))
+    assert names == ["tests"] and reqs == ["pytest-django>=4.7.0", "pytest-mock"]

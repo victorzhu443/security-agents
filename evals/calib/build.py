@@ -844,7 +844,7 @@ def _groups_at(repo: Path, commit: str, base: str = "") -> Tuple[List[str], List
     """(group names installed, requirement strings) for the test-ish groups: PEP 735
     `[dependency-groups]` (`{include-group = ...}` entries resolved, cycles ignored), then Poetry's
     `[tool.poetry.group.<name>.dependencies]` and legacy `[tool.poetry.dev-dependencies]` (as
-    `dev`), translated by `_poetry_spec`. (bbot keeps pytest-httpserver, which its conftest
+    `dev`), translated by `_poetry_spec`, then PDM's `[tool.pdm.dev-dependencies]`. (bbot keeps pytest-httpserver, which its conftest
     imports, only in its Poetry `dev` group: without it no test collects.)"""
     py = _show(repo, commit, f"{base}pyproject.toml")
     if not py:
@@ -887,6 +887,18 @@ def _groups_at(repo: Path, commit: str, base: str = "") -> Tuple[List[str], List
                 names.append(g)
             for name, spec in deps.items():
                 add(_poetry_spec(str(name), spec))
+    # PDM's own table, `[tool.pdm.dev-dependencies]`: group -> requirement strings, the shape of
+    # PEP 735. (firefighter-incident keeps pytest-django, which its conftest imports, only there:
+    # every test run died on "No module named 'pytest_django'".)
+    pdm = ((doc.get("tool") or {}).get("pdm") or {}).get("dev-dependencies") or {}
+    for g in _TEST_GROUPS:
+        items = pdm.get(g) if isinstance(pdm, dict) else None
+        if isinstance(items, list) and items:
+            if g not in names:
+                names.append(g)
+            for item in items:
+                if isinstance(item, str) and item.strip() and not item.lstrip().startswith("-e"):
+                    add(item)
     return names, reqs
 
 

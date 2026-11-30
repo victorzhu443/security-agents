@@ -2072,3 +2072,14 @@ def test_a_refusal_is_scored_as_no_answer_never_dropped():
     rewards = {"reward": 0.0, "recall": 0.0}
     assert R.unscored_state("", rewards, {}, failure_reason="api: refusal") == (False, "")
     assert R.unscored_state("", rewards, {}, failure_reason="api: RateLimitError: slow down") == (True, "agent_api_error")
+
+
+def test_preflight_counts_only_what_an_editable_install_installs():
+    """Real canary (firefighter-incident): preflight passed while every test run died on a missing
+    pytest_django. The plugin is named only under `[tool.pdm.dev-dependencies]`, and the check
+    counted the whole pyproject.toml as installed by `-e .`."""
+    py = ('[project]\nname = "x"\ndependencies = ["django>=4"]\n[project.optional-dependencies]\ntest = ["pytest-mock"]\n'
+          '[tool.pdm.dev-dependencies]\ntests = ["pytest-django>=4.7.0"]\n')
+    seen = R._editable_installs(py)
+    assert "django>=4" in seen and "pytest-mock" in seen and "pytest-django" not in seen
+    assert R._editable_installs("not [ toml") == "not [ toml"

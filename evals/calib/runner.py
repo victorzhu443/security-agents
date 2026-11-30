@@ -1708,7 +1708,8 @@ def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, wo
         named = [df] + [show(r) for r in re.findall(r"-r\s+'?([^\s']+)", df) if not r.startswith("/")]
         for target in re.findall(r" -e '?([^'\s\[]+)", df):            # every editable install's metadata
             d = "" if target in (".", "./") else target.rstrip("/") + "/"
-            named += [show(d + f) for f in ("pyproject.toml", "setup.py", "setup.cfg") if d + f in listing]
+            named += [_editable_installs(show(d + "pyproject.toml"))] if d + "pyproject.toml" in listing else []
+            named += [show(d + f) for f in ("setup.py", "setup.cfg") if d + f in listing]
         installed = re.sub(r"[-_.]+", "_", "\n".join(named).lower())
         for conf in (f for f in listing if f.endswith("conftest.py")):
             src = show(conf)
@@ -1716,6 +1717,20 @@ def preflight(*, tasks_dir: Path = TASKS_DIR, tasks_path: Path = TASKS_JSONL, wo
                 if mod.lower() not in installed:
                     problems.append(f"{t.task_id}: {conf} imports {mod}, which no install line names")
     return problems
+
+
+def _editable_installs(pyproject: str) -> str:
+    """What `pip install -e .[extras]` can install from a pyproject.toml: the project's
+    dependencies and optional dependencies (Poetry's too). Never the dev-dependency tables: those
+    are installed only when the recipe writes them into the Dockerfile. Counting the whole file
+    hid firefighter-incident's pytest-django, named only under `[tool.pdm.dev-dependencies]`."""
+    try:
+        doc = tomllib.loads(pyproject)
+    except tomllib.TOMLDecodeError:
+        return pyproject                                   # unreadable: keep the old over-approximation
+    project, poetry = doc.get("project") or {}, (doc.get("tool") or {}).get("poetry") or {}
+    return json.dumps([project.get("dependencies"), project.get("optional-dependencies"),
+                       poetry.get("dependencies"), poetry.get("extras")], default=str)
 
 
 def _build_error(log: str, limit: int = 4000) -> str:
