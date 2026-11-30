@@ -726,7 +726,8 @@ def _is_package(repo: Path, commit: str, base: str = "") -> bool:
 
 #: dependencies that compile against system libraries or toolchains -> the Debian packages they need
 #: (lemur: psycopg2 and python-ldap; synapse: a Rust extension; jupyter-server-proxy: a lab extension
-#: built with Node). Matched in the text of the files the recipe installs from.
+#: built with Node; firefighter-incident: web assets built by npm). Matched in the text of the
+#: files the recipe installs from.
 _SYSTEM_DEPS = (
     (re.compile(r"(?i)(?<![\w-])psycopg2(?![\w-])"), ("libpq-dev",)),
     (re.compile(r"(?i)(?<![\w-])python-ldap(?![\w-])"), ("libldap2-dev", "libsasl2-dev")),
@@ -734,6 +735,9 @@ _SYSTEM_DEPS = (
     (re.compile(r"(?i)(?<![\w-])xmlsec(?![\w-])"), ("libxmlsec1-dev", "pkg-config")),
     (re.compile(r"(?i)setuptools[-_]rust|maturin"), ("cargo", "rustc")),
     (re.compile(r"(?i)jupyter[-_]packaging|hatch-jupyter-builder|hatch-nodejs-version"), ("nodejs", "npm")),
+    # a build that shells out to npm (firefighter-incident: a custom hatch hook runs `npm install`, and
+    # the editable install died on "npm: not found")
+    (re.compile(r"(?<![\w-])npm\s+(?:install|ci|run)\b"), ("nodejs", "npm")),
 )
 
 

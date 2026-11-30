@@ -1708,3 +1708,14 @@ def test_is_test_path_knows_the_common_test_locations():
     for p in ("pkg/load_test.py", "tools/stress_test.py", "demo/client.py", "testsuite/run.py", "contest.py", "latest.py",
               "pkg/testing.py", "pkg/attestation/verify.py", "pkg/tests_helper.py"):
         assert not build.is_test_path(p), p
+
+
+def test_a_build_that_shells_out_to_npm_gets_node():
+    """Real build log (firefighter-incident): `/bin/sh: 1: npm: not found` inside
+    `hatchling.build.build_editable`: its custom hatch hook runs `npm install`, and its pyproject
+    names the same build (`cmd="npm run build"`). Only the three known Jupyter builders got Node."""
+    pyproject = ('[build-system]\nrequires = ["hatchling", "hatch-vcs"]\n[tool.hatch.build.hooks.custom]\n'
+                 'path = "scripts/hatch_build.py"\n[tool.pdm.scripts]\nbuild-web = {cmd="npm run build", help="Build the web assets"}\n')
+    assert build.system_packages([pyproject]) == ["nodejs", "npm"]
+    assert build.system_packages(["subprocess.run(['npm', 'install'])", "run('npm install')"]) == ["nodejs", "npm"]
+    assert build.system_packages(["requests>=2\n# npm install is not needed\npynpm==1.0\nnpm-check\n"]) == []
