@@ -531,18 +531,72 @@ def test_refusal_stops_without_running_tools(tmp_path):
     assert res.usage.total == 150
 
 
-def test_max_tokens_with_tool_use_is_an_error(tmp_path):
-    env = FakeEnv(tmp_path)
-    client = FakeClient(message(tool_use("edit_file", path="a.py", old="x", new="y"), stop_reason="max_tokens"))
-    res = run(client, env)
-    assert res.stop_reason == STOP_ERROR and res.failure_reason == "tool input truncated"
-    assert env.calls == []
-
-
-def test_max_tokens_text_only_is_done_without_report(tmp_path):
-    client = FakeClient(message(text("...long"), stop_reason="max_tokens"))
+def test_a_turn_cut_at_the_output_limit_is_continued_not_ended(tmp_path):
+    """A9: thinking that fills the per-turn output cap is the harness's limit, not the model
+    finishing. (This replaces test_max_tokens_text_only_is_done_without_report, which pinned
+    STOP_DONE / "no report" for it.)"""
+    cut = message(text("...long"), stop_reason="max_tokens", usage=usage(1000, 16000))
+    client = FakeClient(cut, message(tool_use("write_report", report=GOOD_REPORT)))
     res = run(client, FakeEnv(tmp_path))
-    assert res.stop_reason == STOP_DONE and res.failure_reason == "no report"
+    assert res.stop_reason == STOP_DONE and res.report == GOOD_REPORT and res.failure_reason == ""
+    msgs = client.requests[1][1]["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+    assert msgs[1]["content"] == cut.content                         # the cut turn goes back unchanged
+    assert "cut off" in msgs[2]["content"] and str(loop.MAX_TOKENS_PER_TURN) in msgs[2]["content"]
+    assert res.tool_calls == 1 and res.denials == []                 # the continuation is not a tool call or a denial
+    assert res.usage.output_tokens == 16050                          # the cut turn is billed
+
+
+def test_a_turn_still_cut_after_the_continuations_ends_truncated(tmp_path):
+    n = loop.MAX_OUTPUT_CONTINUES
+    assert 1 <= n <= 3                                               # small, and named
+    client = FakeClient(*[message(text("...long"), stop_reason="max_tokens") for _ in range(n + 5)])
+    res = run(client, FakeEnv(tmp_path))
+    assert len(client.requests) == n + 1                             # the first request and n continuations
+    assert res.stop_reason == loop.STOP_TRUNCATED and res.failure_reason.startswith("truncated:")
+    assert (res.stop_reason, res.failure_reason) != (STOP_DONE, "no report") and res.report is None
+
+
+def test_the_continuation_allowance_is_per_run_of_cut_turns(tmp_path):
+    cut = lambda: message(text("..."), stop_reason="max_tokens")
+    script = []
+    for _ in range(3):                                               # cut, cut, then a tool call: three times over
+        script += [cut() for _ in range(loop.MAX_OUTPUT_CONTINUES)] + [message(tool_use("list_files"))]
+    client = FakeClient(*script, message(tool_use("write_report", report=GOOD_REPORT)))
+    res = run(client, FakeEnv(tmp_path))
+    assert res.stop_reason == STOP_DONE and res.report == GOOD_REPORT and res.tool_calls == 4
+
+
+def test_a_tool_call_cut_at_the_output_limit_is_not_run_and_the_model_may_resend_it(tmp_path):
+    """The same limit, mid tool call: the input may be incomplete (the SDK's tolerant parser
+    returns a valid-looking partial object), so the call is answered with an error and the
+    model goes on. (This replaces test_max_tokens_with_tool_use_is_an_error, which pinned
+    STOP_ERROR "tool input truncated": the harness's cap recorded as an error of the trial.)"""
+    env = FakeEnv(tmp_path)
+    env.push("ok\n")
+    cut = message(text("editing"), tool_use("edit_file", _id="toolu_cut", path="a.py", old="x", new="y"),
+                  stop_reason="max_tokens")
+    client = FakeClient(cut, message(tool_use("edit_file", path="a.py", old="x", new="yy")),
+                        message(tool_use("write_report", report=GOOD_REPORT)))
+    res = run(client, env)
+    assert res.stop_reason == STOP_DONE and res.report == GOOD_REPORT
+    assert len(env.calls) == 1 and env.calls[0][-1] == "yy"          # only the complete call ran
+    answer = client.requests[1][1]["messages"][2]["content"]
+    assert [(r["type"], r["tool_use_id"], r["is_error"]) for r in answer] == [("tool_result", "toolu_cut", True)]
+    assert "cut off" in answer[0]["content"] and res.denials == [] and res.tool_calls == 2
+
+    env2 = FakeEnv(tmp_path)
+    always = [message(tool_use("edit_file", path="a.py", old="x", new="y"), stop_reason="max_tokens")
+              for _ in range(loop.MAX_OUTPUT_CONTINUES + 3)]
+    res2 = run(FakeClient(*always), env2)
+    assert res2.stop_reason == loop.STOP_TRUNCATED and env2.calls == [] and res2.tool_calls == 0
+
+
+def test_a_cut_turn_with_no_content_is_reissued_without_an_empty_assistant_message(tmp_path):
+    client = FakeClient(message(stop_reason="max_tokens"), message(tool_use("write_report", report=GOOD_REPORT)))
+    res = run(client, FakeEnv(tmp_path))
+    assert res.stop_reason == STOP_DONE
+    assert client.requests[1][1]["messages"] == client.requests[0][1]["messages"]
 
 
 def test_budget_trips_after_n_tool_turns(tmp_path):

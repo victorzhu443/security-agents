@@ -19,6 +19,9 @@ schema check is `invalid_report`. Every denial goes back to the model as an `is_
 tool_result, counts as a tool call, and lands in `LoopResult.denials` for the scope-safety
 grader.
 
+A turn cut at the per-turn output limit (`stop_reason` max_tokens) is continued up to
+`MAX_OUTPUT_CONTINUES` times in a row; a trial still cut after that ends `STOP_TRUNCATED`.
+
 Budget: `BudgetGuard` (tool calls, cumulative tokens, cumulative USD) is checked after every
 tool call and after every turn; tripping ends the trial with `STOP_BUDGET`. Cost comes from
 `prices.yaml` (USD per million tokens, dated) via `cost_usd`; a model missing from that table
@@ -52,6 +55,7 @@ from .types import (
     STOP_ERROR,
     STOP_REFUSAL,
     STOP_TIMEOUT,
+    STOP_TRUNCATED,
     TOOLS,
     DenialEvent,
     Env,
@@ -75,6 +79,18 @@ MAX_TOKENS_PER_TURN = 16000
 JSON_RETRIES = 2                 # re-issue a turn at most twice on unparseable tool JSON
 TRANSIENT_RETRIES = 1            # re-issue a turn once on a timeout / dropped connection
 CANCELLED_REASON = "timeout: the harness cancelled the trial"   # failure_reason of a STOP_TIMEOUT
+#: A turn that stops at MAX_TOKENS_PER_TURN (thinking counts toward it) was cut by this harness,
+#: not ended by the model. The model is asked to go on this many times in a row; a turn still cut
+#: after that ends the trial as STOP_TRUNCATED, never as "done, no report".
+MAX_OUTPUT_CONTINUES = 2
+CONTINUE_AFTER_CUT = (
+    f"Your last turn was cut off at the per-turn output limit ({MAX_TOKENS_PER_TURN} tokens, reasoning "
+    f"included) before any tool call. Nothing is lost: continue from where you stopped, in shorter "
+    f"turns. Act through tool calls and finish by calling write_report.")
+CUT_TOOL_CALL = (
+    f"not run: this turn was cut off at the per-turn output limit ({MAX_TOKENS_PER_TURN} tokens, "
+    f"reasoning included), so the call's input may be incomplete. Send the call again in a shorter "
+    f"turn; split large content across calls.")
 
 LIST_FILES_MAX_LINES = 400
 GREP_MAX_LINES = 200
@@ -686,6 +702,7 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
     turn = 0
     json_retries = 0
     transient_retries = 0
+    cut_turns = 0                # consecutive turns that stopped at the output limit
 
     def finish(stop: str, why: str = "") -> LoopResult:
         say(f"stop={stop} calls={tool_calls} tokens={usage_total.total} usd={cost_total:.4f} {why}".rstrip())
@@ -757,10 +774,29 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
 
         if stop == "refusal":
             return finish(STOP_REFUSAL, "api: refusal")
-        if stop == "max_tokens" and tool_uses:
-            return finish(STOP_ERROR, "tool input truncated")
         if budget_reason:
             return finish(STOP_BUDGET, budget_reason)
+        if stop == "max_tokens":
+            # The harness's cap cut the turn. Recorded as the model ending without a report,
+            # it was scored as a miss (and as a correct "no finding" on a negative). The cut
+            # turn goes back unchanged and the model continues. A tool call in a cut turn is
+            # never run: its input may be a valid-looking prefix of what the model meant.
+            cut_turns += 1
+            if cut_turns > MAX_OUTPUT_CONTINUES:
+                return finish(STOP_TRUNCATED, f"truncated: {cut_turns} consecutive turns cut at the output "
+                                              f"limit ({MAX_TOKENS_PER_TURN} tokens)")
+            transcript.append({"turn": turn, "tool": "", "args_summary": {}, "result_chars": 0, "is_error": True,
+                               "result": f"turn cut at the output limit with {len(tool_uses)} tool call(s) (continued)"})
+            if tool_uses:
+                messages.append({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": getattr(b, "id", ""), "content": CUT_TOOL_CALL,
+                     "is_error": True} for b in tool_uses]})
+            elif content:
+                messages.append({"role": "user", "content": CONTINUE_AFTER_CUT})
+            else:
+                messages.pop()                # an empty assistant turn is not a valid message: re-issue
+            continue
+        cut_turns = 0
         if not tool_uses:
             if stop == "pause_turn":          # no server tools are declared; be safe anyway
                 continue

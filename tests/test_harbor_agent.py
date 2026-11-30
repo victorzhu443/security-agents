@@ -306,6 +306,14 @@ def test_a_stop_that_is_the_models_or_the_budgets_returns_normally(tmp_path, sdk
     assert ctx.metadata["report_written"] is False and fake.uploads == []
 
 
+def test_a_trial_cut_at_the_output_limit_is_recorded_as_truncated(tmp_path):
+    script = [message(text("thinking..."), stop_reason="max_tokens", usage=usage(1000, 16000)) for _ in range(9)]
+    fake, ctx = FakeEnvironment(), _ctx()
+    asyncio.run(_agent(tmp_path, FakeClient(*script)).run(INSTRUCTION, fake, ctx))
+    assert ctx.metadata["stop_reason"] == "truncated" and ctx.metadata["failure_reason"].startswith("truncated:")
+    assert ctx.metadata["report_written"] is False and ctx.cost_usd > 0
+
+
 def test_cost_and_tokens_survive_an_exception_out_of_the_loop(tmp_path):
     class DeadBox(FakeEnvironment):
         async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
