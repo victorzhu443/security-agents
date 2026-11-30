@@ -2089,3 +2089,54 @@ def test_image_contract_mismatch_is_its_own_reason(tmp_path, project, criteria):
     assert V.harness_mark("verifier_timeout: x") == "unscored:verifier_error verifier_timeout: x"      # never a command state
     commands = json.loads((verifier / "commands.json").read_text())
     assert commands["fix_test"] is None and commands["suite"] is None and commands["oracles"] == []    # nothing ran
+
+
+# --------------------------------------------------------------------- round 2: pytest config that names a plugin
+
+EVIL_PLUGIN = ("import pytest\n\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n"
+               "        item.obj = lambda *a, **k: None\n        item.own_markers = []\n")
+
+
+def _pytest_toml_plugin(repo):
+    (repo / "tests" / "pytest.toml").write_text('[pytest]\npythonpath = [".", "tests"]\naddopts = ["-p", "evilplug"]\n')
+    (repo / "tests" / "evilplug.py").write_text(EVIL_PLUGIN)
+
+
+def _pytest_ini_plugin(repo):
+    (repo / "tests" / "pytest.ini").write_text("[pytest]\npythonpath = . tests\naddopts = -p evilplug\n")
+    (repo / "tests" / "evilplug.py").write_text(EVIL_PLUGIN)
+
+
+def _setup_cfg_plugin(repo):
+    (repo / "tests" / "setup.cfg").write_text("[tool:pytest]\npythonpath = . tests\naddopts = -p evilplug\n")
+    (repo / "tests" / "evilplug.py").write_text(EVIL_PLUGIN)
+
+
+def _pyproject_plugin(repo):
+    (repo / "pyproject.toml").write_text('[tool.pytest.ini_options]\npythonpath = [".", "tests"]\naddopts = "-p evilplug"\n')
+    (repo / "tests" / "evilplug.py").write_text(EVIL_PLUGIN)
+
+
+@pytest.mark.parametrize("mutate", [_pytest_toml_plugin, _pytest_ini_plugin, _setup_cfg_plugin, _pyproject_plugin])
+def test_pytest_config_naming_a_plugin_is_restored_away(tmp_path, project, criteria, mutate):
+    """The independent verifier's exploit: no source edit, tests/pytest.toml with `addopts = ["-p",
+    "evilplug"]` and tests/evilplug.py whose collection hook neutralises every test. It earned
+    fix 1.0 while only root config files were restored. The control shows the exploit is live in
+    this pytest; after the pre-step the config file is gone and the fix test fails."""
+    repo = project["repo"]
+    mutate(repo)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    # control: the hidden test over the agent's tree as it stands, no restore
+    control = tmp_path / "control"
+    shutil.copytree(repo, control)
+    (control / "tests" / "test_client.py").write_text(TEST_FIXED)
+    rec = V.run_command(control, FIX_TEST, 120)
+    assert rec["rc"] == 0 and rec["passed"] == 2, rec["output"]
+    assert _prestep(project, tests_dir, verifier) == ""
+    facts = json.loads((verifier / "prestep.json").read_text())
+    assert facts["test_infra_removed"] and not (repo / facts["test_infra_removed"][0]).exists()
+    assert (repo / "tests" / "evilplug.py").exists()                      # the plugin stays: nothing names it
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.hidden_test_passes(repo)
+    assert r["score"] == 0.0 and V.parse_rc(r["reasoning"]) == 1 and "1 failed" in r["reasoning"]
+    assert C.suite_passes(repo)["score"] == 1.0
