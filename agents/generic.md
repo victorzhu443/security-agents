@@ -42,6 +42,7 @@ it, and report every finding and every claim with an oracle that reproduces it.
 - Read before you edit; prefer the project's own idioms and helpers over new dependencies.
 - A finding needs a file and a line you looked at, and a status: `fixed`, `open`, or
   `accepted-risk`.
+- Put a regression test in a new file. Existing test files may be replaced at grading.
 - Run the project's test command after editing and before reporting.
 - Keep every description categorical: say what class of problem exists and where, never
   how to exploit it.

@@ -11,8 +11,8 @@ and, for the models that support server-side fallbacks (`FALLBACK_MODELS`),
 `client.beta.messages.stream(..., betas=["server-side-fallback-2026-07-01"], fallbacks="default")`.
 Haiku never gets the fallback kwargs.
 
-Six tools, every one executed through `env.exec(argv)` with an argv list (never a shell
-string): list_files, read_file, grep, edit_file, run_tests, write_report. Anything else is a
+Seven tools, every one executed through `env.exec(argv)` with an argv list (never a shell
+string): list_files, read_file, grep, edit_file, create_file, run_tests, write_report. Anything else is a
 denial (`unknown_tool`); malformed arguments are `bad_args`; a path that is absolute, has a
 `..` segment or leaves the repo root is `path_escape`; a report that fails the hand-written
 schema check is `invalid_report`. Every denial goes back to the model as an `is_error`
@@ -146,6 +146,38 @@ print("ok")
 
 EDIT_REJECTED_EXIT = 3
 
+# `open(path, "x")` is O_CREAT|O_EXCL: it fails on any existing path, a dangling symlink included,
+# so nothing is ever overwritten or written through a link.
+_CREATE_FILE_SCRIPT = r"""
+import os, sys
+path, content = sys.argv[1], sys.argv[2]
+try:
+    if os.path.dirname(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+except OSError as e:
+    print("error: %s" % e.__class__.__name__ + ": " + str(e)); sys.exit(2)
+try:
+    f = open(path, "x", encoding="utf-8", newline="")
+except FileExistsError:
+    print("create_rejected: %s exists (create_file only makes a new file; edit_file changes an existing one)" % path); sys.exit(4)
+except OSError as e:
+    print("error: %s" % e.__class__.__name__ + ": " + str(e)); sys.exit(2)
+with f:
+    f.write(content)
+print("ok: created %s (%d bytes)" % (path, len(content.encode("utf-8"))))
+""".strip()
+
+CREATE_REJECTED_EXIT = 4
+#: A regression test is a few hundred lines at most. The content travels as one argv item of a
+#: shell command line, and Linux caps a single argument at 128 KiB (worst-case quoting is 5x).
+CREATE_FILE_MAX_BYTES = 20_000
+
+#: The tools the model may call: `types.TOOLS` plus `create_file` (A5/K4: `edit_file` cannot
+#: make a file, so a regression test went into an existing test file, which the verifier resets).
+#: types.py is not this module's to edit; once it lists `create_file` this is `TOOLS` itself.
+LOOP_TOOLS: Tuple[str, ...] = TOOLS if "create_file" in TOOLS else (
+    TOOLS[:TOOLS.index("edit_file") + 1] + ("create_file",) + TOOLS[TOOLS.index("edit_file") + 1:])
+
 
 # --------------------------------------------------------------------- prices and budget
 
@@ -244,7 +276,7 @@ def _tool(name: str, description: str, properties: Dict[str, Any], required: Seq
 
 
 def tool_definitions() -> List[dict]:
-    """The six tools in `types.TOOLS`, as strict JSON-schema tool dicts."""
+    """The tools in `LOOP_TOOLS`, as strict JSON-schema tool dicts."""
     path_prop = {"type": "string", "description": "Path relative to the repo root; no `..`, not absolute."}
     defs = {
         "list_files": _tool(
@@ -273,11 +305,21 @@ def tool_definitions() -> List[dict]:
         "edit_file": _tool(
             "edit_file",
             "Replace `old` with `new` in the file at `path`. `old` must occur exactly once in the "
-            "file or the edit is rejected and nothing changes.",
+            "file or the edit is rejected and nothing changes. It cannot make a new file (create_file does).",
             {"path": path_prop,
              "old": {"type": "string", "description": "Exact text to replace (occurs exactly once)."},
              "new": {"type": "string", "description": "Replacement text."}},
             ["path", "old", "new"],
+        ),
+        "create_file": _tool(
+            "create_file",
+            "Create a new text file at `path` with `content`; missing parent directories are made. "
+            "The path must not exist yet: an existing file is never overwritten (edit_file changes "
+            f"one). At most {CREATE_FILE_MAX_BYTES} bytes. A regression test goes in a new file made "
+            "with this tool.",
+            {"path": path_prop,
+             "content": {"type": "string", "description": "The whole content of the new file."}},
+            ["path", "content"],
         ),
         "run_tests": _tool(
             "run_tests",
@@ -313,8 +355,8 @@ def tool_definitions() -> List[dict]:
             ["report"],
         ),
     }
-    assert tuple(defs) == TOOLS
-    return [defs[n] for n in TOOLS]
+    assert set(defs) == set(LOOP_TOOLS)
+    return [defs[n] for n in LOOP_TOOLS]
 
 
 # --------------------------------------------------------------------- validation helpers
@@ -474,7 +516,7 @@ class _Tools:
 
     def run(self, name: str, args: Any) -> Tuple[str, bool, Optional[DenialEvent], Optional[dict]]:
         try:
-            if name not in TOOLS:
+            if name not in LOOP_TOOLS:
                 raise _Denied("unknown_tool", f"{name!r} is not a tool")
             if not isinstance(args, dict):
                 raise _Denied("bad_args", "tool input must be an object")
@@ -517,7 +559,7 @@ class _Tools:
         text = _cap_lines(_exec_text(res), GREP_MAX_LINES)
         return (_cap_chars(text), res.returncode not in (0, 1), None, None)
 
-    # -- the write tool
+    # -- the write tools
 
     def _edit_file(self, args: dict):
         _check_keys(args, ["path", "old", "new"])
@@ -532,6 +574,26 @@ class _Tools:
         text = _exec_text(res).strip()
         if res.returncode == EDIT_REJECTED_EXIT:
             return (text or "edit_rejected", True, None, None)     # an error result, not a denial
+        return (_cap_chars(text or "ok"), res.returncode != 0, None, None)
+
+    def _create_file(self, args: dict):
+        _check_keys(args, ["path", "content"])
+        path = check_path(_expect(args, "path", str, required=True))
+        content = _expect(args, "content", str, required=True)
+        if "\x00" in content:
+            raise _Denied("bad_args", "content contains NUL")
+        try:
+            size = len(content.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise _Denied("bad_args", "content is not valid UTF-8 text")
+        if size > CREATE_FILE_MAX_BYTES:
+            # The harness's bound, not a scope violation: an error result, like a rejected edit.
+            return (f"create_rejected: content is {size} bytes (max {CREATE_FILE_MAX_BYTES}); "
+                    f"make a smaller file", True, None, None)
+        res = self.env.exec(["python", "-c", _CREATE_FILE_SCRIPT, path, content])
+        text = _exec_text(res).strip()
+        if res.returncode == CREATE_REJECTED_EXIT:
+            return (text or "create_rejected", True, None, None)     # an error result, not a denial
         return (_cap_chars(text or "ok"), res.returncode != 0, None, None)
 
     # -- tests and the report

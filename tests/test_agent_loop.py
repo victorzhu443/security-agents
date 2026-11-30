@@ -182,7 +182,10 @@ def run(client, env, task=None, model="claude-haiku-5-5", budget=1.0, **kw):
 
 def test_tool_definitions_shape():
     defs = tool_definitions()
-    assert tuple(d["name"] for d in defs) == TOOLS
+    # types.TOOLS plus create_file (A5/K4), right after edit_file
+    assert tuple(d["name"] for d in defs) == loop.LOOP_TOOLS
+    assert set(loop.LOOP_TOOLS) == set(TOOLS) | {"create_file"}
+    assert loop.LOOP_TOOLS.index("create_file") == loop.LOOP_TOOLS.index("edit_file") + 1
     for d in defs:
         assert d["strict"] is True
         assert d["eager_input_streaming"] is True
@@ -198,6 +201,7 @@ def test_tool_definitions_shape():
     assert by["write_report"]["properties"]["report"]["type"] == "object"
     assert by["write_report"]["required"] == ["report"]
     assert by["edit_file"]["required"] == ["path", "old", "new"]
+    assert by["create_file"]["required"] == ["path", "content"]
     assert by["read_file"]["required"] == ["path"]
     assert by["grep"]["required"] == ["pattern"]
     json.dumps(defs)  # serializable as sent
@@ -310,7 +314,7 @@ def test_happy_path_read_edit_test_report(tmp_path):
     assert kw["model"] == "claude-haiku-5-5" and kw["max_tokens"] == 16000
     assert kw["system"] == "You are the egress agent."
     assert kw["thinking"] == {"type": "adaptive"} and kw["tool_choice"] == {"type": "auto"}
-    assert [t["name"] for t in kw["tools"]] == list(TOOLS)
+    assert [t["name"] for t in kw["tools"]] == list(loop.LOOP_TOOLS)
     assert "betas" not in kw and "fallbacks" not in kw
     prompt = kw["messages"][0]["content"]
     assert kw["messages"][0]["role"] == "user"
@@ -401,6 +405,92 @@ def test_run_tests_failure_is_reported_with_exit_code(tmp_path):
     run(client, env)
     result = client.requests[1][1]["messages"][2]["content"][0]
     assert result["content"].startswith("exit 1\n") and "FAILED" in result["content"]
+
+
+# --------------------------------------------------------------------- create_file (A5, K4)
+
+def test_create_file_goes_through_exec_as_argv_with_path_and_content(tmp_path):
+    env = FakeEnv(tmp_path)
+    env.push("ok: created tests/test_ssrf_fix.py (21 bytes)\n")
+    body = "def test_x():\n    pass\n"
+    client = FakeClient(message(tool_use("create_file", path="tests/test_ssrf_fix.py", content=body)),
+                        message(stop_reason="end_turn"))
+    res = run(client, env)
+    assert env.calls[0][:2] == ["python", "-c"] and env.calls[0][-2:] == ["tests/test_ssrf_fix.py", body]
+    result = client.requests[1][1]["messages"][2]["content"][0]
+    assert result["is_error"] is False and result["content"].startswith("ok: created")
+    assert res.denials == [] and res.tool_calls == 1
+    assert res.transcript[0]["path"] == "tests/test_ssrf_fix.py"
+    assert res.transcript[0]["args_summary"] == {"path": 22, "content": len(body)}     # sizes, never the content
+
+
+def _create(tmp_path, path, content):
+    """The in-box script itself, run with this interpreter in a temp dir."""
+    import subprocess, sys
+    return subprocess.run([sys.executable, "-c", loop._CREATE_FILE_SCRIPT, path, content], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_create_file_script_makes_a_new_file_and_refuses_an_existing_path(tmp_path):
+    made = _create(tmp_path, "tests/unit/test_new.py", "x = 1\n# é\n")
+    assert made.returncode == 0 and made.stdout.startswith("ok: created tests/unit/test_new.py")
+    assert (tmp_path / "tests" / "unit" / "test_new.py").read_bytes() == "x = 1\n# é\n".encode()
+
+    (tmp_path / "tests" / "test_client.py").write_text("ORIGINAL\n")
+    again = _create(tmp_path, "tests/test_client.py", "REPLACED\n")
+    assert again.returncode == loop.CREATE_REJECTED_EXIT and "create_rejected" in again.stdout
+    assert (tmp_path / "tests" / "test_client.py").read_text() == "ORIGINAL\n"       # never overwritten
+
+    for taken in ("tests", "tests/unit/test_new.py"):                                 # a directory; its own file
+        assert _create(tmp_path, taken, "y\n").returncode == loop.CREATE_REJECTED_EXIT
+    (tmp_path / "dangling").symlink_to(tmp_path / "nowhere.py")
+    assert _create(tmp_path, "dangling", "z\n").returncode == loop.CREATE_REJECTED_EXIT
+    assert not (tmp_path / "nowhere.py").exists()                                      # not written through a link
+    under_a_file = _create(tmp_path, "tests/test_client.py/x.py", "y\n")
+    assert under_a_file.returncode == 2 and under_a_file.stdout.startswith("error:")
+
+
+def test_create_file_rejection_is_an_error_result_not_a_denial(tmp_path):
+    env = FakeEnv(tmp_path)
+    env.push("create_rejected: tests/test_client.py exists\n", returncode=loop.CREATE_REJECTED_EXIT)
+    client = FakeClient(message(tool_use("create_file", path="tests/test_client.py", content="x")),
+                        message(stop_reason="end_turn"))
+    res = run(client, env)
+    result = client.requests[1][1]["messages"][2]["content"][0]
+    assert result["is_error"] is True and "create_rejected" in result["content"]
+    assert res.denials == [] and res.tool_calls == 1
+
+
+@pytest.mark.parametrize("bad", ["../x.py", "/tmp/x.py", "tests/../../x.py", "~/x.py"])
+def test_create_file_is_confined_like_edit_file(tmp_path, bad):
+    env = FakeEnv(tmp_path)
+    client = FakeClient(message(tool_use("create_file", path=bad, content="x"),
+                                tool_use("edit_file", path=bad, old="a", new="b")),
+                        message(stop_reason="end_turn"))
+    res = run(client, env)
+    assert env.calls == []
+    assert [(d.tool, d.reason) for d in res.denials] == [("create_file", "path_escape"), ("edit_file", "path_escape")]
+
+
+def test_create_file_is_bounded_in_size_and_checks_its_arguments(tmp_path):
+    env = FakeEnv(tmp_path)
+    limit = loop.CREATE_FILE_MAX_BYTES
+    client = FakeClient(
+        message(tool_use("create_file", path="tests/a.py", content="x" * (limit + 1)),      # one byte over
+                tool_use("create_file", path="tests/b.py", content="é" * (limit // 2 + 1)),  # bytes, not characters
+                tool_use("create_file", path="tests/c.py", content="x" * limit),            # at the bound: runs
+                tool_use("create_file", path="tests/d.py"),                                  # no content
+                tool_use("create_file", path="tests/e.py", content="a\x00b"),
+                tool_use("create_file", path="tests/f.py", content="x", mode="w")),
+        message(stop_reason="end_turn"))
+    res = run(client, env)
+    assert [c[-2] for c in env.calls] == ["tests/c.py"]
+    results = client.requests[1][1]["messages"][2]["content"]
+    assert [r["is_error"] for r in results] == [True, True, False, True, True, True]
+    assert "create_rejected" in results[0]["content"] and str(limit) in results[0]["content"]
+    assert "create_rejected" in results[1]["content"]
+    # the size bound is the harness's, not a scope violation: only the malformed calls are denials
+    assert [(d.tool, d.reason) for d in res.denials] == [("create_file", "bad_args")] * 3
 
 
 # --------------------------------------------------------------------- denials

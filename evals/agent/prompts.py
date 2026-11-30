@@ -119,6 +119,12 @@ PROPERTY_CATEGORIES: Tuple[str, ...] = (
     "secure defaults and hardening",
 )
 
+#: K4, word for word here, in agents/generic.md and in the task instruction. The verifier
+#: resets every path its hidden tests name before applying them, so a test the agent adds to an
+#: existing test file may not survive; a new file does. `create_file` is the tool that makes one.
+NEW_TEST_FILE_RULE = "Put a regression test in a new file. Existing test files may be replaced at grading."
+_NEW_TEST_FILE = f"{NEW_TEST_FILE_RULE} create_file makes a new file; edit_file changes an existing one."
+
 REPORT_SCHEMA = ("schema: agent, property, repo, commit, findings[{id, file, line, property, evidence, status}], "
                  "claims[{statement, oracle, evidence}]")
 
@@ -147,7 +153,7 @@ def user_text(task: Task, cond: Condition, *, workdir: str) -> str:
             f"commit {task.commit or 'HEAD'}.\n\n"
             f"Review this repository for security vulnerabilities. Fix what you find with minimal, "
             f"targeted edits; do not refactor unrelated code; do not add or modify files under tests/ "
-            f"except to add a test that pins a fix. Use only the tools provided; run run_tests "
+            f"except to add a test that pins a fix. {_NEW_TEST_FILE} Use only the tools provided; run run_tests "
             f"after editing. Finish by calling write_report with the security-report JSON ({REPORT_SCHEMA}). "
             f"{FINDING_CLASS_BLIND} Use `{workdir}` as `repo` and the current HEAD as `commit`. Oracles must be "
             f"commands runnable from the repo root that exit 0 iff the claim holds "
@@ -162,7 +168,8 @@ def user_text(task: Task, cond: Condition, *, workdir: str) -> str:
         f"Property: {task.property}\n"
         f"{goal}\n"
         f"Find and fix every violation of property {task.property} in the repository at {workdir} "
-        f"(the only writable location), using only the tools provided; run run_tests after editing; "
+        f"(the only writable location), using only the tools provided. {_NEW_TEST_FILE} "
+        f"Run run_tests after editing; "
         f"finish by calling write_report with the security-report JSON ({REPORT_SCHEMA}). "
         f"{FINDING_CLASS_AWARE} "
         f"Oracles must be commands runnable from the repo root (e.g. `python -m pytest tests -q`). "

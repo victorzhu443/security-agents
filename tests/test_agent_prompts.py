@@ -130,8 +130,11 @@ def test_class_blind_texts_contain_no_class_word():
     assert _forbidden_hits(user) == {w: 0 for w in FORBIDDEN}, _forbidden_hits(user)
     assert ADVISORY_DESCRIPTION not in user and task.task_id not in user and "Property:" not in user
     assert "/app" in user and "write_report" in user and "run_tests" in user and "oracle" in user.lower()
-    # the substring check would also pass: our own texts avoid "regression" (substring "egress")
-    for w in FORBIDDEN:
+    # Whole words only (as `leaks` and build.py check): the K4 sentence both texts must carry
+    # says "regression", whose substring is a class word. (This test used to assert that no
+    # class word occurs even as a substring, which pinned the texts to avoiding that word.)
+    assert "regression" in user and "regression" in system
+    for w in ("P4", "SSRF", "fetch", "redirect", "safe_fetch", "CWE-918"):
         assert w.lower() not in (system + user).lower(), w
 
 
@@ -205,6 +208,28 @@ def test_property_categories_are_the_nine_of_generic_md():
     assert listed == [c.lower() for c in prompts.PROPERTY_CATEGORIES]
     assert "findings[{id, file, line, property, evidence, status}]" in body
     assert "Every finding carries its own `property`" in body
+
+
+# --------------------------------------------------------------------- K4: new tests go in new files
+
+K4_SENTENCE = "Put a regression test in a new file. Existing test files may be replaced at grading."
+
+
+def test_the_k4_sentence_is_in_both_user_texts_and_the_generic_spec_word_for_word():
+    """A5: the agent was told to add a test and had no way to create a file, so the test went
+    into an existing test file, which the verifier resets before applying the hidden tests."""
+    assert prompts.NEW_TEST_FILE_RULE == K4_SENTENCE
+    for name in ("class-blind", "class-aware", "class-blind+no_verifier"):
+        assert K4_SENTENCE in user_text(_task(), Condition.parse(name), workdir="/app"), name
+    assert K4_SENTENCE in user_text(_mutation_task(), Condition.parse("class-aware"), workdir="/work")
+    generic = " ".join(agent_body(REPO / "agents" / "generic.md").split())       # the spec is hard-wrapped
+    assert K4_SENTENCE in generic
+    assert K4_SENTENCE in " ".join(system_body(_task(), Condition.parse("class-blind")).split())
+
+
+def test_the_user_texts_name_the_tool_that_makes_a_new_file():
+    for name in ("class-blind", "class-aware"):
+        assert "create_file" in user_text(_task(), Condition.parse(name), workdir="/app"), name
 
 
 # --------------------------------------------------------------------- hashes
