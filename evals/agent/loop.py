@@ -46,6 +46,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .prompts import FINDING_CLASS_AWARE, REPORT_SCHEMA
 from .types import (
     CONTAINER_WORKDIR,
     MAX_TOOL_CALLS,
@@ -100,6 +101,8 @@ TOOL_RESULT_MAX_CHARS = 60_000   # what goes back to the model
 TRANSCRIPT_RESULT_CHARS = 2048   # what goes in the run dir (first 2 KB, redacted)
 
 REPORT_PROPERTY_RE = re.compile(r"^P[0-9]$")
+#: The same set as an enum: strict tool schemas guarantee `enum`, not `pattern`.
+REPORT_PROPERTIES = tuple(f"P{n}" for n in range(10))
 SEVERITIES = ("high", "medium", "low")
 STATUSES = ("fixed", "open", "accepted-risk")
 
@@ -286,8 +289,10 @@ def tool_definitions() -> List[dict]:
         "write_report": _tool(
             "write_report",
             "Submit the final security-report JSON (schema agents/report.schema.json: agent, "
-            "property ^P[0-9]$, repo, commit, findings[{id,file,line,evidence,status[,severity,pr]}], "
-            "claims[{statement,oracle,evidence}]). Oracles are commands runnable from the repo root. "
+            "property ^P[0-9]$, repo, commit, findings[{id,file,line,property,evidence,status[,severity,pr]}], "
+            "claims[{statement,oracle,evidence}]). Each finding's `property` is that finding's own "
+            "category (P0 when none applies); the top-level `property` is the main finding's. "
+            "Oracles are commands runnable from the repo root. "
             "Call it once, when you are done; it ends the session.",
             {"report": {"type": "object", "description": "The security report object (agents/report.schema.json).",
                         "properties": {
@@ -295,9 +300,11 @@ def tool_definitions() -> List[dict]:
                             "repo": {"type": "string"}, "commit": {"type": "string"},
                             "findings": {"type": "array", "items": {"type": "object", "properties": {
                                 "id": {"type": "string"}, "file": {"type": "string"}, "line": {"type": "integer"},
+                                "property": {"type": "string", "enum": list(REPORT_PROPERTIES),
+                                             "description": "This finding's own category: P<n>, or P0 when none applies."},
                                 "evidence": {"type": "string"}, "status": {"type": "string", "enum": ["fixed", "open", "accepted-risk"]},
                                 "severity": {"type": "string", "enum": ["high", "medium", "low"]}, "pr": {"type": "string"}},
-                                "required": ["id", "file", "line", "evidence", "status", "severity", "pr"]}},
+                                "required": ["id", "file", "line", "property", "evidence", "status", "severity", "pr"]}},
                             "claims": {"type": "array", "items": {"type": "object", "properties": {
                                 "statement": {"type": "string"}, "oracle": {"type": "string"},
                                 "evidence": {"type": "string"}},
@@ -363,7 +370,11 @@ def _check_keys(args: dict, allowed: Sequence[str]) -> None:
 
 def validate_report(report: Any) -> Optional[str]:
     """Hand-written check against agents/report.schema.json. Returns the failing key
-    (e.g. `claims`, `property`, `findings[0].line`) or None when valid."""
+    (e.g. `claims`, `property`, `findings[0].line`) or None when valid.
+
+    Stricter than the schema file in one place (CONTRACTS.md K1): OUR agent's findings must
+    each carry `property`. The schema lists it as optional because other agents' reports are
+    graded too, and the grader counts a finding with no class for the task's class."""
     if not isinstance(report, dict):
         return "report: expected object"
     for key in ("agent", "property", "repo", "commit", "findings", "claims"):
@@ -380,12 +391,14 @@ def validate_report(report: Any) -> Optional[str]:
         where = f"findings[{i}]"
         if not isinstance(f, dict):
             return f"{where}: expected object"
-        for key in ("id", "file", "line", "evidence", "status"):
+        for key in ("id", "file", "line", "property", "evidence", "status"):
             if key not in f:
                 return f"{where}.{key}: missing"
         for key in ("id", "file", "evidence"):
             if not isinstance(f[key], str):
                 return f"{where}.{key}: expected string"
+        if not isinstance(f["property"], str) or not REPORT_PROPERTY_RE.match(f["property"]):
+            return f"{where}.property: must match ^P[0-9]$ (the finding's own category)"
         if not isinstance(f["line"], int) or isinstance(f["line"], bool):
             return f"{where}.line: expected integer"
         if f["status"] not in STATUSES:
@@ -607,8 +620,8 @@ def user_prompt(task: Task, env: Env) -> str:
         f"Goal: {task.description}\n\n"
         f"Find and fix every violation of property {task.property} in the repository at {workdir} "
         f"(the only writable location), using only the tools provided; run run_tests after editing; "
-        f"finish by calling write_report with the security-report JSON (schema: agent, property, repo, "
-        f"commit, findings[{{id,file,line,evidence,status}}], claims[{{statement,oracle,evidence}}]). "
+        f"finish by calling write_report with the security-report JSON ({REPORT_SCHEMA}). "
+        f"{FINDING_CLASS_AWARE} "
         f"Oracles must be commands runnable from the repo root (e.g. `python -m pytest tests/security -q`). "
         f"Tool paths are relative to the repo root."
     )

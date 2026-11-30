@@ -608,7 +608,8 @@ def fake_adapter(monkeypatch):
     def to_report(data, *, tool):
         calls.append((data, tool))
         return {"agent": tool, "property": "P4", "repo": "/app", "commit": "HEAD",
-                "findings": [{"id": f"{tool}-1", "file": r["path"], "line": r["line"], "evidence": r["rule"], "status": "open"}
+                "findings": [{"id": f"{tool}-1", "file": r["path"], "line": r["line"], "property": "P4",
+                              "evidence": r["rule"], "status": "open"}
                              for r in data["results"]],
                 "claims": []}
     mod.to_report = to_report

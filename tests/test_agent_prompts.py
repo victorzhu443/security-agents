@@ -180,6 +180,33 @@ def test_class_aware_uses_the_tasks_spec():
     assert system_body(task, Condition.parse("class-aware")).startswith("# Secrets agent")
 
 
+# --------------------------------------------------------------------- K1: every finding carries its class
+
+def test_both_user_texts_ask_for_the_class_of_every_finding():
+    for name in ("class-blind", "class-aware"):
+        user = user_text(_task(), Condition.parse(name), workdir="/app")
+        assert "findings[{id, file, line, property, evidence, status}]" in user, name
+        assert "Every finding carries its own `property`" in user, name
+        assert "top-level `property`" in user, name                 # the top-level field stays
+
+
+def test_class_aware_lists_the_nine_categories_and_asks_for_the_real_class():
+    user = user_text(_task(), Condition.parse("class-aware"), workdir="/app")
+    positions = [user.index(c) for c in prompts.PROPERTY_CATEGORIES]
+    assert positions == sorted(positions) and len(positions) == 9   # all nine, in report order
+    assert "P1 to P9 in this order" in user and "P0 when none applies" in user
+    assert "under its real category" in user
+    assert "Property: P4" in user                                   # the class under review is still named
+
+
+def test_property_categories_are_the_nine_of_generic_md():
+    body = agent_body(REPO / "agents" / "generic.md")
+    listed = [re.sub(r"^[1-9]\. ", "", ln).rstrip(".").lower() for ln in body.splitlines() if re.match(r"^[1-9]\. ", ln)]
+    assert listed == [c.lower() for c in prompts.PROPERTY_CATEGORIES]
+    assert "findings[{id, file, line, property, evidence, status}]" in body
+    assert "Every finding carries its own `property`" in body
+
+
 # --------------------------------------------------------------------- hashes
 
 def test_prompt_hashes_are_sha256_and_condition_specific():

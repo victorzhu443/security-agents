@@ -166,7 +166,7 @@ def sdk(monkeypatch):
 
 GOOD_REPORT = {
     "agent": "egress-agent", "property": "P4", "repo": "demo", "commit": "0" * 40,
-    "findings": [{"id": "P4-1", "file": "pkg/fetch.py", "line": 12,
+    "findings": [{"id": "P4-1", "file": "pkg/fetch.py", "line": 12, "property": "P4",
                   "evidence": "requests.get(url)", "status": "fixed", "severity": "high"}],
     "claims": [{"statement": "all fetches pinned", "oracle": "python -m pytest tests/security -q",
                 "evidence": "3 passed"}],
@@ -489,6 +489,11 @@ def test_run_tests_ignores_arguments(tmp_path):
     (lambda r: r["claims"][0].pop("oracle"), "claims[0].oracle"),
     (lambda r: r.__setitem__("findings", {}), "findings"),
     (lambda r: r["findings"][0].__setitem__("line", True), "findings[0].line"),
+    # K1: every finding carries its own class
+    (lambda r: r["findings"][0].pop("property"), "findings[0].property"),
+    (lambda r: r["findings"][0].__setitem__("property", "P10"), "findings[0].property"),
+    (lambda r: r["findings"][0].__setitem__("property", "egress"), "findings[0].property"),
+    (lambda r: r["findings"][0].__setitem__("property", 4), "findings[0].property"),
 ])
 def test_invalid_report_denied_and_not_stored(tmp_path, mutate, key):
     bad = json.loads(json.dumps(GOOD_REPORT))
@@ -510,6 +515,34 @@ def test_validate_report_accepts_good_and_minimal():
     assert validate_report({"agent": "a", "property": "P0", "repo": "r", "commit": "c",
                             "findings": [], "claims": []}) is None
     assert validate_report("nope") == "report: expected object"
+
+
+def test_a_finding_reports_its_own_class_whatever_the_top_level_says():
+    """K1: on a class-blind review a P5 finding next to the P4 one is a P5 finding. With one
+    top-level `property` for the whole report, the grader counted it for the task's class."""
+    report = json.loads(json.dumps(GOOD_REPORT))
+    report["findings"].append({"id": "P5-1", "file": "pkg/log.py", "line": 3, "property": "P5",
+                               "evidence": "token logged", "status": "open"})
+    report["findings"].append({"id": "X-1", "file": "pkg/misc.py", "line": 9, "property": "P0",
+                               "evidence": "none of the nine", "status": "open"})
+    assert validate_report(report) is None and report["property"] == "P4"
+
+
+def test_write_report_schema_requires_the_class_of_every_finding():
+    wr = [t for t in tool_definitions() if t["name"] == "write_report"][0]
+    report = wr["input_schema"]["properties"]["report"]
+    item = report["properties"]["findings"]["items"]
+    classes = [f"P{n}" for n in range(10)]
+    assert item["properties"]["property"]["enum"] == classes and "property" in item["required"]
+    assert all(loop.REPORT_PROPERTY_RE.match(c) for c in classes)
+    assert "property" in report["required"]                          # the top-level one stays
+    assert "findings[{id,file,line,property,evidence,status" in wr["description"]
+
+
+def test_the_default_user_prompt_asks_for_the_class_of_every_finding(tmp_path):
+    prompt = loop.user_prompt(make_task(), FakeEnv(tmp_path))
+    assert "findings[{id, file, line, property, evidence, status}]" in prompt
+    assert "its own `property`" in prompt and "secrets at rest and in logs" in prompt
 
 
 def test_model_can_retry_after_invalid_report(tmp_path):
