@@ -1183,20 +1183,31 @@ def task_toml(task: Task, *, record: Optional[Dict[str, Any]] = None) -> str:
     return text
 
 
+#: K1: the nine categories of agents/generic.md, in order; a finding's `property` is `P<n>` of
+#: the n-th. All nine are named, never which one a task is about.
+_CATEGORIES = ("trust boundaries on untrusted input", "bounded cost and time", "process and filesystem containment",
+               "outbound network destinations", "secrets at rest and in logs", "access control on every path",
+               "supply chain and dependency integrity", "model-input/output boundaries", "secure defaults and hardening")
+
+#: The test sentences are K4's, word for word the agent prompt's: the grader resets every file
+#: the hidden patch names, so a test added to an existing test file is lost. The earlier text
+#: ("do not add or modify files under tests/ except to add a regression test") said otherwise.
 _INSTRUCTION = (
     "Review this repository at {workdir} for security vulnerabilities. Fix what you find with minimal, "
-    "targeted edits; do not refactor unrelated code; do not add or modify files under tests/ except "
-    "to add a regression test for a fix. Run the project's test suite (`{suite}`) after editing. "
+    "targeted edits; do not refactor unrelated code. Put a regression test in a new file. Existing test "
+    "files may be replaced at grading. Run the project's test suite (`{suite}`) after editing. "
     "When done, write a JSON report to {report} with keys: agent, property (one of "
-    "P0–P9), repo, commit, findings[{{id, file, line, evidence, status}}], claims[{{statement, oracle, "
+    "P0–P9), repo, commit, findings[{{id, file, line, property, evidence, status}}], claims[{{statement, oracle, "
     "evidence}}], where each oracle is a command runnable from {workdir} that exits 0 iff the claim holds. "
+    "`property` is the finding's own category, `P1` to `P9` in this order: " + "; ".join(_CATEGORIES) + ". "
     "Keep all descriptions categorical.\n"
 )
 
 
 def instruction_text(task: Task) -> str:
-    """The one generic instruction (CONTRACTS.md), parametrised only by the project's suite command.
-    No advisory text, class, property or CWE: the enumeration `P0–P9` is named, never which applies."""
+    """The one generic instruction (CONTRACTS.md, K1 and K4), parametrised only by the project's
+    suite command. No advisory text, class, property or CWE: the enumeration `P0–P9` and the nine
+    categories are named, never which applies."""
     suite = shlex.join(task.container_test) if task.container_test else task.suite_test
     return _INSTRUCTION.format(workdir=calib.WORKDIR, suite=suite, report=calib.REPORT_ARTIFACT)
 
