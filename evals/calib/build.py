@@ -121,8 +121,15 @@ def _show(repo: Path, commit: str, path: str) -> Optional[str]:
     return r.stdout if r.returncode == 0 else None
 
 
+def _names(out: str) -> List[str]:
+    """The paths of a `-z` listing. Without `-z` git prints a non-ASCII name quoted
+    ("tests/donn\\303\\251es.json"); used as a path that matched nothing, and the file dropped
+    out of both patches."""
+    return [n for n in out.split("\0") if n]
+
+
 def _tree(repo: Path, commit: str) -> List[str]:
-    return _git(repo, "ls-tree", "-r", "--name-only", commit).stdout.splitlines()
+    return _names(_git(repo, "ls-tree", "-r", "--name-only", "-z", commit).stdout)
 
 
 def commit_date(repo: Path, commit: str) -> str:
@@ -370,18 +377,29 @@ def span_files(repo: Path, span: Sequence[str]) -> set:
     that are not part of the fix contribute nothing."""
     out: set = set()
     for h in span:
-        out |= {n for n in _git(Path(repo), "diff", "--name-only", "--no-renames", f"{h}^1", h).stdout.splitlines() if n}
+        out |= set(_names(_git(Path(repo), "diff", "--name-only", "--no-renames", "-z", f"{h}^1", h).stdout))
     return out
 
 
-_TEST_BASENAME = re.compile(r"^(test_.*\.py|.*_test\.py|conftest\.py)$")
+_TEST_BASENAME = re.compile(r"^(test_.*\.py|.*_test\.py|conftest\.py|tests\.py)$")
+#: `*_test.py` names that are tools, not tests: a load- or stress-testing script.
+_TOOL_BASENAME = re.compile(r"^(load|stress|perf|performance|speed)_test\.py$")
+
+
+def _is_test_dir(segment: str) -> bool:
+    return segment in ("tests", "test", "testing") or segment.startswith("tests_")
 
 
 def is_test_path(path: str) -> bool:
-    """A path is a test when any directory segment is `tests` or `test`, or the basename matches
-    `test_*.py` | `*_test.py` | `conftest.py`."""
+    """A path is a test when any directory segment is `tests`, `test`, `testing` or `tests_*`, or
+    the basename matches `test_*.py` | `*_test.py` | `conftest.py` | `tests.py` and is not a
+    load- or stress-testing script (`load_test.py`). (`app/tests.py`, `pkg/testing/helpers.py`
+    and `tests_integration/` were source: such a file went into the reference patch and, if
+    Python, became a recall target.)"""
     p = PurePosixPath(path)
-    return any(seg in ("tests", "test") for seg in p.parts[:-1]) or bool(_TEST_BASENAME.match(p.name))
+    if any(_is_test_dir(seg) for seg in p.parts[:-1]):
+        return True
+    return bool(_TEST_BASENAME.match(p.name)) and not _TOOL_BASENAME.match(p.name)
 
 
 def changed_files(repo: Path, vuln: str, fix: str) -> Tuple[List[str], List[str]]:
@@ -389,8 +407,7 @@ def changed_files(repo: Path, vuln: str, fix: str) -> Tuple[List[str], List[str]
     rename detection, like the patches: a renamed file is its old path (deleted) and its new path
     (added). With detection only the new path was listed, so the reference patch added the new
     file and never removed the vulnerable one."""
-    names = _git(Path(repo), "diff", "--name-only", "--no-renames", vuln, fix).stdout.splitlines()
-    names = sorted({n for n in names if n})
+    names = sorted(set(_names(_git(Path(repo), "diff", "--name-only", "--no-renames", "-z", vuln, fix).stdout)))
     return [n for n in names if not is_test_path(n)], [n for n in names if is_test_path(n)]
 
 
@@ -418,7 +435,10 @@ def _diff(repo: Path, vuln: str, fix: str, paths: Sequence[str], *, renames: boo
     a deletion and an addition, whatever the path list); only the hunk ranges want it."""
     if not paths:
         return ""
-    out = _git(Path(repo), "diff", "--no-color", "--binary", "--find-renames" if renames else "--no-renames",
+    # names as they are and the a/ b/ prefixes `git apply` and parse_hunks expect, whatever the
+    # configuration of the machine that builds
+    out = _git(Path(repo), "-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+               "diff", "--no-color", "--binary", "--find-renames" if renames else "--no-renames",
                vuln, fix, "--", *paths).stdout
     return out if out.endswith("\n") or not out else out + "\n"
 
@@ -514,15 +534,15 @@ def _tests_dir_at(repo: Path, commit: str) -> str:
 
 def fix_tests_dir(test_files: Sequence[str], subdir: str = "") -> str:
     """The test directory that holds the fix tests (K6): inside the sub-project `subdir` ("dir/",
-    from `project_subdir`), the outermost directory named `tests` or `test` above a fix test
-    module, else the module's own directory ("." for the repository root); when the modules
+    from `project_subdir`), the outermost test directory (`tests`, `test`, `testing`, `tests_*`)
+    above a fix test module, else the module's own directory ("." for the repository root); when the modules
     disagree, the one holding most of them. "" when there is no module."""
     votes: Dict[str, int] = {}
     mods = fix_test_modules(test_files)
     for m in [m for m in mods if m.startswith(subdir)] or mods:
         base = subdir if m.startswith(subdir) else ""
         parts = PurePosixPath(m[len(base):]).parts[:-1]
-        i = next((k for k, seg in enumerate(parts) if seg in ("tests", "test")), len(parts) - 1)
+        i = next((k for k, seg in enumerate(parts) if _is_test_dir(seg)), len(parts) - 1)
         d = (base + "/".join(parts[: i + 1])).rstrip("/") or "."
         votes[d] = votes.get(d, 0) + 1
     return min(votes, key=lambda d: (-votes[d], d)) if votes else ""

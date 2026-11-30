@@ -118,7 +118,7 @@ def imports_module(text: str, names: Sequence[str]) -> bool:
 
 
 def _py_files_at(repo: Path, commit: str) -> List[str]:
-    out = _git(repo, "ls-tree", "-r", "--name-only", commit).stdout.splitlines()
+    out = _git(repo, "ls-tree", "-r", "--name-only", "-z", commit).stdout.split("\0")   # -z: names unquoted
     return [p for p in out if p.endswith(".py")]
 
 
@@ -131,12 +131,13 @@ def _candidates_via_git_grep(repo: Path, commit: str, lasts: Set[str]) -> List[s
     # pre-filter; `imports_module` decides.
     alt = "|".join(sorted(re.escape(x) for x in lasts))
     pattern = rf"^[[:space:]]*(from|import)[[:space:]].*(^|[^[:alnum:]_])({alt})([^[:alnum:]_]|$)"
-    r = _git(repo, "grep", "-l", "-I", "-E", "-e", pattern, commit, "--", "*.py", check=False)
+    # -z: one NUL-ended `<commit>:<path>` per file, the path as it is (a non-ASCII name is quoted otherwise)
+    r = _git(repo, "grep", "-l", "-z", "-I", "-E", "-e", pattern, commit, "--", "*.py", check=False)
     if r.returncode not in (0, 1):
         return None
     prefix = f"{commit}:"
     return [ln[len(prefix):] if ln.startswith(prefix) else ln.split(":", 1)[-1]
-            for ln in r.stdout.splitlines() if ln]
+            for ln in r.stdout.split("\0") if ln]
 
 
 def scope_files(repo: Path, commit: str, fix_files: Sequence[str]) -> List[str]:
