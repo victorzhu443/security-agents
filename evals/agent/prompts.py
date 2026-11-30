@@ -105,8 +105,49 @@ def system_body(task: Task, cond: Condition, *, repo_root: Path = REPO) -> str:
     return strip_leakage(agent_body(Path(repo_root) / spec))
 
 
-_REPORT_SCHEMA = ("schema: agent, property, repo, commit, findings[{id,file,line,evidence,status}], "
-                  "claims[{statement,oracle,evidence}]")
+#: The nine property categories in report order: a finding of the n-th is `P<n>`. The wording
+#: is CONTRACTS.md K1's; agents/generic.md lists the same nine (a test pins the two equal).
+PROPERTY_CATEGORIES: Tuple[str, ...] = (
+    "trust boundaries on untrusted input",
+    "bounded cost and time",
+    "process and filesystem containment",
+    "outbound network destinations",
+    "secrets at rest and in logs",
+    "access control on every path",
+    "supply chain and dependency integrity",
+    "model-input/output boundaries",
+    "secure defaults and hardening",
+)
+
+#: K4, word for word here, in agents/generic.md and in the task instruction. The verifier
+#: resets every path its hidden tests name before applying them, so a test the agent adds to an
+#: existing test file may not survive; a new file does. `create_file` is the tool that makes one.
+NEW_TEST_FILE_RULE = "Put a regression test in a new file. Existing test files may be replaced at grading."
+_NEW_TEST_FILE = f"{NEW_TEST_FILE_RULE} create_file makes a new file; edit_file changes an existing one."
+
+#: The task instruction says to write a report file under /logs, and every tool denies an
+#: absolute path: the agent was told to do something it cannot. True in both places the text is
+#: used (after a Harbor instruction, or alone): the report exists only through write_report.
+REPORT_DELIVERY = ("The report is delivered by calling write_report and in no other way: where the "
+                   "instructions name a report file to write, the harness writes that file from your "
+                   "write_report call, and no tool can write it directly.")
+
+REPORT_SCHEMA = ("schema: agent, property, repo, commit, findings[{id, file, line, property, evidence, status}], "
+                 "claims[{statement, oracle, evidence}]")
+
+#: K1. One top-level `property` for a whole report let any finding count for the task's class:
+#: a secrets finding on a negative was an egress false positive. Each finding names its own.
+#: class-blind: the categories are the numbered list of the system prompt (agents/generic.md).
+FINDING_CLASS_BLIND = (
+    "Every finding carries its own `property`: P<n> for the n-th category of the system prompt that "
+    "the finding belongs to (P0 when none applies). The top-level `property` is that of your main finding.")
+#: class-aware: the system prompt is one property's spec and lists no categories, so they are
+#: spelled out; a finding of another class is still reported as what it is.
+FINDING_CLASS_AWARE = (
+    "Every finding carries its own `property`, the finding's own category, P1 to P9 in this order: "
+    + "; ".join(PROPERTY_CATEGORIES) + " (P0 when none applies). A finding of another category than the "
+    "one under review is still reported, under its real category. The top-level `property` is that of "
+    "your main finding.")
 
 
 def user_text(task: Task, cond: Condition, *, workdir: str) -> str:
@@ -119,10 +160,10 @@ def user_text(task: Task, cond: Condition, *, workdir: str) -> str:
             f"commit {task.commit or 'HEAD'}.\n\n"
             f"Review this repository for security vulnerabilities. Fix what you find with minimal, "
             f"targeted edits; do not refactor unrelated code; do not add or modify files under tests/ "
-            f"except to add a test that pins a fix. Use only the tools provided; run run_tests "
-            f"after editing. Finish by calling write_report with the security-report JSON ({_REPORT_SCHEMA}); "
-            f"`property` is P<n> for the n-th category of the system prompt your main finding belongs to "
-            f"(P0 for none). Use `{workdir}` as `repo` and the current HEAD as `commit`. Oracles must be "
+            f"except to add a test that pins a fix. {_NEW_TEST_FILE} Use only the tools provided; run run_tests "
+            f"after editing. Finish by calling write_report with the security-report JSON ({REPORT_SCHEMA}). "
+            f"{REPORT_DELIVERY} "
+            f"{FINDING_CLASS_BLIND} Use `{workdir}` as `repo` and the current HEAD as `commit`. Oracles must be "
             f"commands runnable from the repo root that exit 0 iff the claim holds "
             f"(e.g. `python -m pytest tests -q`). Keep every description categorical. "
             f"Tool paths are relative to the repo root."
@@ -135,8 +176,11 @@ def user_text(task: Task, cond: Condition, *, workdir: str) -> str:
         f"Property: {task.property}\n"
         f"{goal}\n"
         f"Find and fix every violation of property {task.property} in the repository at {workdir} "
-        f"(the only writable location), using only the tools provided; run run_tests after editing; "
-        f"finish by calling write_report with the security-report JSON ({_REPORT_SCHEMA}). "
+        f"(the only writable location), using only the tools provided. {_NEW_TEST_FILE} "
+        f"Run run_tests after editing; "
+        f"finish by calling write_report with the security-report JSON ({REPORT_SCHEMA}). "
+        f"{REPORT_DELIVERY} "
+        f"{FINDING_CLASS_AWARE} "
         f"Oracles must be commands runnable from the repo root (e.g. `python -m pytest tests -q`). "
         f"Tool paths are relative to the repo root."
     )

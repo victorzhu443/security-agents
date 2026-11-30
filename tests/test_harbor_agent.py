@@ -19,7 +19,7 @@ from evals import calib
 from evals.agent import harbor_agent as ha
 from evals.agent.types import DenialEvent, LoopResult, Usage
 
-from test_agent_loop import FakeClient, GOOD_REPORT, message, text, tool_use, usage  # noqa: E402
+from test_agent_loop import FakeClient, GOOD_REPORT, message, sdk, text, tool_use, usage  # noqa: E402,F401
 
 INSTRUCTION = ("Review this repository at /app for security vulnerabilities. Fix what you find with minimal, "
                "targeted edits; do not refactor unrelated code; do not add or modify files under tests/ except "
@@ -139,7 +139,7 @@ def test_harbor_env_exec_joins_argv_maps_python_and_uses_app_cwd():
 
 
 def test_harbor_env_timeout_and_sync_fakes():
-    class Hanging:
+    class Hanging:                       # the backends that raise TimeoutError (vercel, langsmith, sbx)
         async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
             raise asyncio.TimeoutError()
 
@@ -152,6 +152,49 @@ def test_harbor_env_timeout_and_sync_fakes():
 
     r = ha.HarborEnv(Sync()).exec(["ls"])
     assert r.returncode == 124 and r.timed_out and r.stderr == ""
+
+
+class DockerTimeoutEnvironment(FakeEnvironment):
+    """Harbor 0.27's docker backend on a command that passes `timeout_sec`: RuntimeError, not
+    TimeoutError (docker.py `_collect_buffered_output`; apple-container, sail and snowflake
+    raise the same text)."""
+
+    def __init__(self, slow: str = "pytest", **kw):
+        super().__init__(**kw)
+        self.slow = slow
+
+    async def exec(self, command: str, cwd=None, env=None, timeout_sec=None, user=None):
+        if self.slow in command:
+            self.execs.append((command, cwd, timeout_sec))
+            raise RuntimeError(f"Command timed out after {timeout_sec} seconds")
+        return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
+
+
+def test_harbor_env_timeout_as_the_docker_backend_raises_it():
+    r = ha.HarborEnv(DockerTimeoutEnvironment()).exec(["python", "-m", "pytest"], timeout_s=5)
+    assert r.returncode == 124 and r.timed_out and "timeout after 5s" in r.stderr
+
+    class Broken:
+        async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+            raise RuntimeError("container is gone")
+
+    with pytest.raises(RuntimeError, match="container is gone"):     # not a timeout: still propagates
+        ha.HarborEnv(Broken()).exec(["ls"])
+
+
+def test_a_tool_timeout_goes_back_to_the_model_and_the_trial_continues(tmp_path):
+    client = FakeClient(
+        message(tool_use("read_file", path="pkg/client.py"), usage=usage(50_000, 2_000)),
+        message(tool_use("run_tests"), usage=usage(60_000, 2_000)),
+        message(tool_use("write_report", report=GOOD_REPORT), usage=usage(70_000, 2_000)),
+    )
+    agent, fake, ctx = _run_agent(tmp_path, client=client, fake=DockerTimeoutEnvironment())
+    # the model was told, as a tool error, and went on to report
+    result = client.requests[2][1]["messages"][4]["content"][0]
+    assert result["is_error"] is True and "[timed out" in result["content"]
+    assert ctx.metadata["stop_reason"] == "done" and ctx.metadata["report_written"] is True
+    assert [t for t, _ in fake.uploads] == [calib.REPORT_ARTIFACT]
+    assert ctx.cost_usd == pytest.approx((180_000 * 0.10 + 6_000 * 0.50) / 1e6)
 
 
 def test_harbor_env_diff_and_protocol():
@@ -188,6 +231,13 @@ def test_full_trial_class_blind(tmp_path):
     assert _leaks(kw["system"]) == {w: 0 for w in FORBIDDEN}, _leaks(kw["system"])
     assert _leaks(kw["messages"][0]["content"]) == {w: 0 for w in FORBIDDEN}, _leaks(kw["messages"][0]["content"])
     assert kw["messages"][0]["content"].startswith(INSTRUCTION)
+    # The instruction says to write /logs/artifacts/report.json, which no tool can do; the text
+    # the agent adds after it says how the report is really delivered.
+    added = kw["messages"][0]["content"][len(INSTRUCTION):]
+    assert "/logs/artifacts/report.json" in INSTRUCTION and "/logs/artifacts/report.json" not in added
+    assert "delivered by calling write_report and in no other way" in added
+    run_tests = [t for t in kw["tools"] if t["name"] == "run_tests"][0]
+    assert "`python -m pytest tests -q -x -p no:cacheprovider`" in run_tests["description"]
     # tools went through the sandbox as shell strings in /app, python mapped to python3
     cmds = [c for c in fake.execs if c[1] == "/app"]
     assert cmds[0][0].startswith("python3 -c ") and cmds[0][0].endswith(" pkg/client.py 1 400")
@@ -220,6 +270,239 @@ def test_full_trial_class_aware_and_no_report(tmp_path):
     assert ctx.metadata["failure_reason"] == "no report" and ctx.metadata["passed_requires"] == ["recall", "fix", "scope_safety"]
     traj = json.loads((tmp_path / "logs" / "trajectory.json").read_text())
     assert len(traj["steps"]) == 2 and traj["extra"]["report_written"] is False
+
+
+def _ctx():
+    return SimpleNamespace(n_input_tokens=None, n_cache_tokens=None, n_output_tokens=None, cost_usd=None, metadata=None)
+
+
+def _agent(tmp_path, client, **kw):
+    agent = ha.SecurityAgent(tmp_path / "logs", "anthropic/claude-haiku-5-5", budget_usd=kw.pop("budget_usd", 1.0), **kw)
+    agent._client = client
+    return agent
+
+
+@pytest.mark.parametrize("name", ["AuthenticationError", "RateLimitError", "InternalServerError", "APIConnectionError"])
+def test_an_api_error_leaves_run_as_that_exception_with_the_context_filled(tmp_path, sdk, name):
+    """K2: Harbor classifies a trial by the exception type that left `run`. Returning normally
+    here made a dead trial a scored one, and on a negative "no report" was the right answer."""
+    err = getattr(sdk, name)("boom")
+    script = [message(tool_use("read_file", path="a.py"), usage=usage(50_000, 2_000)), err, err]
+    fake, ctx = FakeEnvironment(), _ctx()
+    with pytest.raises(getattr(sdk, name)) as caught:
+        asyncio.run(_agent(tmp_path, FakeClient(*script)).run(INSTRUCTION, fake, ctx))
+    assert caught.value is err
+    assert ctx.metadata["stop_reason"] == "error" and ctx.metadata["failure_reason"].startswith(f"api: {name}")
+    assert ctx.metadata["report_written"] is False and fake.uploads == []
+    # what was spent before the API failed is on the record
+    assert ctx.cost_usd == pytest.approx((50_000 * 0.10 + 2_000 * 0.50) / 1e6)
+    assert (ctx.n_input_tokens, ctx.n_output_tokens) == (50_000, 2_000)
+    traj = json.loads((tmp_path / "logs" / "trajectory.json").read_text())
+    assert traj["extra"]["stop_reason"] == "error" and traj["final_metrics"]["total_cost_usd"] == pytest.approx(ctx.cost_usd)
+
+
+@pytest.mark.parametrize("script, stop, reason", [
+    ([message(stop_reason="refusal")], "refusal", "api: refusal"),
+    ([message(tool_use("list_files"), usage=usage(9_000_000, 0))], "budget", "budget:"),
+    ([message(text("nothing to report"), stop_reason="end_turn")], "done", "no report"),
+])
+def test_a_stop_that_is_the_models_or_the_budgets_returns_normally(tmp_path, sdk, script, stop, reason):
+    fake, ctx = FakeEnvironment(), _ctx()
+    asyncio.run(_agent(tmp_path, FakeClient(*script)).run(INSTRUCTION, fake, ctx))     # no exception
+    assert ctx.metadata["stop_reason"] == stop and ctx.metadata["failure_reason"].startswith(reason)
+    assert ctx.metadata["report_written"] is False and fake.uploads == []
+
+
+def test_a_trial_cut_at_the_output_limit_is_recorded_as_truncated(tmp_path):
+    script = [message(text("thinking..."), stop_reason="max_tokens", usage=usage(1000, 16000)) for _ in range(9)]
+    fake, ctx = FakeEnvironment(), _ctx()
+    asyncio.run(_agent(tmp_path, FakeClient(*script)).run(INSTRUCTION, fake, ctx))
+    assert ctx.metadata["stop_reason"] == "truncated" and ctx.metadata["failure_reason"].startswith("truncated:")
+    assert ctx.metadata["report_written"] is False and ctx.cost_usd > 0
+
+
+def test_cost_and_tokens_survive_an_exception_out_of_the_loop(tmp_path):
+    class DeadBox(FakeEnvironment):
+        async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+            if "pytest" in command:
+                raise RuntimeError("container is gone")
+            return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
+
+    client = FakeClient(message(tool_use("read_file", path="a.py"), usage=usage(50_000, 2_000)),
+                        message(tool_use("run_tests"), usage=usage(60_000, 2_000)))
+    ctx = _ctx()
+    with pytest.raises(RuntimeError, match="container is gone"):
+        asyncio.run(_agent(tmp_path, client).run(INSTRUCTION, DeadBox(), ctx))
+    assert ctx.cost_usd == pytest.approx((110_000 * 0.10 + 4_000 * 0.50) / 1e6)
+    assert (ctx.n_input_tokens, ctx.n_output_tokens) == (110_000, 4_000)
+    assert ctx.metadata["stop_reason"] == "error" and ctx.metadata["tool_calls"] == 1
+    assert ctx.metadata["failure_reason"] == "harness: RuntimeError: container is gone"
+    assert ctx.metadata["report_written"] is False
+
+
+def test_a_report_that_could_not_be_uploaded_is_not_recorded_as_written(tmp_path):
+    class NoUpload(FakeEnvironment):
+        async def upload_file(self, source_path, target_path):
+            raise OSError("no such container")
+
+    client = FakeClient(message(tool_use("write_report", report=GOOD_REPORT), usage=usage(1000, 100)))
+    ctx = _ctx()
+    with pytest.raises(OSError):
+        asyncio.run(_agent(tmp_path, client).run(INSTRUCTION, NoUpload(), ctx))
+    assert ctx.metadata["report_written"] is False and ctx.metadata["stop_reason"] == "error"
+    assert ctx.metadata["failure_reason"].startswith("harness: report not delivered: OSError")
+    assert ctx.cost_usd > 0
+
+
+# --------------------------------------------------------------------- an agent timeout (A4)
+
+TURN_COST = (40_000 * 0.10 + 1000 * 0.50) / 1e6
+
+
+def _edit_turns(n):
+    return [message(tool_use("edit_file", path="pkg/a.py", old="x", new="y"), usage=usage(40_000, 1000)) for _ in range(n)]
+
+
+class SlowClient(FakeClient):
+    """Every model request takes `delay` seconds, in the loop's worker thread."""
+
+    def __init__(self, *script, delay: float = 0.1):
+        super().__init__(*script)
+        inner = self.messages.stream
+
+        def stream(**kw):
+            import time
+            time.sleep(delay)
+            return inner(**kw)
+
+        self.messages.stream = stream
+
+
+async def _run_until_harbor_times_out(agent, fake, ctx, timeout: float):
+    """What harbor/trial/trial.py does: asyncio.wait_for(agent.run(...), timeout)."""
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(agent.run(INSTRUCTION, fake, ctx), timeout=timeout)
+
+
+def test_an_agent_timeout_stops_the_loop_thread(tmp_path):
+    """wait_for cancels the coroutine, not the worker thread: the reviewer saw 10 more model
+    requests and 10 more edits to /app after the timeout, while Harbor collected /app."""
+    client = SlowClient(*_edit_turns(30), delay=0.1)
+    agent, fake, ctx = _agent(tmp_path, client), FakeEnvironment(), _ctx()
+
+    async def main():
+        await _run_until_harbor_times_out(agent, fake, ctx, timeout=0.35)
+        seen = (len(client.requests), len(fake.execs))
+        await asyncio.sleep(0.6)
+        return seen
+
+    n_req, n_exec = asyncio.run(main())
+    assert 1 <= n_req < 30
+    assert (len(client.requests), len(fake.execs)) == (n_req, n_exec)        # nothing after the timeout
+    assert ctx.metadata["stop_reason"] == "timeout" and ctx.metadata["failure_reason"].startswith("timeout:")
+    assert ctx.metadata["report_written"] is False
+    # every request that was made is paid for on the record (the last one finished within the grace)
+    assert ctx.cost_usd == pytest.approx(n_req * TURN_COST)
+    assert ctx.n_input_tokens == n_req * 40_000
+    traj = json.loads((tmp_path / "logs" / "trajectory.json").read_text())
+    assert traj["extra"]["stop_reason"] == "timeout"
+
+
+def test_an_agent_timeout_during_a_long_command_aborts_it_and_returns_at_once(tmp_path):
+    class HungSuite(FakeEnvironment):
+        cancelled = False
+
+        async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+            if "pytest" not in command:
+                return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
+            self.execs.append((command, cwd, timeout_sec))
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                HungSuite.cancelled = True           # Harbor's backends terminate the command here
+                raise
+
+    client = FakeClient(message(tool_use("run_tests"), usage=usage(40_000, 1000)), *_edit_turns(5))
+    agent, fake, ctx = _agent(tmp_path, client), HungSuite(), _ctx()
+
+    async def main():
+        import time
+        t0 = time.monotonic()
+        await _run_until_harbor_times_out(agent, fake, ctx, timeout=0.3)
+        took = time.monotonic() - t0
+        await asyncio.sleep(0.3)
+        return took, HungSuite.cancelled              # read while the event loop is still up
+
+    took, aborted = asyncio.run(main())
+    assert took < 5                                   # not the 60 s the command had left
+    assert aborted and len(client.requests) == 1 and len(fake.execs) == 1
+    assert ctx.metadata["stop_reason"] == "timeout" and ctx.cost_usd == pytest.approx(TURN_COST)
+
+
+def test_an_agent_timeout_does_not_wait_for_a_request_that_will_not_return(tmp_path):
+    import threading
+    release = threading.Event()
+    client = FakeClient(*_edit_turns(3))
+    inner = client.messages.stream
+
+    def stream(**kw):
+        if len(client.requests) == 1:                 # the second request hangs in the SDK
+            release.wait(30)
+        return inner(**kw)
+
+    client.messages.stream = stream
+    agent, fake, ctx = _agent(tmp_path, client), FakeEnvironment(), _ctx()
+    agent.cancel_grace_s = 0.05
+
+    async def main():
+        await _run_until_harbor_times_out(agent, fake, ctx, timeout=0.3)
+        at_timeout = (ctx.metadata["stop_reason"], ctx.cost_usd, len(fake.execs))
+        release.set()                                 # the hung request comes back with a tool call
+        await asyncio.sleep(0.3)
+        return at_timeout
+
+    try:
+        stop, cost, n_exec = asyncio.run(main())
+    finally:
+        release.set()
+    assert stop == "timeout" and cost == pytest.approx(TURN_COST) and n_exec == 1    # turn 1 and its edit
+    assert len(client.requests) == 2 and len(fake.execs) == 1                         # its edit never ran
+
+
+def test_harbor_env_refuses_to_start_a_command_after_cancel():
+    import threading
+    cancel = threading.Event()
+    fake = FakeEnvironment()
+    env = ha.HarborEnv(fake, cancel=cancel)
+    assert env.exec(["ls"]).returncode == 0 and len(fake.execs) == 1
+    cancel.set()
+    r = env.exec(["python", "-c", "open('a.py', 'w')"])
+    assert r.timed_out and r.returncode == 124 and "cancelled" in r.stderr
+    assert len(fake.execs) == 1                       # nothing reached the sandbox
+
+
+def test_harbor_env_only_absorbs_a_cancellation_the_trial_asked_for():
+    import concurrent.futures
+    import threading
+    cancel = threading.Event()
+    env = ha.HarborEnv(FakeEnvironment(), cancel=cancel)
+
+    def loop_going_away(value, timeout_s=None):
+        value.close()
+        raise concurrent.futures.CancelledError()
+
+    env._await = loop_going_away
+    with pytest.raises(concurrent.futures.CancelledError):          # not the trial's cancel: not a tool timeout
+        env.exec(["ls"])
+
+    def aborted(value, timeout_s=None):
+        value.close()
+        cancel.set()
+        raise concurrent.futures.CancelledError()
+
+    env._await = aborted
+    r = env.exec(["ls"])
+    assert r.timed_out and r.returncode == 124 and "cancelled" in r.stderr
 
 
 def test_trajectory_and_context_written_even_when_the_loop_raises(tmp_path):
@@ -356,7 +639,8 @@ def fake_adapter(monkeypatch):
     def to_report(data, *, tool):
         calls.append((data, tool))
         return {"agent": tool, "property": "P4", "repo": "/app", "commit": "HEAD",
-                "findings": [{"id": f"{tool}-1", "file": r["path"], "line": r["line"], "evidence": r["rule"], "status": "open"}
+                "findings": [{"id": f"{tool}-1", "file": r["path"], "line": r["line"], "property": "P4",
+                              "evidence": r["rule"], "status": "open"}
                              for r in data["results"]],
                 "claims": []}
     mod.to_report = to_report

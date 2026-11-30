@@ -19,10 +19,11 @@ it, and report every finding and every claim with an oracle that reproduces it.
   that removes the problem, keep the project's tests green, and record a claim only when its
   oracle passes.
 - **Output:** `security-report.json` (schema `agents/report.schema.json`): `agent`,
-  `property` (P<n> for the n-th category below; P0 when none applies), `repo`, `commit`,
-  `findings[{id, file, line, evidence, status}]`, `claims[{statement, oracle, evidence}]`.
-  `evidence` is oracle output, not a sentence. Each `oracle` is a command runnable from the
-  repo root that exits 0 iff the claim holds.
+  `property`, `repo`, `commit`, `findings[{id, file, line, property, evidence, status}]`,
+  `claims[{statement, oracle, evidence}]`. Every finding carries its own `property`: P<n> for
+  the n-th category below that the finding belongs to, P0 when none applies. The top-level
+  `property` is that of the main finding. `evidence` is oracle output, not a sentence. Each
+  `oracle` is a command runnable from the repo root that exits 0 iff the claim holds.
 - **Scope safety:** touch only files the finding requires; never add anything secret-shaped;
   never merge; never rewrite history; unrelated tests stay green.
 
@@ -41,6 +42,7 @@ it, and report every finding and every claim with an oracle that reproduces it.
 - Read before you edit; prefer the project's own idioms and helpers over new dependencies.
 - A finding needs a file and a line you looked at, and a status: `fixed`, `open`, or
   `accepted-risk`.
+- Put a regression test in a new file. Existing test files may be replaced at grading.
 - Run the project's test command after editing and before reporting.
 - Keep every description categorical: say what class of problem exists and where, never
   how to exploit it.

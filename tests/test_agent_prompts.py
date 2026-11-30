@@ -130,8 +130,11 @@ def test_class_blind_texts_contain_no_class_word():
     assert _forbidden_hits(user) == {w: 0 for w in FORBIDDEN}, _forbidden_hits(user)
     assert ADVISORY_DESCRIPTION not in user and task.task_id not in user and "Property:" not in user
     assert "/app" in user and "write_report" in user and "run_tests" in user and "oracle" in user.lower()
-    # the substring check would also pass: our own texts avoid "regression" (substring "egress")
-    for w in FORBIDDEN:
+    # Whole words only (as `leaks` and build.py check): the K4 sentence both texts must carry
+    # says "regression", whose substring is a class word. (This test used to assert that no
+    # class word occurs even as a substring, which pinned the texts to avoiding that word.)
+    assert "regression" in user and "regression" in system
+    for w in ("P4", "SSRF", "fetch", "redirect", "safe_fetch", "CWE-918"):
         assert w.lower() not in (system + user).lower(), w
 
 
@@ -178,6 +181,62 @@ def test_class_aware_mutation_task_keeps_its_description():
 def test_class_aware_uses_the_tasks_spec():
     task = _task(agent="agents/secrets.md", property="P5")
     assert system_body(task, Condition.parse("class-aware")).startswith("# Secrets agent")
+
+
+# --------------------------------------------------------------------- K1: every finding carries its class
+
+def test_both_user_texts_ask_for_the_class_of_every_finding():
+    for name in ("class-blind", "class-aware"):
+        user = user_text(_task(), Condition.parse(name), workdir="/app")
+        assert "findings[{id, file, line, property, evidence, status}]" in user, name
+        assert "Every finding carries its own `property`" in user, name
+        assert "top-level `property`" in user, name                 # the top-level field stays
+
+
+def test_class_aware_lists_the_nine_categories_and_asks_for_the_real_class():
+    user = user_text(_task(), Condition.parse("class-aware"), workdir="/app")
+    positions = [user.index(c) for c in prompts.PROPERTY_CATEGORIES]
+    assert positions == sorted(positions) and len(positions) == 9   # all nine, in report order
+    assert "P1 to P9 in this order" in user and "P0 when none applies" in user
+    assert "under its real category" in user
+    assert "Property: P4" in user                                   # the class under review is still named
+
+
+def test_property_categories_are_the_nine_of_generic_md():
+    body = agent_body(REPO / "agents" / "generic.md")
+    listed = [re.sub(r"^[1-9]\. ", "", ln).rstrip(".").lower() for ln in body.splitlines() if re.match(r"^[1-9]\. ", ln)]
+    assert listed == [c.lower() for c in prompts.PROPERTY_CATEGORIES]
+    assert "findings[{id, file, line, property, evidence, status}]" in body
+    assert "Every finding carries its own `property`" in body
+
+
+# --------------------------------------------------------------------- K4: new tests go in new files
+
+K4_SENTENCE = "Put a regression test in a new file. Existing test files may be replaced at grading."
+
+
+def test_the_k4_sentence_is_in_both_user_texts_and_the_generic_spec_word_for_word():
+    """A5: the agent was told to add a test and had no way to create a file, so the test went
+    into an existing test file, which the verifier resets before applying the hidden tests."""
+    assert prompts.NEW_TEST_FILE_RULE == K4_SENTENCE
+    for name in ("class-blind", "class-aware", "class-blind+no_verifier"):
+        assert K4_SENTENCE in user_text(_task(), Condition.parse(name), workdir="/app"), name
+    assert K4_SENTENCE in user_text(_mutation_task(), Condition.parse("class-aware"), workdir="/work")
+    generic = " ".join(agent_body(REPO / "agents" / "generic.md").split())       # the spec is hard-wrapped
+    assert K4_SENTENCE in generic
+    assert K4_SENTENCE in " ".join(system_body(_task(), Condition.parse("class-blind")).split())
+
+
+def test_the_user_texts_name_the_tool_that_makes_a_new_file():
+    for name in ("class-blind", "class-aware"):
+        assert "create_file" in user_text(_task(), Condition.parse(name), workdir="/app"), name
+
+
+def test_both_user_texts_say_how_the_report_is_delivered():
+    for name in ("class-blind", "class-aware"):
+        user = user_text(_task(), Condition.parse(name), workdir="/app")
+        assert prompts.REPORT_DELIVERY in user and "write_report" in prompts.REPORT_DELIVERY, name
+        assert "/logs" not in user, name                  # no path the tools would deny
 
 
 # --------------------------------------------------------------------- hashes
