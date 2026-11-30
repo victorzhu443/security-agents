@@ -909,8 +909,10 @@ previous task dir and record in place.
 
 When the hidden test fails to collect on the untouched tree (rc other than 0 or 1) and passes
 with the reference fix, the task is valid with `details.recall_only = true`: it counts for
-recall and is left out of the fix rate. (`noop_collection_error` remains for a collection error
-the reference fix does not cure.)
+recall and is left out of the fix rate, and `passed` on it does not require the fix score (its
+hidden test can't run without the reference fix's own files). A hidden test that ran no test
+on the untouched tree is `no_test_ran`, never recall-only. (`noop_collection_error` remains for
+a collection error the reference fix does not cure.)
 
 ### Deferred to the second wave of fixes
 

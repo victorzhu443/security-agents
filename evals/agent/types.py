@@ -54,7 +54,7 @@ MAX_TOOL_CALLS = 40
 MAX_TOTAL_TOKENS = 500_000
 
 #: The only tools the model may call (brief item 2). Anything else is a denial.
-TOOLS = ("list_files", "read_file", "grep", "edit_file", "run_tests", "write_report")
+TOOLS = ("list_files", "read_file", "grep", "edit_file", "create_file", "run_tests", "write_report")
 
 #: Property -> the agents/<name>.md spec under test (agents/README.md table).
 AGENT_FOR_PROPERTY = {
@@ -80,7 +80,8 @@ STOP_BUDGET = "budget"      # tool-call, token or USD guard tripped
 STOP_REFUSAL = "refusal"    # the API returned stop_reason refusal
 STOP_ERROR = "error"        # harness/API error; the trial is scored 0 with the reason
 STOP_TIMEOUT = "timeout"    # the harness cancelled the trial (agent timeout): no further call is made
-STOP_TRUNCATED = "truncated"   # a turn hit its output limit before any tool call: not the model finishing
+STOP_TRUNCATED = "truncated"   # a turn (or a tool call in it) was cut at the output limit, and still after the
+                               # allowed continuations: a harness limit, never the model finishing
 
 
 # --------------------------------------------------------------------- task
@@ -237,7 +238,7 @@ class Usage:
 @dataclass
 class LoopResult:
     """What loop.run_trial returns. No scores: the loop never grades itself."""
-    stop_reason: str                      # STOP_DONE | STOP_BUDGET | STOP_REFUSAL | STOP_ERROR
+    stop_reason: str                      # STOP_DONE | STOP_BUDGET | STOP_REFUSAL | STOP_ERROR | STOP_TIMEOUT | STOP_TRUNCATED
     report: Optional[Dict[str, Any]]      # the validated security-report.json, or None
     tool_calls: int
     denials: List[DenialEvent]

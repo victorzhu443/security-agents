@@ -12,7 +12,7 @@ the splits and seal, the statistics, the registry entry and the card.
     scope.py       reachable-from-fix scope rule                                       W-B
     negatives.py   negative controls (fixed twin, clean project)                       W-B
     verify.py      pure graders + the verifier entry point vendored into tests/        W-C
-    split.py       stratified, project-grouped, seeded splits; seal + check            W-D
+    split.py       one stable draw per project (A9 K9), balance reported; seal + check  W-D
     stats.py       power note, paired summaries                                        W-D
     runner.py      calib-* CLI: wraps `harbor run`, parses job results -> Layer 6      W-D
 
@@ -177,7 +177,8 @@ UNSCORED_PREFIX = "unscored:"                    # a command did not complete: u
 NO_ANSWER_PREFIX = "no_answer:"                  # K2: no valid report: no_answer:<why>
 NOT_APPLICABLE = "not-applicable"
 NO_TEST_RAN = "no_test_ran"                      # after "rc=<n> ": the command ran no test
-UNSCORED_REASONS = ("verifier_timeout", "verifier_killed", "sandbox_failure", "verifier_error", "output_truncated")
+UNSCORED_REASONS = ("verifier_timeout", "verifier_killed", "sandbox_failure", "verifier_error",
+                    "image_contract_mismatch", "output_truncated")
 NO_ANSWER_REASONS = ("absent", "unreadable", "not_object", "findings_not_list")
 
 #: K13. A fix past either number bundles unrelated work (22 of 70 positives on 2026-11-30).
