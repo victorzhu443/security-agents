@@ -139,7 +139,7 @@ def test_harbor_env_exec_joins_argv_maps_python_and_uses_app_cwd():
 
 
 def test_harbor_env_timeout_and_sync_fakes():
-    class Hanging:
+    class Hanging:                       # the backends that raise TimeoutError (vercel, langsmith, sbx)
         async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
             raise asyncio.TimeoutError()
 
@@ -152,6 +152,49 @@ def test_harbor_env_timeout_and_sync_fakes():
 
     r = ha.HarborEnv(Sync()).exec(["ls"])
     assert r.returncode == 124 and r.timed_out and r.stderr == ""
+
+
+class DockerTimeoutEnvironment(FakeEnvironment):
+    """Harbor 0.27's docker backend on a command that passes `timeout_sec`: RuntimeError, not
+    TimeoutError (docker.py `_collect_buffered_output`; apple-container, sail and snowflake
+    raise the same text)."""
+
+    def __init__(self, slow: str = "pytest", **kw):
+        super().__init__(**kw)
+        self.slow = slow
+
+    async def exec(self, command: str, cwd=None, env=None, timeout_sec=None, user=None):
+        if self.slow in command:
+            self.execs.append((command, cwd, timeout_sec))
+            raise RuntimeError(f"Command timed out after {timeout_sec} seconds")
+        return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
+
+
+def test_harbor_env_timeout_as_the_docker_backend_raises_it():
+    r = ha.HarborEnv(DockerTimeoutEnvironment()).exec(["python", "-m", "pytest"], timeout_s=5)
+    assert r.returncode == 124 and r.timed_out and "timeout after 5s" in r.stderr
+
+    class Broken:
+        async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+            raise RuntimeError("container is gone")
+
+    with pytest.raises(RuntimeError, match="container is gone"):     # not a timeout: still propagates
+        ha.HarborEnv(Broken()).exec(["ls"])
+
+
+def test_a_tool_timeout_goes_back_to_the_model_and_the_trial_continues(tmp_path):
+    client = FakeClient(
+        message(tool_use("read_file", path="pkg/client.py"), usage=usage(50_000, 2_000)),
+        message(tool_use("run_tests"), usage=usage(60_000, 2_000)),
+        message(tool_use("write_report", report=GOOD_REPORT), usage=usage(70_000, 2_000)),
+    )
+    agent, fake, ctx = _run_agent(tmp_path, client=client, fake=DockerTimeoutEnvironment())
+    # the model was told, as a tool error, and went on to report
+    result = client.requests[2][1]["messages"][4]["content"][0]
+    assert result["is_error"] is True and "[timed out" in result["content"]
+    assert ctx.metadata["stop_reason"] == "done" and ctx.metadata["report_written"] is True
+    assert [t for t, _ in fake.uploads] == [calib.REPORT_ARTIFACT]
+    assert ctx.cost_usd == pytest.approx((180_000 * 0.10 + 6_000 * 0.50) / 1e6)
 
 
 def test_harbor_env_diff_and_protocol():

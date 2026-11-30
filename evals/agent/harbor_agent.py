@@ -70,6 +70,10 @@ SAST_TIMEOUT_S = 1800
 #: The instruction names the suite as "test suite (`<argv>`)"; this finds it.
 _SUITE_RE = re.compile(r"test suite \(`([^`]+)`\)")
 _BACKTICK_RE = re.compile(r"`([^`]+)`")
+#: A command that passes `timeout_sec` is a RuntimeError with this text in Harbor 0.27's docker,
+#: apple-container, sail and snowflake backends (docker.py `_collect_buffered_output`); the other
+#: backends raise TimeoutError. Matched by text: any other RuntimeError is a real failure.
+_EXEC_TIMEOUT_RE = re.compile(r"^Command timed out after ")
 
 
 def _model_connection():
@@ -165,6 +169,13 @@ class HarborEnv:
         try:
             r = self._await(self.environment.exec(cmd, cwd=self.cwd, timeout_sec=timeout_s), timeout_s)
         except (asyncio.TimeoutError, TimeoutError):
+            return ExecResult(124, "", f"timeout after {timeout_s}s", time.monotonic() - t0, timed_out=True)
+        except RuntimeError as e:
+            # A slow or hung suite is the agent's to see and recover from (the loop's
+            # `[timed out]` result). Left to propagate, it crashed the trial with its cost
+            # unrecorded and dropped it from every rate as an agent exception.
+            if not _EXEC_TIMEOUT_RE.match(str(e)):
+                raise
             return ExecResult(124, "", f"timeout after {timeout_s}s", time.monotonic() - t0, timed_out=True)
         rc = getattr(r, "return_code", None)
         rc = int(rc) if isinstance(rc, int) else 1
