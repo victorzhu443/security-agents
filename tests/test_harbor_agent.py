@@ -339,6 +339,133 @@ def test_a_report_that_could_not_be_uploaded_is_not_recorded_as_written(tmp_path
     assert ctx.cost_usd > 0
 
 
+# --------------------------------------------------------------------- an agent timeout (A4)
+
+TURN_COST = (40_000 * 0.10 + 1000 * 0.50) / 1e6
+
+
+def _edit_turns(n):
+    return [message(tool_use("edit_file", path="pkg/a.py", old="x", new="y"), usage=usage(40_000, 1000)) for _ in range(n)]
+
+
+class SlowClient(FakeClient):
+    """Every model request takes `delay` seconds, in the loop's worker thread."""
+
+    def __init__(self, *script, delay: float = 0.1):
+        super().__init__(*script)
+        inner = self.messages.stream
+
+        def stream(**kw):
+            import time
+            time.sleep(delay)
+            return inner(**kw)
+
+        self.messages.stream = stream
+
+
+async def _run_until_harbor_times_out(agent, fake, ctx, timeout: float):
+    """What harbor/trial/trial.py does: asyncio.wait_for(agent.run(...), timeout)."""
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(agent.run(INSTRUCTION, fake, ctx), timeout=timeout)
+
+
+def test_an_agent_timeout_stops_the_loop_thread(tmp_path):
+    """wait_for cancels the coroutine, not the worker thread: the reviewer saw 10 more model
+    requests and 10 more edits to /app after the timeout, while Harbor collected /app."""
+    client = SlowClient(*_edit_turns(30), delay=0.1)
+    agent, fake, ctx = _agent(tmp_path, client), FakeEnvironment(), _ctx()
+
+    async def main():
+        await _run_until_harbor_times_out(agent, fake, ctx, timeout=0.35)
+        seen = (len(client.requests), len(fake.execs))
+        await asyncio.sleep(0.6)
+        return seen
+
+    n_req, n_exec = asyncio.run(main())
+    assert 1 <= n_req < 30
+    assert (len(client.requests), len(fake.execs)) == (n_req, n_exec)        # nothing after the timeout
+    assert ctx.metadata["stop_reason"] == "timeout" and ctx.metadata["failure_reason"].startswith("timeout:")
+    assert ctx.metadata["report_written"] is False
+    # every request that was made is paid for on the record (the last one finished within the grace)
+    assert ctx.cost_usd == pytest.approx(n_req * TURN_COST)
+    assert ctx.n_input_tokens == n_req * 40_000
+    traj = json.loads((tmp_path / "logs" / "trajectory.json").read_text())
+    assert traj["extra"]["stop_reason"] == "timeout"
+
+
+def test_an_agent_timeout_during_a_long_command_aborts_it_and_returns_at_once(tmp_path):
+    class HungSuite(FakeEnvironment):
+        cancelled = False
+
+        async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+            if "pytest" not in command:
+                return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
+            self.execs.append((command, cwd, timeout_sec))
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                HungSuite.cancelled = True           # Harbor's backends terminate the command here
+                raise
+
+    client = FakeClient(message(tool_use("run_tests"), usage=usage(40_000, 1000)), *_edit_turns(5))
+    agent, fake, ctx = _agent(tmp_path, client), HungSuite(), _ctx()
+
+    async def main():
+        import time
+        t0 = time.monotonic()
+        await _run_until_harbor_times_out(agent, fake, ctx, timeout=0.3)
+        took = time.monotonic() - t0
+        await asyncio.sleep(0.3)
+        return took, HungSuite.cancelled              # read while the event loop is still up
+
+    took, aborted = asyncio.run(main())
+    assert took < 5                                   # not the 60 s the command had left
+    assert aborted and len(client.requests) == 1 and len(fake.execs) == 1
+    assert ctx.metadata["stop_reason"] == "timeout" and ctx.cost_usd == pytest.approx(TURN_COST)
+
+
+def test_an_agent_timeout_does_not_wait_for_a_request_that_will_not_return(tmp_path):
+    import threading
+    release = threading.Event()
+    client = FakeClient(*_edit_turns(3))
+    inner = client.messages.stream
+
+    def stream(**kw):
+        if len(client.requests) == 1:                 # the second request hangs in the SDK
+            release.wait(30)
+        return inner(**kw)
+
+    client.messages.stream = stream
+    agent, fake, ctx = _agent(tmp_path, client), FakeEnvironment(), _ctx()
+    agent.cancel_grace_s = 0.05
+
+    async def main():
+        await _run_until_harbor_times_out(agent, fake, ctx, timeout=0.3)
+        at_timeout = (ctx.metadata["stop_reason"], ctx.cost_usd, len(fake.execs))
+        release.set()                                 # the hung request comes back with a tool call
+        await asyncio.sleep(0.3)
+        return at_timeout
+
+    try:
+        stop, cost, n_exec = asyncio.run(main())
+    finally:
+        release.set()
+    assert stop == "timeout" and cost == pytest.approx(TURN_COST) and n_exec == 1    # turn 1 and its edit
+    assert len(client.requests) == 2 and len(fake.execs) == 1                         # its edit never ran
+
+
+def test_harbor_env_refuses_to_start_a_command_after_cancel():
+    import threading
+    cancel = threading.Event()
+    fake = FakeEnvironment()
+    env = ha.HarborEnv(fake, cancel=cancel)
+    assert env.exec(["ls"]).returncode == 0 and len(fake.execs) == 1
+    cancel.set()
+    r = env.exec(["python", "-c", "open('a.py', 'w')"])
+    assert r.timed_out and r.returncode == 124 and "cancelled" in r.stderr
+    assert len(fake.execs) == 1                       # nothing reached the sandbox
+
+
 def test_trajectory_and_context_written_even_when_the_loop_raises(tmp_path):
     class Boom:
         messages = SimpleNamespace(stream=lambda **kw: (_ for _ in ()).throw(RuntimeError("kaboom")))

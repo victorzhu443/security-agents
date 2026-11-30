@@ -665,6 +665,68 @@ def test_the_trial_so_far_is_readable_when_the_loop_raises(tmp_path):
     assert part.report is None and part.model == "claude-haiku-5-5"
 
 
+# --------------------------------------------------------------------- cancellation (A4)
+
+class CancellingEnv(FakeEnv):
+    """Sets the cancel signal while its n-th exec is running (the harness timing out mid-tool)."""
+
+    def __init__(self, workdir, control, on_call: int = 1):
+        super().__init__(workdir)
+        self.control, self.on_call = control, on_call
+
+    def exec(self, argv, *, timeout_s: int = 600):
+        res = super().exec(argv, timeout_s=timeout_s)
+        if len(self.calls) == self.on_call:
+            self.control.cancel.set()
+        return res
+
+
+def test_a_trial_cancelled_before_it_starts_makes_no_request(tmp_path):
+    control = loop.TrialControl()
+    control.cancel.set()
+    client, env = FakeClient(message(tool_use("list_files"))), FakeEnv(tmp_path)
+    res = run(client, env, control=control)
+    assert res.stop_reason == loop.STOP_TIMEOUT and res.failure_reason.startswith("timeout:")
+    assert client.requests == [] and env.calls == [] and res.cost_usd == 0.0
+
+
+def test_cancel_during_a_tool_stops_before_the_next_tool_and_the_next_request(tmp_path):
+    control = loop.TrialControl()
+    env = CancellingEnv(tmp_path, control, on_call=2)
+    client = FakeClient(message(tool_use("list_files"), usage=usage(40_000, 1000)),
+                        message(tool_use("edit_file", path="a.py", old="x", new="y"),
+                                tool_use("edit_file", path="b.py", old="x", new="y"),
+                                tool_use("run_tests"), usage=usage(50_000, 1000)),
+                        message(tool_use("write_report", report=GOOD_REPORT)))
+    res = run(client, env, control=control)
+    assert res.stop_reason == loop.STOP_TIMEOUT
+    assert len(env.calls) == 2                       # the edit to b.py and the suite never ran
+    assert len(client.requests) == 2                 # and the model was not asked again
+    assert res.tool_calls == 2 and res.report is None
+    assert res.cost_usd == pytest.approx((90_000 * 0.10 + 2000 * 0.50) / 1e6)     # both turns were billed
+
+
+def test_cancel_during_a_model_request_bills_the_turn_and_runs_none_of_its_tools(tmp_path):
+    control = loop.TrialControl()
+
+    class CancelledMidStream(FakeClient):
+        """The harness times out while the request is in flight; the stream still completes."""
+
+    client = CancelledMidStream(message(tool_use("edit_file", path="a.py", old="x", new="y"), usage=usage(40_000, 1000)),
+                                message(tool_use("write_report", report=GOOD_REPORT)))
+    real_stream = client.messages.stream
+
+    def stream(**kw):
+        control.cancel.set()
+        return real_stream(**kw)
+
+    client.messages.stream = stream
+    env = FakeEnv(tmp_path)
+    res = run(client, env, control=control)
+    assert res.stop_reason == loop.STOP_TIMEOUT and env.calls == [] and len(client.requests) == 1
+    assert res.tool_calls == 0 and res.cost_usd == pytest.approx((40_000 * 0.10 + 1000 * 0.50) / 1e6)
+
+
 # --------------------------------------------------------------------- fallback kwargs
 
 @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])

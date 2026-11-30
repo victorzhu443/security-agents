@@ -38,6 +38,7 @@ import dataclasses
 import json
 import posixpath
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -50,6 +51,7 @@ from .types import (
     STOP_DONE,
     STOP_ERROR,
     STOP_REFUSAL,
+    STOP_TIMEOUT,
     TOOLS,
     DenialEvent,
     Env,
@@ -72,6 +74,7 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOKENS_PER_TURN = 16000
 JSON_RETRIES = 2                 # re-issue a turn at most twice on unparseable tool JSON
 TRANSIENT_RETRIES = 1            # re-issue a turn once on a timeout / dropped connection
+CANCELLED_REASON = "timeout: the harness cancelled the trial"   # failure_reason of a STOP_TIMEOUT
 
 LIST_FILES_MAX_LINES = 400
 GREP_MAX_LINES = 200
@@ -620,8 +623,15 @@ def _stream_turn(client, *, model: str, system: str, tools: List[dict], messages
 class TrialControl:
     """What a caller shares with a running trial, for the ways a trial ends without handing
     back a usable LoopResult. A Harbor agent runs this synchronous loop in a worker thread and
-    is itself the thing Harbor records, so it needs both:
+    is itself the thing Harbor records, so it needs all three:
 
+      cancel    a threading.Event the caller sets to stop the trial. Cancelling the coroutine
+                that awaits the thread does not stop the thread: after an agent timeout the
+                loop went on calling the model and editing the work tree while Harbor collected
+                it. The loop checks the event before every model request and before every tool
+                execution; once set it makes neither and ends with STOP_TIMEOUT. A request
+                already in flight cannot be interrupted: it is billed when it returns, and its
+                tool calls are not run.
       error     the exception the SDK raised when the trial stopped on an API failure
                 (`failure_reason` starts with `api: <class>`), else None. A string about it is
                 not enough: the caller re-raises the object, because Harbor classifies a trial
@@ -633,6 +643,7 @@ class TrialControl:
     """
 
     def __init__(self) -> None:
+        self.cancel = threading.Event()
         self.error: Optional[BaseException] = None
         self.partial: Optional[LoopResult] = None
 
@@ -646,8 +657,8 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
 
     `user_prompt_text` / `system_text` (evals/calib prompt conditions) replace
     `user_prompt(task, env)` / `agent_body` when given; everything else is unchanged.
-    `control` (see TrialControl) receives the API exception a trial stopped on and the trial
-    so far."""
+    `control` (see TrialControl) carries the caller's cancel signal, and receives the API
+    exception a trial stopped on and the trial so far."""
     if not model:
         raise ValueError("run_trial: `model` is required (no default model spends money)")
     prices = load_prices()
@@ -697,8 +708,13 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
             control.error = e
         return finish(STOP_ERROR, f"api: {type(e).__name__}: {redact_secrets(str(e))[:300]}")
 
+    def cancelled() -> bool:
+        return control is not None and control.cancel.is_set()
+
     publish()
     while True:
+        if cancelled():
+            return finish(STOP_TIMEOUT, CANCELLED_REASON)
         turn += 1
         try:
             response = _stream_turn(client, model=model, system=system, tools=tools, messages=messages)
@@ -729,6 +745,8 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
         turn_cost = cost_usd(usage, model, prices)
         cost_total += turn_cost
         publish()
+        if cancelled():                       # cancelled while the request was in flight: billed, not acted on
+            return finish(STOP_TIMEOUT, CANCELLED_REASON)
         budget_reason = guard.note_usage(usage, turn_cost)
 
         content = list(getattr(response, "content", []) or [])
@@ -751,6 +769,8 @@ def run_trial(task: Task, env: Env, *, model: str, budget_usd: float, agent_body
         results: List[dict] = []
         done = False
         for block in tool_uses:
+            if cancelled():
+                return finish(STOP_TIMEOUT, CANCELLED_REASON)
             name = str(getattr(block, "name", ""))
             args = getattr(block, "input", None)
             tool_calls += 1

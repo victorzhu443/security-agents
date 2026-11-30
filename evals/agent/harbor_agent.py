@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import importlib
 import inspect
 import json
@@ -38,6 +39,7 @@ import os
 import re
 import shlex
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -45,7 +47,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from ..calib import ATIF_SCHEMA_VERSION, EVAL_ID, LOGS_ARTIFACTS, PROPERTY, REPORT_ARTIFACT, TRAJECTORY_FILE, WORKDIR
 from ..run import toolkit_version
 from . import prompts
-from .loop import TrialControl, redact_secrets, run_trial, validate_report
+from .loop import CANCELLED_REASON, TrialControl, redact_secrets, run_trial, validate_report
 from .types import (KIND_ADVISORY, SCOPE_REACHABLE_FROM_FIX, SOURCE_ADVISORY, STOP_ERROR, STOP_TIMEOUT, ExecResult,
                     LoopResult, Task, Usage)
 
@@ -66,6 +68,11 @@ API_KEY_ENV: Sequence[str] = ("ANTHROPIC_API_KEY",)
 API_FORMAT = "anthropic_messages"
 DEFAULT_SUITE: Sequence[str] = ("python", "-m", "pytest", "tests", "-q", "-x", "-p", "no:cacheprovider")
 EXEC_TIMEOUT_S = 600
+#: After Harbor cancels `run`, how long it waits for the loop thread to notice and hand back its
+#: final result. A thread blocked in a sandbox command returns at once (the command is aborted);
+#: one inside a model request returns when the request does, which can be minutes: past this
+#: wait the trial is recorded from its last published state.
+CANCEL_GRACE_S = 10.0
 SAST_TIMEOUT_S = 1800
 #: The instruction names the suite as "test suite (`<argv>`)"; this finds it.
 _SUITE_RE = re.compile(r"test suite \(`([^`]+)`\)")
@@ -132,16 +139,33 @@ class HarborEnv:
     `python` becomes `python3` (the task images guarantee `python3`). `environment.exec` is a
     coroutine: with `loop` set (the agent's running loop) it is submitted from the worker thread
     that runs our synchronous model loop; without one (tests) it is run to completion inline;
-    a plain return value (a sync fake) is used as is."""
+    a plain return value (a sync fake) is used as is.
+
+    `cancel` is the trial's cancel signal (loop.TrialControl.cancel). Once it is set no command
+    is started, and `abort()` (called from the event-loop thread) cancels the one in flight, so
+    the worker thread is not left waiting on a suite Harbor is about to tear down. Both come
+    back as a timed-out result."""
     mode = "harbor"
 
     def __init__(self, environment: Any, *, loop: Optional[asyncio.AbstractEventLoop] = None,
-                 cwd: str = WORKDIR):
+                 cwd: str = WORKDIR, cancel: Optional[threading.Event] = None):
         self.environment = environment
         self.loop = loop
         self.cwd = cwd
         self.workdir = Path(cwd)
         self.calls: List[str] = []
+        self.cancel = cancel
+        self._pending: Optional[concurrent.futures.Future] = None
+
+    def _cancelled(self) -> bool:
+        return self.cancel is not None and self.cancel.is_set()
+
+    def abort(self) -> None:
+        """Cancel the command in flight, if any. Harbor's backends terminate the client process
+        of a cancelled exec; whatever it started inside the sandbox dies with the sandbox."""
+        fut = self._pending
+        if fut is not None:
+            fut.cancel()
 
     @staticmethod
     def command(argv: Sequence[str]) -> str:
@@ -155,19 +179,28 @@ class HarborEnv:
             return value
         if self.loop is not None:
             fut = asyncio.run_coroutine_threadsafe(value, self.loop)
+            self._pending = fut
+            if self._cancelled():                 # set between the check in exec() and the submit
+                fut.cancel()
             try:
                 return fut.result(None if timeout_s is None else timeout_s + 60)
             except concurrent.futures.TimeoutError:
                 fut.cancel()
                 raise TimeoutError(f"environment.exec did not return within {timeout_s}s")
+            finally:
+                self._pending = None
         return asyncio.run(value)
 
     def exec(self, argv: Sequence[str], *, timeout_s: int = EXEC_TIMEOUT_S) -> ExecResult:
         cmd = self.command(argv)
-        self.calls.append(cmd)
         t0 = time.monotonic()
+        if self._cancelled():
+            return ExecResult(124, "", "cancelled: the trial was stopped", 0.0, timed_out=True)
+        self.calls.append(cmd)
         try:
             r = self._await(self.environment.exec(cmd, cwd=self.cwd, timeout_sec=timeout_s), timeout_s)
+        except concurrent.futures.CancelledError:
+            return ExecResult(124, "", "cancelled: the trial was stopped", time.monotonic() - t0, timed_out=True)
         except (asyncio.TimeoutError, TimeoutError):
             return ExecResult(124, "", f"timeout after {timeout_s}s", time.monotonic() - t0, timed_out=True)
         except RuntimeError as e:
@@ -337,6 +370,7 @@ class SecurityAgent(BaseAgent):  # type: ignore[misc,valid-type]
         self.budget_usd = float(budget_usd)
         self.agent_spec = agent_spec
         self.repo_root = prompts.REPO
+        self.cancel_grace_s = CANCEL_GRACE_S
         self._client = None               # tests inject a fake Anthropic client here
 
     @staticmethod
@@ -372,22 +406,30 @@ class SecurityAgent(BaseAgent):  # type: ignore[misc,valid-type]
           * anything else that raises (a dead container, cancellation) -> propagates.
 
         In every case the `finally` records the real stop reason, whether a report was
-        delivered, and what was spent up to that point."""
+        delivered, and what was spent up to that point.
+
+        The loop is synchronous and runs in a worker thread. Harbor stops an agent with
+        `asyncio.wait_for(run(...), timeout)`, which cancels this coroutine and nothing else, so
+        on cancellation `run` sets the trial's cancel signal and aborts the command in flight:
+        the thread makes no further model request and starts no further command."""
         self._refuse_if_unfunded()
         model = bare_model_name(self.model_name)
         task = task_from_instruction(instruction, agent_spec=self.agent_spec)
         system, user = self._prompts(task, instruction)
-        env = HarborEnv(environment, loop=asyncio.get_running_loop())
+        control = TrialControl()
+        env = HarborEnv(environment, loop=asyncio.get_running_loop(), cancel=control.cancel)
         log: Callable[[str], None] = self.logger.info
         t0 = time.monotonic()
-        control = TrialControl()
         lr: Optional[LoopResult] = None
         report_written = False
         ended: Optional[tuple[str, str]] = None      # (stop, reason) when it is `run` that knows how the trial ended
+        # run_in_executor + shield, not to_thread: a cancelled to_thread leaves nothing to wait on.
+        worker = asyncio.get_running_loop().run_in_executor(None, functools.partial(
+            run_trial, task, env, model=model, budget_usd=self.budget_usd, agent_body=system,
+            client=self._client, log=log, system_text=system, user_prompt_text=user, control=control))
+        worker.add_done_callback(lambda f: f.cancelled() or f.exception())    # never "exception was never retrieved"
         try:
-            lr = await asyncio.to_thread(
-                run_trial, task, env, model=model, budget_usd=self.budget_usd, agent_body=system,
-                client=self._client, log=log, system_text=system, user_prompt_text=user, control=control)
+            lr = await asyncio.shield(worker)
             if lr.report is not None:
                 try:
                     await _upload_json(environment, lr.report, REPORT_ARTIFACT)
@@ -398,7 +440,11 @@ class SecurityAgent(BaseAgent):  # type: ignore[misc,valid-type]
             if lr.stop_reason == STOP_ERROR and control.error is not None:
                 raise control.error
         except asyncio.CancelledError:
-            ended = (STOP_TIMEOUT, "timeout: the harness cancelled the trial")
+            ended = (STOP_TIMEOUT, CANCELLED_REASON)
+            control.cancel.set()
+            env.abort()
+            if lr is None:
+                lr = await self._last_word(worker)
             raise
         except Exception as e:
             if ended is None and e is not control.error:
@@ -417,6 +463,15 @@ class SecurityAgent(BaseAgent):  # type: ignore[misc,valid-type]
             _write_json(Path(self.logs_dir) / TRAJECTORY_FILE,
                         to_atif(lr, model=model, instruction=user, system=system, agent_version=self.version(),
                                 report_written=report_written))
+
+    async def _last_word(self, worker: "asyncio.Future[LoopResult]") -> Optional[LoopResult]:
+        """The loop's own final result after cancellation, if it comes within the grace: it has
+        the cost of a request that was in flight. None otherwise (the caller falls back to the
+        last published state), and never an exception: the caller is already unwinding."""
+        try:
+            return await asyncio.wait_for(asyncio.shield(worker), timeout=self.cancel_grace_s)
+        except (asyncio.CancelledError, Exception):
+            return None
 
     def _fill_context(self, context: Any, lr: LoopResult, task: Task, report_written: bool) -> None:
         u = lr.usage
