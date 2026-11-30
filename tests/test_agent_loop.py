@@ -422,6 +422,31 @@ def test_run_tests_failure_is_reported_with_exit_code(tmp_path):
     assert result["content"].startswith("exit 1\n") and "FAILED" in result["content"]
 
 
+def test_long_run_tests_output_keeps_its_head_and_its_tail(tmp_path):
+    """A12: pytest prints its verdict last. Cut from the end, a verbose suite's result reached
+    the model without the summary, and without the `[timed out]` mark when there was one."""
+    noisy = "".join(f"tests/test_m{i}.py::test_case PASSED\n" for i in range(4000))        # ~150k chars
+    summary = "=========== short test summary info ===========\nFAILED tests/test_z.py::test_fix\n1 failed, 4000 passed in 9.1s\n"
+    env = FakeEnv(tmp_path)
+    env.push("collected 4001 items\n" + noisy + summary, returncode=1)
+    env.push(noisy, returncode=124, timed_out=True)
+    client = FakeClient(message(tool_use("run_tests")), message(tool_use("run_tests")), message(stop_reason="end_turn"))
+    run(client, env)
+    first = client.requests[1][1]["messages"][2]["content"][0]["content"]
+    assert first.startswith("exit 1\ncollected 4001 items\n")                             # the head
+    assert first.endswith(summary) and "1 failed, 4000 passed" in first                     # the verdict
+    assert "[truncated: " in first and "from the middle" in first
+    assert len(first) <= loop.TOOL_RESULT_MAX_CHARS + 100
+    second = client.requests[2][1]["messages"][4]["content"][0]
+    assert second["is_error"] is True and "[timed out after" in second["content"][-40:]
+
+    short = FakeEnv(tmp_path)
+    short.push("3 passed in 0.5s\n")
+    client2 = FakeClient(message(tool_use("run_tests")), message(stop_reason="end_turn"))
+    run(client2, short)
+    assert client2.requests[1][1]["messages"][2]["content"][0]["content"] == "exit 0\n3 passed in 0.5s\n"
+
+
 # --------------------------------------------------------------------- create_file (A5, K4)
 
 def test_create_file_goes_through_exec_as_argv_with_path_and_content(tmp_path):

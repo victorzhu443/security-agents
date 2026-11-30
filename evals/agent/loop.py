@@ -100,6 +100,7 @@ GREP_MAX_LINES = 200
 READ_FILE_DEFAULT_END = 400
 READ_FILE_MAX_WINDOW = 2000      # lines per read_file call
 TOOL_RESULT_MAX_CHARS = 60_000   # what goes back to the model
+RUN_TESTS_HEAD_CHARS = 15_000    # of those, from the start of run_tests output; the rest is its end
 TRANSCRIPT_RESULT_CHARS = 2048   # what goes in the run dir (first 2 KB, redacted)
 
 REPORT_PROPERTY_RE = re.compile(r"^P[0-9]$")
@@ -486,6 +487,16 @@ def _cap_chars(text: str, max_chars: int = TOOL_RESULT_MAX_CHARS) -> str:
     return text[:max_chars] + f"\n[truncated: {len(text) - max_chars} more chars]"
 
 
+def _cap_head_tail(text: str, max_chars: int = TOOL_RESULT_MAX_CHARS, head_chars: int = RUN_TESTS_HEAD_CHARS) -> str:
+    """Cut from the middle. A test runner prints its verdict last (pytest's summary, and our
+    own `[timed out]` mark): cut from the end, a verbose suite came back without the one line
+    that says whether the fix broke it."""
+    if len(text) <= max_chars:
+        return text
+    return (text[:head_chars] + f"\n[truncated: {len(text) - max_chars} chars from the middle]\n"
+            + text[len(text) - (max_chars - head_chars):])
+
+
 def _exec_text(res: ExecResult) -> str:
     out = res.stdout or ""
     if res.stderr:
@@ -611,7 +622,7 @@ class _Tools:
         text = f"exit {res.returncode}\n" + _exec_text(res)
         # A failing suite is information for the model, not a tool error; only a harness
         # failure (timeout / kill) is flagged.
-        return (_cap_chars(text), bool(res.timed_out) or res.returncode == 137, None, None)
+        return (_cap_head_tail(text), bool(res.timed_out) or res.returncode == 137, None, None)
 
     def _write_report(self, args: dict):
         _check_keys(args, ["report"])
