@@ -54,6 +54,10 @@ Decisions recorded here (the brief asked for each to be documented):
 * **`dedupe` key**: `(project, fix_commit)` when `fix_commit` is set; `(project, sorted fix_refs)`
   when the record has refs but no single commit (two advisories naming the same PR); records
   with no refs are never collapsed. The earliest `disclosure_date` (then lowest id) is kept.
+  `project` here, and in the per-project table of the review sheet (the 15 % cap's view), is
+  `calib.project_key`: owner/name lowercased, through the selection file's `aliases`, so one
+  repository under two spellings or two names (BerriAI/litellm and berriai/litellm;
+  heartexlabs/label-studio, now HumanSignal/label-studio) is one project (K9).
 * **`summary_category`, `sub_scenario` and `library` are keyword suggestions.** The category
   text is always one of the fixed strings in `CATEGORY_RULES` — never a sentence from the
   advisory — chosen by the first rule that matches the *summary*; only when no rule matches the
@@ -83,7 +87,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Protocol, Sequence, Tuple
 
-from evals.calib import CANDIDATES_FILE, CANDIDATES_REVIEW, CWE, EXCLUSION_REASONS, REPO
+from evals.calib import CANDIDATES_FILE, CANDIDATES_REVIEW, CWE, EXCLUSION_REASONS, REPO, load_aliases, project_key
 
 FIXTURES_DIR = REPO / "tests" / "fixtures" / "calib"
 #: Where `OSVDirectorySource` looks inside an advisory-database clone.
@@ -538,28 +542,36 @@ def _sort_key(c: Candidate) -> Tuple[str, str]:
     return (c.disclosure_date, c.ghsa_id)
 
 
-def _dedupe_key(c: Candidate) -> Optional[Tuple[str, Tuple[str, ...]]]:
+def _project_key(c: Candidate, aliases: Dict[str, str]) -> str:
+    """The candidate's project as every comparison uses it (K9): `calib.project_key` of its
+    repository."""
+    return project_key(c.repo_url or c.project, aliases)
+
+
+def _dedupe_key(c: Candidate, aliases: Dict[str, str]) -> Optional[Tuple[str, Tuple[str, ...]]]:
     if c.fix_commit:
-        return (c.project, (c.fix_commit,))
+        return (_project_key(c, aliases), (c.fix_commit,))
     if c.fix_refs:
-        return (c.project, tuple(sorted(c.fix_refs)))
+        return (_project_key(c, aliases), tuple(sorted(c.fix_refs)))
     return None
 
 
-def dedupe(cands: Iterable[Candidate]) -> List[Candidate]:
+def dedupe(cands: Iterable[Candidate], aliases: Optional[Dict[str, str]] = None) -> List[Candidate]:
     """Collapse by (project, fix_commit) — see the module docstring for the key when
     `fix_commit` is "". The earliest disclosure is kept; later ones become
-    `status: excluded, exclusion_reason: duplicate`. Order of the input is preserved."""
+    `status: excluded, exclusion_reason: duplicate`. Order of the input is preserved.
+    `aliases` ({old owner/name: current owner/name}) defaults to the selection file's."""
     assert "duplicate" in EXCLUSION_REASONS
+    aliases = load_aliases() if aliases is None else aliases
     items = list(cands)
     keeper: Dict[Tuple[str, Tuple[str, ...]], str] = {}
     for c in sorted(items, key=_sort_key):
-        key = _dedupe_key(c)
+        key = _dedupe_key(c, aliases)
         if key is not None and c.status != STATUS_EXCLUDED:
             keeper.setdefault(key, c.ghsa_id)
     out: List[Candidate] = []
     for c in items:
-        key = _dedupe_key(c)
+        key = _dedupe_key(c, aliases)
         if key is not None and c.status != STATUS_EXCLUDED and keeper.get(key) != c.ghsa_id:
             c = dataclasses.replace(c, status=STATUS_EXCLUDED, exclusion_reason="duplicate")
         out.append(c)
@@ -662,12 +674,15 @@ def _table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> List[str]:
     return out
 
 
-def render_review(cands: Sequence[Candidate], *, repo_sizes: Dict[str, int] | None = None) -> str:
+def render_review(cands: Sequence[Candidate], *, repo_sizes: Dict[str, int] | None = None,
+                  aliases: Optional[Dict[str, str]] = None) -> str:
     """CANDIDATES-REVIEW.md: funnel (what is derivable from `cands`), legend, per-project and
     per-year distributions of the fixable candidates, then one row per candidate. Descriptions are
     the categorical `summary_category` strings only — no advisory summary or details text is
-    ever rendered. `repo_sizes` maps project -> Python-file count; "?" when absent."""
+    ever rendered. `repo_sizes` maps project -> Python-file count; "?" when absent. The
+    per-project table counts by `calib.project_key` (`aliases` default the selection file's)."""
     sizes = repo_sizes or {}
+    aliases = load_aliases() if aliases is None else aliases
     raw = [c for c in cands if c.status == STATUS_RAW]
     fixable = [c for c in raw if c.fix_refs]
     lines = [REVIEW_TITLE, "",
@@ -689,7 +704,7 @@ def render_review(cands: Sequence[Candidate], *, repo_sizes: Dict[str, int] | No
              "per-project table). sub_scenario ∈ {" + ", ".join(SUB_SCENARIOS) + "}; library ∈ {" + ", ".join(LIBRARIES) + "}.",
              ""]
     # Monoculture view (amendment A3): projects and years among the fixable raw candidates.
-    by_project = Counter(c.project or "(unknown)" for c in fixable)
+    by_project = Counter(_project_key(c, aliases) or "(unknown)" for c in fixable)
     cap_n = int(PROJECT_CAP * len(fixable)) if fixable else 0
     lines += [f"## Fixable candidates by project ({len(by_project)} projects; cap {PROJECT_CAP:.0%} = at most {cap_n} per project)", ""]
     lines += _table(("project", "fixable candidates", "share", "over cap?"),

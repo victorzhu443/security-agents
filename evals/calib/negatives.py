@@ -112,17 +112,16 @@ def heavy_dependencies(repo: Path, commit: str) -> List[str]:
     return sorted(found)
 
 
-def _norm_project(s: str) -> str:
-    s = (s or "").strip().lower().rstrip("/")
-    s = re.sub(r"^https?://(www\.)?github\.com/", "", s)
-    return s[:-4] if s.endswith(".git") else s
-
-
-def class_advisories_for(project: str, repo_url: str, advisories: Iterable[Dict]) -> List[Dict]:
-    """The advisories (candidates.jsonl records) naming this project by `project` or `repo_url`."""
-    keys = {_norm_project(project), _norm_project(repo_url)} - {""}
+def class_advisories_for(project: str, repo_url: str, advisories: Iterable[Dict],
+                         aliases: Optional[Dict[str, str]] = None) -> List[Dict]:
+    """The advisories (candidates.jsonl records) of this project: those whose `repo_url` or
+    `project` has the `calib.project_key` of this one's (K9; `aliases` default the selection
+    file's). The strings were compared as written, so the twin of heartexlabs/label-studio never
+    saw the two later advisories filed under HumanSignal/label-studio, its name since."""
+    aliases = calib.load_aliases() if aliases is None else aliases
+    keys = {calib.project_key(x, aliases) for x in (project, repo_url)} - {""}
     return [a for a in advisories if "_meta" not in a and
-            ({_norm_project(a.get("project", "")), _norm_project(a.get("repo_url", ""))} & keys)]
+            ({calib.project_key(str(a.get(k) or ""), aliases) for k in ("project", "repo_url")} & keys)]
 
 
 def _fix_files_of(repo: Path, fix: str) -> Optional[List[str]]:

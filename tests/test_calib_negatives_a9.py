@@ -86,3 +86,22 @@ def test_a_fixed_twin_runs_the_suite_that_holds_its_positives_fix_tests(tmp_path
     pos = _positive(tmp_path, repo, fix_commit=fix)
     neg = negatives.build_negative(pos, kind="fixed", **_kw(tmp_path))
     assert neg.container_test == pos.container_test == ["python", "-m", "pytest", "libs/core/tests", "-q", "-x", "-p", "no:cacheprovider"]
+
+
+# --------------------------------------------------------------------- K9: one repository, one project
+
+def test_class_advisories_are_matched_by_project_key(tmp_path):
+    """K9 (B3, first gap): advisories were matched on the project or URL string, so the twin of
+    heartexlabs/label-studio saw one class advisory; candidates.jsonl holds two later ones under
+    HumanSignal/label-studio, the same repository after its rename."""
+    advs = [{"_meta": {}}, {"ghsa_id": "A", "project": "OldOrg/Pkg", "repo_url": "https://github.com/OldOrg/Pkg"},
+            {"ghsa_id": "B", "project": "neworg/pkg", "repo_url": "https://github.com/NewOrg/pkg.git"},
+            {"ghsa_id": "C", "project": "other/pkg", "repo_url": "https://github.com/other/pkg"}]
+    find = lambda *a, **kw: [x["ghsa_id"] for x in negatives.class_advisories_for(*a, **kw)]   # noqa: E731
+    assert find("oldorg/pkg", "https://github.com/oldorg/pkg", advs, aliases={}) == ["A"]
+    assert find("oldorg/pkg", "https://github.com/oldorg/pkg", advs, aliases={"oldorg/pkg": "neworg/pkg"}) == ["A", "B"]
+    assert find("NewOrg/Pkg", "", advs, aliases={"oldorg/pkg": "neworg/pkg"}) == ["A", "B"]
+    # the real case, with the selection file's aliases
+    cands = [json.loads(l) for l in calib.CANDIDATES_FILE.read_text().splitlines() if l.strip()]
+    got = find("heartexlabs/label-studio", "https://github.com/heartexlabs/label-studio", cands)
+    assert got == ["GHSA-pc6f-259w-w3j6", "GHSA-p59w-9gqw-wj8r", "GHSA-m238-fmcw-wh58"]

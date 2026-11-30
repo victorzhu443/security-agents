@@ -19,6 +19,20 @@ review_rubric: swe-bench-verified-two-axes (underspecified 0-3, unfair_test 0-3;
 #     Its paired negative below is the same project and will hit the same limit.
 #   GHSA-pf3h-qjgv-vcpr vllm-project/vllm — the install needs torch and a CPU build of the
 #     project (requirements/cpu-build.txt); measured in the 2026-11-28 build pass.
+# One repository under two names is one project (CONTRACTS.md K9): the split group, the 15 % cap,
+# the duplicate check and a twin's later-advisory check all use calib.project_key, which maps an
+# old owner/name to the current one through this block (lowercased). Two spellings of one name
+# (BerriAI/litellm, berriai/litellm) need no entry. Each entry is shown by candidates.jsonl:
+#   label-studio: the PyPI distribution label-studio is filed under heartexlabs/label-studio in
+#     GHSA-pc6f-259w-w3j6 (2022) and under HumanSignal/label-studio in GHSA-p59w-9gqw-wj8r (2024)
+#     and GHSA-m238-fmcw-wh58 (2025).
+#   ragas: the PyPI distribution ragas is filed under explodinggradients/ragas in
+#     GHSA-v2xr-wvrv-p969, whose own fix refs name a pull request in explodinggradients/ragas and
+#     a pull request and commit in vibrantlabsai/ragas, and under vibrantlabsai/ragas in
+#     GHSA-95ww-475f-pr4f (2026-04).
+aliases:
+  heartexlabs/label-studio: humansignal/label-studio
+  explodinggradients/ragas: vibrantlabsai/ragas
 negatives:
   paired:
     - {ghsa_id: GHSA-5fhx-9jwj-867m, project: WeblateOrg/weblate, repo_url: https://github.com/WeblateOrg/weblate, commit: 8be80625a864c8db5854503872a65e8a0b7399a6}
