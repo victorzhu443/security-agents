@@ -12,9 +12,15 @@ from pathlib import Path
 from typing import Dict, List
 
 import pytest
+import yaml
 
+from evals import calib
 from evals.agent.types import SPLITS, Task
 from evals.calib import split as sp
+
+#: The fixtures place projects by the same draw the code uses, so they read the registry's seed
+#: instead of assuming it (the seed is a production choice and changed once already).
+REG_SEED = int(yaml.safe_load(calib.REGISTRY_FILE.read_text())["splits"]["seed"])
 
 SUBS = ("redirect", "rebinding", "off_list", "scheme")
 LIBS = ("requests", "httpx", "urllib")
@@ -283,7 +289,7 @@ def test_split_is_a_draw_per_project_and_dropping_a_task_moves_no_other(tmp_path
     class_dir, jl, regp, tasks = _sealable(tmp_path)
     logs: List[str] = []
     assert _split(regp, jl, class_dir, logs) == 0
-    want = {t.task_id: calib.split_of(calib.project_key(t.repo_url, {}), 0) for t in tasks}
+    want = {t.task_id: calib.split_of(calib.project_key(t.repo_url, {}), REG_SEED) for t in tasks}
     assert {s: _links(class_dir, s) for s in SPLITS} == {s: sorted(t for t, x in want.items() if x == s) for s in SPLITS}
     assert all(_links(class_dir, s) for s in SPLITS)                     # the fixture reaches every split
     before = {s: _links(class_dir, s) for s in SPLITS}

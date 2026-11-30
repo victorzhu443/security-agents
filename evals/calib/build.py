@@ -1089,7 +1089,7 @@ def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_dige
         "# Fresh single-commit history: no upstream objects remain, so the tree's own history cannot",
         "# reveal anything after this commit, and the verifier's `git diff` is exactly the agent's edits.",
         "RUN rm -rf .git && git init -q && git add -A "
-        "&& git -c user.name=harness -c user.email=harness@local commit -qm task",
+        "&& git -c gc.auto=0 -c maintenance.auto=false -c user.name=harness -c user.email=harness@local commit -qm task",
         # K4: the verifier's base. It is a fresh container of this image and only /app and
         # /logs/artifacts cross from the agent, so /app/.git there is whatever the agent staged,
         # committed or configured; this copy is not. The contract file names the image layout

@@ -156,9 +156,11 @@ IMAGE_CONTRACT_FILE = "/opt/calib/contract"      # holds IMAGE_CONTRACT_VERSION;
 IMAGE_CONTRACT_VERSION = "2"
 
 #: K6. Files that steer pytest. Restored to base before the fix test and suite run (removed when
-#: new), except a file the reference fix itself changes or the hidden patch names.
-TEST_INFRA_BASENAMES = ("conftest.py",)                                    # in any directory
-TEST_INFRA_ROOT_NAMES = ("pytest.ini", "tox.ini", "pytest.py", "sitecustomize.py", "pytest")   # repo root only
+#: new), except a file the reference fix itself changes or the hidden patch names. pytest reads
+#: its config from the nearest ini file above the tests, so a `tests/pytest.ini` naming a plugin
+#: passed the fix test with no source edit while only root files were restored.
+TEST_INFRA_BASENAMES = ("conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml")   # in any directory
+TEST_INFRA_ROOT_NAMES = ("pytest.py", "sitecustomize.py", "pytest")              # repo root only
 
 #: K8. One command at a time: the pre-step runs fix test -> suite -> oracles and writes
 #: COMMANDS_JSON; criteria only read it. Budgets in seconds; the verifier timeout is their sum.

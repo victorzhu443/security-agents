@@ -429,7 +429,9 @@ def test_dockerfile_recipe_and_fresh_history(built, fx):
     assert f"--exclude-newer={fx['date']}" in text
     assert f"git checkout --quiet --detach {fx['vuln']}" in text
     assert fx["fix"] not in text and fx["fix"][:7] not in text
-    assert "rm -rf .git && git init -q && git add -A && git -c user.name=harness -c user.email=harness@local commit -qm task" in text
+    # no background maintenance: the next line copies .git, and a detached gc can remove a lock file under the copy
+    assert ("rm -rf .git && git init -q && git add -A && git -c gc.auto=0 -c maintenance.auto=false "
+            "-c user.name=harness -c user.email=harness@local commit -qm task") in text
     assert "WORKDIR /app" in text
     assert "uv venv --python 3.12 /opt/rewardkit && uv pip install --python /opt/rewardkit/bin/python harbor-rewardkit==" in text
     assert "/opt/sast" not in text and "semgrep" not in text and "/opt/codeql" not in text
@@ -1634,11 +1636,14 @@ def test_test_infrastructure_is_never_in_scope(tmp_path):
     assert reason is None
     # importers stay; `pkg/pytest.py` is not at the root, so it steers nothing
     assert task.scope_files == ["pkg/pytest.py", "pkg/send.py", "pkg/user.py", "tests/test_send.py"]
-    for path in ("conftest.py", "a/b/conftest.py", "pytest.ini", "tox.ini", "pytest.py", "sitecustomize.py", "pytest/plugin.py"):
+    # pytest takes its config from the nearest ini file above the tests, so config files count in
+    # any directory (a tests/pytest.ini naming a plugin passed the fix test with no source edit)
+    for path in ("conftest.py", "a/b/conftest.py", "pytest.ini", "sub/pytest.ini", "tox.ini", "sub/tox.ini", "setup.cfg",
+                 "a/pyproject.toml", "pytest.py", "sitecustomize.py", "pytest/plugin.py"):
         assert scope.is_test_infra(path), path
-    for path in ("pkg/pytest.py", "sub/pytest.ini", "sub/tox.ini", "pkg/sitecustomize.py", "tests/test_conftest.py", "pytest_plugin.py"):
+    for path in ("pkg/pytest.py", "pkg/sitecustomize.py", "tests/test_conftest.py", "pytest_plugin.py", "setup.py"):
         assert not scope.is_test_infra(path), path
-    assert set(calib.TEST_INFRA_BASENAMES) == {"conftest.py"} and "pytest.ini" in calib.TEST_INFRA_ROOT_NAMES
+    assert {"conftest.py", "pytest.ini", "pyproject.toml"} <= set(calib.TEST_INFRA_BASENAMES) and "pytest.py" in calib.TEST_INFRA_ROOT_NAMES
 
 
 def test_image_keeps_its_base_outside_the_agents_tree(built, tmp_path):

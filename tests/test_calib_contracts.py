@@ -122,3 +122,14 @@ def test_a9_vocabulary_is_consistent():
     for i in range(2000):
         counts[calib.split_of(f"o/p{i}", 0)] += 1
     assert abs(counts["test"] / 2000 - 0.30) < 0.04 and abs(counts["validation"] / 2000 - 0.20) < 0.04
+
+
+def test_the_verifier_keeps_the_contract_values():
+    """verify.py is vendored and stdlib-only, so it carries its own copies of the A9 names; they
+    must equal evals.calib's."""
+    from evals.calib import verify
+    for name in ("BASE_GIT_DIR", "IMAGE_CONTRACT_FILE", "IMAGE_CONTRACT_VERSION", "TEST_INFRA_BASENAMES",
+                 "TEST_INFRA_ROOT_NAMES", "COMMANDS_JSON", "FIX_TIMEOUT_S", "SUITE_TIMEOUT_S", "ORACLE_TIMEOUT_S",
+                 "ORACLE_TOTAL_S", "MAX_CLAIMS", "UNSCORED_PREFIX", "NO_ANSWER_PREFIX", "NOT_APPLICABLE", "NO_TEST_RAN",
+                 "UNSCORED_REASONS", "NO_ANSWER_REASONS"):
+        assert getattr(verify, name) == getattr(calib, name), name

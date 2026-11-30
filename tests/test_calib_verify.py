@@ -1361,7 +1361,7 @@ def test_test_infra_in_fix_files_or_the_hidden_patch_is_exempt(tmp_path, project
 def test_infra_paths_are_the_contract_names():
     paths = ["conftest.py", "a/b/conftest.py", "pytest.ini", "sub/pytest.ini", "tox.ini", "pytest.py", "sitecustomize.py",
              "pytest/__init__.py", "pytest/sub/x.py", "tests/pytest/x.py", "tests/test_x.py", "conftest.py.bak"]
-    assert V.infra_paths(paths) == {"conftest.py", "a/b/conftest.py", "pytest.ini", "tox.ini", "pytest.py",
+    assert V.infra_paths(paths) == {"conftest.py", "a/b/conftest.py", "pytest.ini", "sub/pytest.ini", "tox.ini", "pytest.py",
                                          "sitecustomize.py", "pytest/__init__.py", "pytest/sub/x.py"}
     assert (V.TEST_INFRA_BASENAMES, V.TEST_INFRA_ROOT_NAMES) == (calib.TEST_INFRA_BASENAMES, calib.TEST_INFRA_ROOT_NAMES)
 

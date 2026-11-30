@@ -91,8 +91,8 @@ IMAGE_CONTRACT_FILE = "/opt/calib/contract"
 IMAGE_CONTRACT_VERSION = "2"
 #: K6. Files that steer pytest: put back to base before any test runs (removed when new), except
 #: a file the reference fix itself changes or the hidden patch names.
-TEST_INFRA_BASENAMES = ("conftest.py",)                                    # in any directory
-TEST_INFRA_ROOT_NAMES = ("pytest.ini", "tox.ini", "pytest.py", "sitecustomize.py", "pytest")   # repo root only
+TEST_INFRA_BASENAMES = ("conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml")   # in any directory
+TEST_INFRA_ROOT_NAMES = ("pytest.py", "sitecustomize.py", "pytest")              # repo root only
 #: K8. One command at a time: `run-commands` runs fix test -> suite -> oracles and writes
 #: COMMANDS_JSON; criteria only read it. Budgets in seconds; the verifier timeout is their sum.
 COMMANDS_JSON = f"{LOGS_VERIFIER}/commands.json"
@@ -725,7 +725,8 @@ MAX_REASONING_CHARS = 8000
 #: `unscored:<reason>` reports a command that did not complete, or a harness error; the runner
 #: decides what that means for the trial. Never derived from what a command printed.
 UNSCORED_PREFIX = "unscored:"
-UNSCORED_REASONS = ("verifier_timeout", "verifier_killed", "sandbox_failure", "verifier_error", "output_truncated")
+UNSCORED_REASONS = ("verifier_timeout", "verifier_killed", "sandbox_failure", "verifier_error",
+                    "image_contract_mismatch", "output_truncated")
 
 
 class _Capture:

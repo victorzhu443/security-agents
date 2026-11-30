@@ -9,13 +9,17 @@ import pytest
 from evals import calib
 from evals.calib import runner as R
 from evals.calib import sast_host as H
+import yaml
+#: The fixtures place projects by the same draw the code uses, so they read the registry's seed
+#: instead of assuming it (the seed is a production choice and changed once already).
+REG_SEED = int(yaml.safe_load(calib.REGISTRY_FILE.read_text())["splits"]["seed"])
 
 GOOD = "a" * 40
 BASE = json.loads(R.TASKS_JSONL.read_text().splitlines()[0])          # a real record, for every Task field
 
 
 def _proj(split: str, tag: str) -> str:
-    return next(f"org/{tag}{i}" for i in range(300) if calib.split_of(f"org/{tag}{i}", 0) == split)
+    return next(f"org/{tag}{i}" for i in range(300) if calib.split_of(f"org/{tag}{i}", REG_SEED) == split)
 
 
 def _world(tmp_path: Path, ids, *, split="train", quarantined=(), no_verdict=(), no_clone=(), complete=True):

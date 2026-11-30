@@ -27,7 +27,12 @@ CANARY = registry_canary()
 
 # ----------------------------------------------------------------- fixtures
 
-def _proj(split: str, tag: str, seed: int = 0) -> str:
+#: The fixtures place projects by the same draw the code uses, so they read the registry's seed
+#: instead of assuming it (the seed is a production choice and changed once already).
+REG_SEED = int(yaml.safe_load(calib.REGISTRY_FILE.read_text())["splits"]["seed"])
+
+
+def _proj(split: str, tag: str, seed: int = REG_SEED) -> str:
     """A project name the draw (K9) puts in `split`: the split is derived from the project, so a
     fixture picks its projects, not its splits."""
     return next(f"org/{tag}{i}" for i in range(200) if calib.split_of(f"org/{tag}{i}", seed) == split)
@@ -36,7 +41,7 @@ def _proj(split: str, tag: str, seed: int = 0) -> str:
 def _task(tid: str, *, negative: bool = False, split: str = "train", sub: str = "redirect", lib: str = "requests",
           date: str = "2025-03-14", project: str = "") -> Task:
     project = project or _proj(split, "proj")
-    split = calib.split_of(calib.project_key(f"https://example.invalid/{project}.git", {}), 0)
+    split = calib.split_of(calib.project_key(f"https://example.invalid/{project}.git", {}), REG_SEED)
     return Task(task_id=tid, eval_id=EVAL_ID, repo=tid, repo_url=f"https://example.invalid/{project}.git", commit="a" * 40,
                 property="P4", description="categorical", file="pkg/f.py", find="", replace="",
                 hidden_test="python -m pytest tests -q", suite_test="python -m pytest tests -q",
@@ -473,7 +478,7 @@ def test_latest_validity_is_the_last_complete_gate_run(tmp_path: Path):
     assert gate["run_id"] == res["run_id"] and gate["complete"] and gate["results"]["P4-t1"]["reason"] == "noop_passes"
     assert gate["keys"] == {tid: R.task_key(tasks_dir / tid) for tid in ("P4-t0", "P4-t1", "P4-t2", "P4-neg-n0")}
     assert R.load_validity(res["run_id"], results_dir=tmp_path / "res")["run_id"] == res["run_id"]      # by run id
-    split = calib.split_of(calib.project_key("u", {}), 0)             # the fixture's records share one repo_url
+    split = calib.split_of(calib.project_key("u", {}), REG_SEED)      # the fixture's records share one repo_url
     plan = R.run_calib(split=split, model="m", trials=1, budget_usd=1.0, condition="class-blind", concurrency=1,
                        ablation=None, anchor=False, unseal_test=True, out_dir=tmp_path / "res", dry_run=True,
                        tasks_path=jl, tasks_dir=tasks_dir, log=None)
