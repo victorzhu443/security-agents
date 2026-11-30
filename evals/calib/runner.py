@@ -112,6 +112,10 @@ def load_calib_registry(path: Path = REGISTRY_FILE) -> Dict:
     smissing = [k for k in SPLITS_REQUIRED if k not in (entry["splits"] or {})]
     if smissing:
         raise ValueError(f"{path}: splits block missing {smissing}")
+    # `fractions` is kept for the reader; the draw uses calib.SPLIT_SHARES (K9), so the two must agree
+    if [float(x) for x in entry["splits"]["fractions"]] != splitmod.shares():
+        raise ValueError(f"{path}: splits.fractions {entry['splits']['fractions']} differs from calib.SPLIT_SHARES "
+                         f"{splitmod.shares()} (train, validation, test)")
     for cond in (CLASS_BLIND, CLASS_AWARE):
         if set((entry["prompt_hashes"] or {}).get(cond, {})) != {"system", "user"}:
             raise ValueError(f"{path}: prompt_hashes.{cond} must have system and user")
@@ -668,7 +672,18 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
 # ----------------------------------------------------------------- calib-run
 
 def _load_tasks(path: Path) -> List[Task]:
+    """tasks.jsonl as the build wrote it (the gate, preflight and the negatives need no split)."""
     return splitmod.load_tasks_jsonl(path) if Path(path).is_file() else []
+
+
+def load_calib_tasks(path: Path, registry: Dict) -> List[Task]:
+    """tasks.jsonl with `split`, `anchor` and `contamination` derived (K17): the split from the
+    registry's seed, the anchor flag from its list, the bins from its cutoffs file. Nothing here
+    is read from, or written back to, the file's own copies of those fields."""
+    cutoffs_file = REPO / str(registry.get("cutoffs") or "")
+    return splitmod.derive(_load_tasks(path), seed=int(registry["splits"]["seed"]),
+                           anchor=[str(x) for x in (registry.get("anchor") or [])],
+                           cutoffs=splitmod.load_cutoffs(cutoffs_file) if cutoffs_file.is_file() else {})
 
 
 def _rel(p: Path) -> str:
@@ -701,7 +716,7 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
     if not model and base["kind"] not in MODEL_FREE_KINDS:
         raise CalibError("--model is required (no default: every run names the model it spends on)")
     registry = load_calib_registry(registry_path)
-    tasks = _load_tasks(tasks_path)
+    tasks = load_calib_tasks(tasks_path, registry)
     selected = [t for t in tasks if t.split == split]
     extra: List[str] = ["-e", env]
     if anchor:
@@ -1461,12 +1476,13 @@ def _write_registry(path: Path, entry: Dict) -> None:
                           yaml.safe_dump(body, sort_keys=False, width=100, allow_unicode=True))
 
 
-def _write_tasks_jsonl(tasks: Sequence[Task], path: Path) -> None:
-    Path(path).write_text("".join(json.dumps(t.to_record(), sort_keys=True) + "\n" for t in tasks))
-
-
 def run_split(*, seed: Optional[int], check: bool, unseal_test: bool, registry_path: Path = REGISTRY_FILE,
               tasks_path: Path = TASKS_JSONL, class_dir: Path = CALIB_DIR / CLASS_NAME, log: Optional[Callable] = print) -> int:
+    """Assign (one draw per project, K9), compare the seal, and only then write: the symlink
+    dirs, the manifests and the registry's `splits` block. tasks.jsonl is never written (K17).
+    A run the seal refuses returns 1 having written nothing. The order matters: `write_splits`
+    once ran before the comparison, so a run that printed "Nothing written" had already put
+    sealed test tasks under splits/train."""
     registry = load_calib_registry(registry_path)
     tasks_dir = Path(class_dir) / "tasks"
     splits_dir = Path(class_dir) / "splits"
@@ -1474,43 +1490,44 @@ def run_split(*, seed: Optional[int], check: bool, unseal_test: bool, registry_p
         if log:
             log(f"no tasks at {tasks_path} (run calib-build first)")
         return 2
-    tasks = splitmod.load_tasks_jsonl(tasks_path)
+    tasks = _load_tasks(tasks_path)
+    old_seed = int(registry["splits"]["seed"])
     if check:
-        ok, msg = splitmod.check_seal(registry, tasks_dir)
+        ok, msg = splitmod.check_seal(registry, tasks_dir, assignment=splitmod.assign(tasks, seed=old_seed))
         if log:
             log(msg)
         return 0 if ok else 1
-    seed = int(registry["splits"]["seed"]) if seed is None else int(seed)
-    fractions = tuple(float(x) for x in registry["splits"]["fractions"])
-    assignment = splitmod.assign(tasks, seed=seed, fractions=fractions)  # type: ignore[arg-type]
-    for w in splitmod.check_balance(tasks):
-        if log:
-            log(f"WARNING: {w}")
-    cutoffs = splitmod.load_cutoffs(REPO / str(registry["cutoffs"]))
-    new_tasks = []
-    for t in tasks:
-        rec = t.to_record()
-        rec["split"] = assignment[t.task_id]
-        rec["contamination"] = {m: splitmod.contamination_bin(t.disclosure_date, m, cutoffs) for m in sorted(cutoffs)}
-        new_tasks.append(Task(**rec))
-    splitmod.write_splits(new_tasks, assignment, splits_dir=splits_dir, class_dir=Path(class_dir), seed=seed)
-    test_pairs = [(t.task_id, splitmod.dir_hash(tasks_dir / t.task_id)) for t in new_tasks if assignment[t.task_id] == "test"]
-    new_hash = splitmod.seal_hash(test_pairs)
+    seed = old_seed if seed is None else int(seed)
+    assignment = splitmod.assign(tasks, seed=seed)
+    no_dir = sorted(t.task_id for t in tasks if not (tasks_dir / t.task_id).is_dir())
+    if no_dir:
+        raise CalibError(f"tasks.jsonl names task(s) with no dir under {tasks_dir}: {no_dir[:10]}")
+    test_ids = sorted(tid for tid, s in assignment.items() if s == "test")
+    new_hash = splitmod.seal_for(tasks_dir, test_ids) if test_ids else ""     # no test task: nothing to seal
     old_hash = str(registry["splits"].get("test_hash") or "")
     if old_hash and old_hash != new_hash and not unseal_test:
         if log:
             log(f"REFUSED: the test split is sealed ({old_hash[:12]}…) and this assignment would change it "
-                f"({new_hash[:12]}…); pass --unseal-test to reseal deliberately. Nothing written.")
+                f"({new_hash[:12] or 'no test task'}…); pass --unseal-test to reseal deliberately. Nothing written.")
         return 1
-    _write_tasks_jsonl(new_tasks, tasks_path)
+    if log:
+        for w in splitmod.check_balance(tasks):
+            log(f"WARNING: {w}")
+        log("balance, reported and not enforced (stratum: " + " / ".join(SPLITS) + "):")
+        for st, row in splitmod.balance(tasks, assignment).items():
+            log(f"  {st}: " + " / ".join(str(row[s]) for s in SPLITS))
+        if not test_ids:
+            log("WARNING: no task drew the test split; the seal stays empty")
+    splitmod.write_splits(tasks, assignment, splits_dir=splits_dir, class_dir=Path(class_dir), seed=seed)
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    registry["splits"].update({"seed": seed, "counts": splitmod.counts(new_tasks, assignment), "test_hash": new_hash,
-                               "sealed_at": today if (not old_hash or old_hash != new_hash) else registry["splits"]["sealed_at"],
+    registry["splits"].update({"seed": seed, "fractions": splitmod.shares(), "counts": splitmod.counts(tasks, assignment),
+                               "test_hash": new_hash,
+                               "sealed_at": today if old_hash != new_hash else registry["splits"]["sealed_at"],
                                "manifests": {s: _rel(splitmod.manifest_path(s, splits_dir)) for s in SPLITS}})
     _write_registry(registry_path, registry)
     if log:
         c = registry["splits"]["counts"]
-        log(f"assigned {len(new_tasks)} tasks (seed {seed}): train {c['train']} · validation {c['validation']} · "
+        log(f"assigned {len(tasks)} tasks (seed {seed}): train {c['train']} · validation {c['validation']} · "
             f"test {c['test']} · negatives {c['negatives']}; test_hash {new_hash[:12]}…; wrote {splits_dir} and {_rel(registry_path)}")
     return 0
 

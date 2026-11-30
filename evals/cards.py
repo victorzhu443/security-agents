@@ -239,9 +239,9 @@ NOT_MEASURED = [
 
 
 def _calib_tasks(entry: Dict) -> List:
-    from .calib.split import load_tasks_jsonl
-    p = REPO / str(entry["tasks"])
-    return load_tasks_jsonl(p) if p.is_file() else []
+    """The entry's tasks with split, anchor and contamination derived (they are not stored)."""
+    from .calib.runner import load_calib_tasks
+    return load_calib_tasks(REPO / str(entry["tasks"]), entry)
 
 
 def _calib_last_run(results: Path) -> Optional[Dict]:
@@ -263,7 +263,8 @@ def render_calib_card(entry: Dict, tasks: List, summary: Optional[Dict]) -> str:
     2024 formula, K-trials rule), Exclusions, Baselines (from baselines.yaml) and Not measured."""
     from collections import Counter
     from .calib import runner as crun
-    from .calib.split import PROJECT_CAP, check_balance, load_cutoffs, stratum
+    from .calib.split import PROJECT_CAP, balance, check_balance, load_cutoffs
+    from .agent.types import SPLITS
     from .calib.stats import power_note
 
     sp = entry["splits"]
@@ -362,16 +363,19 @@ def render_calib_card(entry: Dict, tasks: List, summary: Optional[Dict]) -> str:
 
     # ---- our sections
     L += ["## Splits", "",
-          f"- seed {sp['seed']}, fractions {sp['fractions']} (train / validation / test), grouped by project (a project never "
-          "straddles splits), stratified by `sub_scenario|library`; negatives assigned the same way.",
+          f"- seed {sp['seed']}, shares {sp['fractions']} (train / validation / test). Each project is drawn once from "
+          "its repository URL and the seed, and every task of the project (negatives too) follows it, so a project never "
+          "straddles splits and adding or dropping a task moves no other task. Nothing is balanced: the sizes and the "
+          "strata below are what the draw gave.",
           f"- counts: {sp['counts']}",
           f"- test seal: `{sp['test_hash'] or '(unsealed)'}`" + (f", sealed {sp['sealed_at']}" if sp.get("sealed_at") else ""),
           "- `--split test` refuses without `--unseal-test`; `calib-split --check` recomputes the seal over the test task "
-          "directories' content, so editing a sealed task breaks it.",
+          "ids and each task's Dockerfile, reference patch, hidden patch and `task.json`, so editing a sealed task breaks it.",
           f"- anchor (monthly drift subset): {entry['anchor'] or '(empty until step 7)'}", ""]
     if tasks:
-        strata = Counter(stratum(t) for t in positives)
-        L += ["| stratum | positives |", "|---|---|"] + [f"| {s} | {n} |" for s, n in sorted(strata.items())] + [""]
+        L += ["| stratum | " + " | ".join(SPLITS) + " |", "|---|" + "---|" * len(SPLITS)]
+        L += [f"| {st} | " + " | ".join(str(row[x]) for x in SPLITS) + " |"
+              for st, row in balance(tasks, {t.task_id: t.split for t in tasks}).items()] + [""]
         warnings = check_balance(tasks)
         L += [f"- **warning:** {w}" for w in warnings] or [f"No project holds more than {PROJECT_CAP:.0%} of the positives."]
         L.append("")

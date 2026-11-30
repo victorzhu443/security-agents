@@ -16,6 +16,7 @@ import yaml
 from evals import cards, gate
 from evals.__main__ import main as cli
 from evals.agent.types import SCORE_NAMES, Task
+from evals import calib
 from evals.calib import EVAL_ID, REGISTRY_FILE, REPO, sast
 from evals.calib import runner as R
 from evals.metrics import wilson_ci
@@ -26,8 +27,16 @@ CANARY = registry_canary()
 
 # ----------------------------------------------------------------- fixtures
 
+def _proj(split: str, tag: str, seed: int = 0) -> str:
+    """A project name the draw (K9) puts in `split`: the split is derived from the project, so a
+    fixture picks its projects, not its splits."""
+    return next(f"org/{tag}{i}" for i in range(200) if calib.split_of(f"org/{tag}{i}", seed) == split)
+
+
 def _task(tid: str, *, negative: bool = False, split: str = "train", sub: str = "redirect", lib: str = "requests",
-          date: str = "2025-03-14", project: str = "org/proj") -> Task:
+          date: str = "2025-03-14", project: str = "") -> Task:
+    project = project or _proj(split, "proj")
+    split = calib.split_of(calib.project_key(f"https://example.invalid/{project}.git", {}), 0)
     return Task(task_id=tid, eval_id=EVAL_ID, repo=tid, repo_url=f"https://example.invalid/{project}.git", commit="a" * 40,
                 property="P4", description="categorical", file="pkg/f.py", find="", replace="",
                 hidden_test="python -m pytest tests -q", suite_test="python -m pytest tests -q",
@@ -37,12 +46,13 @@ def _task(tid: str, *, negative: bool = False, split: str = "train", sub: str = 
                 task_dir=f"evals/calib/egress/tasks/{tid}")
 
 
+PROJ = {"a": _proj("train", "a"), "b": _proj("train", "b"), "c": _proj("validation", "c"), "z": _proj("validation", "z")}
 TASKS = {t.task_id: t for t in [
-    _task("P4-ghsa-aaaa", date="2025-03-14", project="org/a"),                 # pre (fable cutoff 2026-06)
-    _task("P4-ghsa-bbbb", date="2026-09-01", project="org/b", lib="httpx"),    # post
-    _task("P4-ghsa-cccc", date="2026-01-01", project="org/c", split="validation"),
-    _task("P4-neg-a-fixed", negative=True, date="2025-03-14", project="org/a"),
-    _task("P4-neg-z-clean", negative=True, date="2026-09-01", project="org/z", split="validation", sub="other"),
+    _task("P4-ghsa-aaaa", date="2025-03-14", project=PROJ["a"]),                 # pre (fable cutoff 2026-06)
+    _task("P4-ghsa-bbbb", date="2026-09-01", project=PROJ["b"], lib="httpx"),    # post
+    _task("P4-ghsa-cccc", date="2026-01-01", project=PROJ["c"]),
+    _task("P4-neg-a-fixed", negative=True, date="2025-03-14", project=PROJ["a"]),
+    _task("P4-neg-z-clean", negative=True, date="2026-09-01", project=PROJ["z"], sub="other"),
 ]}
 
 
@@ -297,8 +307,9 @@ def test_trial_outcome_rules():
 # ----------------------------------------------------------------- refusals and dry runs
 
 def _tasks_file(tmp_path: Path) -> Path:
+    """tasks.jsonl as the build writes it: no split, no contamination (both are derived, K17)."""
     p = tmp_path / "tasks.jsonl"
-    p.write_text("".join(json.dumps(t.to_record()) + "\n" for t in TASKS.values()))
+    p.write_text("".join(json.dumps({**t.to_record(), "split": "", "contamination": {}}) + "\n" for t in TASKS.values()))
     return p
 
 

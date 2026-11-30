@@ -1,6 +1,7 @@
-"""evals/calib/split.py: seeded, project-grouped, stratified assignment on a 40-task fixture;
-the sa-dirtree-sha256-v1 hash and the seal; relative symlinks and tomllib-parsable manifests;
-contamination bins. Fixture tasks name example.invalid projects. No model, no docker, no harbor."""
+"""evals/calib/split.py and `calib-split`: one draw per project on a 40-task fixture (K9); the
+seal over the four content files and the order of check and write; relative symlinks and
+tomllib-parsable manifests; derived split fields (K17); contamination bins. Fixture tasks name
+example.invalid projects. No model, no docker, no harbor."""
 from __future__ import annotations
 
 import json
@@ -51,16 +52,16 @@ def fixture_tasks() -> List[Task]:
 
 def test_assign_is_deterministic_from_seed_and_covers_every_task():
     tasks = fixture_tasks()
-    a1, a2 = sp.assign(tasks, seed=0), sp.assign(tasks, seed=0)
+    a1, a2 = sp.assign(tasks, seed=0, aliases={}), sp.assign(tasks, seed=0, aliases={})
     assert a1 == a2 and set(a1) == {t.task_id for t in tasks}
     assert set(a1.values()) <= set(SPLITS)
-    assert any(sp.assign(tasks, seed=s) != a1 for s in range(1, 6))   # the seed matters
+    assert any(sp.assign(tasks, seed=s, aliases={}) != a1 for s in range(1, 6))   # the seed matters
 
 
 def test_assign_never_straddles_a_project():
     tasks = fixture_tasks()
     for seed in range(8):
-        a = sp.assign(tasks, seed=seed)
+        a = sp.assign(tasks, seed=seed, aliases={})
         by_project: Dict[str, set] = {}
         for t in tasks:
             by_project.setdefault(t.project, set()).add(a[t.task_id])
@@ -69,43 +70,36 @@ def test_assign_never_straddles_a_project():
         assert a["P4-neg-proj00-fixed"] == a["P4-ghsa-0000"]
 
 
-def test_assign_respects_fractions_within_one_project():
+def test_assign_draws_the_shares_and_enforces_no_quota():
+    """The old test pinned every split within one project of its quota. A draw per project has no
+    quota: over many projects it approaches SPLIT_SHARES, on 18 projects it lands where it lands."""
+    from evals import calib
+    many = [_task(f"t{i}", f"org/many{i}", "redirect", "requests") for i in range(3000)]
+    c = Counter(sp.assign(many, seed=0, aliases={}).values())
+    for split, share in calib.SPLIT_SHARES:
+        assert abs(c[split] / 3000 - share) < 0.03, (split, c)
+    assert sp.shares() == [0.5, 0.2, 0.3]                          # train, validation, test
     tasks = fixture_tasks()
-    max_group = 4 + 1          # proj00 has 4 positives + its fixed twin
     for seed in range(8):
-        c = Counter(sp.assign(tasks, seed=seed).values())
-        for split, frac in zip(SPLITS, (0.5, 0.2, 0.3)):
-            assert abs(c[split] - frac * 40) <= max_group, (seed, dict(c))
-        assert sum(c.values()) == 40
-
-
-def test_assign_spreads_strata_and_negatives():
-    tasks = fixture_tasks()
-    a = sp.assign(tasks, seed=3)
-    neg_splits = {a[t.task_id] for t in tasks if t.is_negative}
-    assert len(neg_splits) >= 2                                   # negatives are not all in one split
-    big = Counter(sp.stratum(t) for t in tasks if not t.is_negative)
-    for st, n in big.items():
-        if n >= 6:
-            assert len({a[t.task_id] for t in tasks if sp.stratum(t) == st}) >= 2, st
-    assert sp.counts(tasks, a)["negatives"] == 4 and sum(sp.counts(tasks, a)[s] for s in SPLITS) == 40
+        a = sp.assign(tasks, seed=seed, aliases={})
+        assert a == {t.task_id: calib.split_of(t.project, seed) for t in tasks}
+        assert sp.counts(tasks, a)["negatives"] == 4 and sum(sp.counts(tasks, a)[s] for s in SPLITS) == 40
 
 
 def test_assign_edge_cases():
+    from evals import calib
     assert sp.assign([], seed=0) == {}
     with pytest.raises(ValueError):
-        sp.assign(fixture_tasks(), seed=0, fractions=(0.5, 0.5, 0.5))
-    with pytest.raises(ValueError):
         sp.assign(fixture_tasks() + [fixture_tasks()[0]], seed=0)
-    one = sp.assign([_task("x", "org/x", "redirect", "requests")], seed=0)
-    assert one == {"x": "train"}
+    one = sp.assign([_task("x", "org/x", "redirect", "requests")], seed=0, aliases={})
+    assert one == {"x": calib.split_of("org/x", 0)}
 
 
 def test_check_balance_warns_past_the_project_cap():
     tasks = fixture_tasks()
-    assert sp.check_balance(tasks) == []                           # 4/36 = 11% < 15%
+    assert sp.check_balance(tasks, aliases={}) == []               # 4/36 = 11% < 15%
     skewed = tasks + [_task(f"P4-ghsa-9{i:03d}", "org/proj00", "redirect", "requests") for i in range(6)]
-    w = sp.check_balance(skewed)
+    w = sp.check_balance(skewed, aliases={})
     assert len(w) == 1 and "org/proj00" in w[0] and "10/42" in w[0]
 
 
@@ -153,7 +147,7 @@ def _class_dir(tmp_path: Path, tasks: List[Task]) -> Path:
 def test_write_splits_relative_symlinks_and_tomllib_manifests(tmp_path: Path):
     tasks = fixture_tasks()
     class_dir = _class_dir(tmp_path, tasks)
-    a = sp.assign(tasks, seed=0)
+    a = sp.assign(tasks, seed=0, aliases={})
     out = sp.write_splits(tasks, a, splits_dir=class_dir / "splits", class_dir=class_dir, seed=0)
     assert set(out) == set(SPLITS)
     for split, d in out.items():
@@ -173,7 +167,7 @@ def test_write_splits_relative_symlinks_and_tomllib_manifests(tmp_path: Path):
             tid = t["name"].split("/", 1)[1]
             assert t["digest"] == "sha256:" + sp.dir_hash(class_dir / "tasks" / tid)
     # a second write with a different assignment removes stale links
-    a2 = sp.assign(tasks, seed=1)
+    a2 = sp.assign(tasks, seed=1, aliases={})
     sp.write_splits(tasks, a2, splits_dir=class_dir / "splits", class_dir=class_dir, seed=1)
     for split in SPLITS:
         names = {p.name for p in (class_dir / "splits" / split).iterdir() if p.is_symlink()}
@@ -190,21 +184,22 @@ def test_manifest_toml_needs_a_hash_per_task():
 def test_check_seal_detects_an_edited_test_task(tmp_path: Path):
     tasks = fixture_tasks()
     class_dir = _class_dir(tmp_path, tasks)
-    a = sp.assign(tasks, seed=0)
+    a = sp.assign(tasks, seed=0, aliases={})
     tasks_dir = class_dir / "tasks"
     test_ids = sorted(t for t, s in a.items() if s == "test")
-    seal = sp.seal_hash([(t, sp.dir_hash(tasks_dir / t)) for t in test_ids])
+    seal = sp.seal_for(tasks_dir, test_ids)
     tasks_file = class_dir / "tasks.jsonl"
-    tasks_file.write_text("".join(json.dumps({**t.to_record(), "split": a[t.task_id]}) + "\n" for t in tasks))
-    registry = {"tasks": str(tasks_file), "splits": {"test_hash": seal}}
+    # the stored split says "train" for every task: the seal must not read it (K17)
+    tasks_file.write_text("".join(json.dumps({**t.to_record(), "split": "train"}) + "\n" for t in tasks))
+    registry = {"tasks": str(tasks_file), "splits": {"test_hash": seal, "seed": 0}}
 
     ok, msg = sp.check_seal(registry, tasks_dir)
-    assert ok and "intact" in msg
+    assert ok and "intact" in msg and f"{len(test_ids)} test task(s)" in msg and test_ids
     ok, msg = sp.check_seal(registry, tasks_dir, assignment=a)
     assert ok
     # editing a TRAIN task does not break the seal; editing a TEST task does
     train_id = next(t for t, s in a.items() if s == "train")
-    (tasks_dir / train_id / "instruction.md").write_text("changed\n")
+    (tasks_dir / train_id / "tests" / "hidden.patch").write_text("changed\n")
     assert sp.check_seal(registry, tasks_dir)[0]
     (tasks_dir / test_ids[0] / "tests" / "hidden.patch").write_text("edited\n")
     ok, msg = sp.check_seal(registry, tasks_dir)
@@ -231,3 +226,156 @@ def test_load_cutoffs_reads_the_committed_file():
     cut = sp.load_cutoffs()
     assert cut["claude-fable-5-1"] == "2026-06" and cut["claude-sonnet-5-5"] == "2026-06"
     assert all(isinstance(v, str) for v in cut.values())
+
+
+# ----------------------------------------------------------------- calib-split (K9, K17)
+
+def _sealable(tmp_path: Path, n: int = 24):
+    """A class dir with `n` one-task projects, their tasks.jsonl and a copy of the registry entry
+    pointing at it. Every task dir holds the four sealed content files and one verifier file."""
+    import yaml
+    from evals.calib import REGISTRY_FILE
+    class_dir = tmp_path / "egress"
+    tasks = [_task(f"P4-t{i:02d}", f"org/p{i:02d}", SUBS[i % 4], LIBS[i % 3]) for i in range(n)]
+    for t in tasks:
+        d = _task_dir(class_dir / "tasks", t.task_id)
+        (d / "environment").mkdir()
+        (d / "solution").mkdir()
+        (d / "environment" / "Dockerfile").write_text(f"FROM python:3.12-slim\n# {t.task_id}\n")
+        (d / "solution" / "reference.patch").write_text("ref\n")
+        (d / "task.json").write_text(json.dumps({"task_id": t.task_id}))
+        (d / "tests" / "verify.py").write_text("x = 1\n")
+    jl = class_dir / "tasks.jsonl"
+    jl.write_text("".join(json.dumps(t.to_record(), sort_keys=True) + "\n" for t in tasks))
+    reg = yaml.safe_load(REGISTRY_FILE.read_text())
+    reg["tasks"] = str(jl)
+    regp = tmp_path / "egress.yaml"
+    regp.write_text(yaml.safe_dump(reg, sort_keys=False))
+    return class_dir, jl, regp, tasks
+
+
+def _tree(root: Path) -> Dict[str, str]:
+    """Every file and symlink under `root` with its content or link target."""
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_symlink():
+            out[str(p.relative_to(root))] = "-> " + os.readlink(p)
+        elif p.is_file():
+            out[str(p.relative_to(root))] = p.read_text()
+    return out
+
+
+def _split(regp: Path, jl: Path, class_dir: Path, logs: List[str], **kw) -> int:
+    from evals.calib import runner as R
+    args = dict(seed=None, check=False, unseal_test=False)
+    args.update(kw)
+    return R.run_split(registry_path=regp, tasks_path=jl, class_dir=class_dir, log=logs.append, **args)
+
+
+def _links(class_dir: Path, split: str) -> List[str]:
+    return sorted(p.name for p in (class_dir / "splits" / split).iterdir() if p.is_symlink())
+
+
+def test_split_is_a_draw_per_project_and_dropping_a_task_moves_no_other(tmp_path: Path):
+    """G2: the assignment shuffled the whole group list, so on the real 52 tasks dropping one train
+    task moved up to 35 others, 31 of them across the test boundary. K9: one draw per project."""
+    from evals import calib
+    class_dir, jl, regp, tasks = _sealable(tmp_path)
+    logs: List[str] = []
+    assert _split(regp, jl, class_dir, logs) == 0
+    want = {t.task_id: calib.split_of(calib.project_key(t.repo_url, {}), 0) for t in tasks}
+    assert {s: _links(class_dir, s) for s in SPLITS} == {s: sorted(t for t, x in want.items() if x == s) for s in SPLITS}
+    assert all(_links(class_dir, s) for s in SPLITS)                     # the fixture reaches every split
+    before = {s: _links(class_dir, s) for s in SPLITS}
+    drop = before["train"][0]
+    jl.write_text("".join(l + "\n" for l in jl.read_text().splitlines() if json.loads(l)["task_id"] != drop))
+    assert _split(regp, jl, class_dir, logs) == 0                        # the seal is untouched: not refused
+    after = {s: _links(class_dir, s) for s in SPLITS}
+    assert after["test"] == before["test"] and after["validation"] == before["validation"]
+    assert after["train"] == [t for t in before["train"] if t != drop]
+
+
+def test_a_refused_resplit_writes_nothing_at_all(tmp_path: Path):
+    """G2: `write_splits` ran before the seal check, so a run that said "REFUSED ... Nothing
+    written" had already replaced the symlink directories and the manifests."""
+    class_dir, jl, regp, tasks = _sealable(tmp_path)
+    logs: List[str] = []
+    assert _split(regp, jl, class_dir, logs) == 0
+    sealed = _links(class_dir, "test")
+    (class_dir / "tasks" / sealed[0] / "tests" / "hidden.patch").write_text("edited after the seal\n")
+    before = (_tree(class_dir), regp.read_text())
+    logs.clear()
+    assert _split(regp, jl, class_dir, logs) == 1 and "REFUSED" in logs[-1]
+    assert (_tree(class_dir), regp.read_text()) == before
+    # a deliberate reseal goes through, and only then is anything rewritten
+    assert _split(regp, jl, class_dir, logs, unseal_test=True) == 0
+    assert regp.read_text() != before[1] and _split(regp, jl, class_dir, logs, check=True) == 0
+
+
+def test_split_never_rewrites_tasks_jsonl(tmp_path: Path):
+    """K17: tasks.jsonl had two writers (the build, and calib-split rewriting every record to add
+    split and contamination). The split is derived when tasks are read."""
+    from evals.calib import runner as R
+    class_dir, jl, regp, tasks = _sealable(tmp_path)
+    before = jl.read_text()
+    assert _split(regp, jl, class_dir, []) == 0
+    assert jl.read_text() == before and '"split": ""' in before
+    derived = R.load_calib_tasks(jl, R.load_calib_registry(regp))
+    assert {s: sorted(t.task_id for t in derived if t.split == s) for s in SPLITS} == {s: _links(class_dir, s) for s in SPLITS}
+    assert all(set(t.contamination) == set(sp.load_cutoffs()) for t in derived)
+
+
+def test_seal_covers_the_four_content_files_not_the_verifier(tmp_path: Path):
+    """K9: the seal hashed the whole task dir, vendored verifier files included, so a verifier fix
+    broke the seal of an untouched test set."""
+    from evals.calib import runner as R
+    class_dir, jl, regp, tasks = _sealable(tmp_path)
+    logs: List[str] = []
+    assert _split(regp, jl, class_dir, logs) == 0 and _split(regp, jl, class_dir, logs, check=True) == 0
+    tid = _links(class_dir, "test")[0]
+    d = class_dir / "tasks" / tid
+    (d / "tests" / "verify.py").write_text("x = 2\n")                     # a verifier file: not sealed
+    (d / "instruction.md").write_text("reworded\n")
+    assert _split(regp, jl, class_dir, logs, check=True) == 0
+    for rel in sp.SEAL_FILES:
+        old = (d / rel).read_text()
+        (d / rel).write_text(old + "x")
+        assert _split(regp, jl, class_dir, logs, check=True) == 1 and "seal broken" in logs[-1], rel
+        (d / rel).write_text(old)
+    assert _split(regp, jl, class_dir, logs, check=True) == 0
+    # a negative has no hidden patch: absent is hashed as absent, and adding one breaks the seal
+    (d / "tests" / "hidden.patch").unlink()
+    assert _split(regp, jl, class_dir, logs, check=True) == 1
+    (d / "tests" / "hidden.patch").write_text("x")
+    assert R.load_calib_registry(regp)["splits"]["test_hash"] == sp.seal_for(class_dir / "tasks", _links(class_dir, "test"))
+
+
+def test_assign_follows_aliases_and_reports_balance():
+    from evals import calib
+    old = _task("P4-old", "heartexlabs/label-studio", "redirect", "requests")
+    new = _task("P4-new", "humansignal/label-studio", "scheme", "httpx")
+    aliases = {"heartexlabs/label-studio": "humansignal/label-studio"}
+    for seed in range(12):
+        a = sp.assign([old, new], seed=seed, aliases=aliases)
+        assert a["P4-old"] == a["P4-new"] == calib.split_of("humansignal/label-studio", seed)
+    assert any(len(set(sp.assign([old, new], seed=s, aliases={}).values())) == 2 for s in range(12))
+    tasks = fixture_tasks()
+    a = sp.assign(tasks, seed=0, aliases={})
+    bal = sp.balance(tasks, a)
+    assert set(bal) == {sp.stratum(t) for t in tasks}
+    assert sum(n for row in bal.values() for n in row.values()) == len(tasks)
+    assert all(set(row) == set(SPLITS) for row in bal.values())
+
+
+def test_registry_fractions_stay_in_step_with_split_shares(tmp_path: Path):
+    import yaml
+    from evals import calib
+    from evals.calib import runner as R
+    class_dir, jl, regp, tasks = _sealable(tmp_path)
+    shares = dict(calib.SPLIT_SHARES)
+    assert R.load_calib_registry(regp)["splits"]["fractions"] == [shares[s] for s in SPLITS]
+    reg = yaml.safe_load(regp.read_text())
+    reg["splits"]["fractions"] = [0.6, 0.2, 0.2]
+    regp.write_text(yaml.safe_dump(reg, sort_keys=False))
+    with pytest.raises(ValueError, match="SPLIT_SHARES"):
+        R.load_calib_registry(regp)
