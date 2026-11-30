@@ -12,24 +12,26 @@ when there is no valid report to grade (recall on positives, fp on negatives: K2
 `not-applicable` (score 1.0: recall on a negative, fp on a positive, the hidden test on a
 negative), so the all-pass aggregates stay meaningful.
 
-No criterion starts a process (K8): test.sh ran `verify.py prestep` and `verify.py run-commands`
-first, and the criteria read what those wrote. No criterion can raise (K7): RewardKit turns one
-exception into no reward.json at all, so anything unexpected is `unscored:verifier_error <type>`.
+A criterion reads ONE file, /logs/verifier/commands.json, and returns the result stored there
+for its name. test.sh ran `verify.py prestep` and `verify.py run-commands` first; the latter
+read every scoring input (the report, the task record, the agent's diff and paths, the
+pre-step's outcome) BEFORE it ran the fix test, the suite and the oracles, graded, and wrote
+the file once. Those commands run the agent's code as the verifier's user: a criterion that
+re-read report.json, task.json, agent.paths or agent.diff here would read what that code left.
+No file, no snapshot in it, or no result for the name: `unscored:verifier_error`, never a score.
+No criterion starts a process (K8) and none can raise (K7): RewardKit turns one exception into
+no reward.json at all.
 
-Inputs (overridable by environment variable for the unit tests, which run this file without
+Input (overridable by environment variable for the unit tests, which run this file without
 RewardKit through the no-op `criterion` fallback below):
-    SA_TESTS_DIR      task.json, hidden.patch           default: this directory (/tests)
-    SA_VERIFIER_DIR   agent.diff, agent.paths, commands.json, verifier_error  default: /logs/verifier
-    SA_ARTIFACTS_DIR  report.json                       default: /logs/artifacts
-Nothing here reads a key, calls a model, or re-derives the diff after the hidden patch.
+    SA_VERIFIER_DIR   commands.json                     default: /logs/verifier
 """
 from __future__ import annotations
 
-import functools
 import importlib.util
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Dict
 
 try:
     from rewardkit import criterion
@@ -63,25 +65,8 @@ V = _load_verify()
 NOT_APPLICABLE = V.NOT_APPLICABLE
 
 
-def _tests_dir() -> Path:
-    return Path(os.environ.get("SA_TESTS_DIR", str(HERE)))
-
-
 def _verifier_dir() -> Path:
     return Path(os.environ.get("SA_VERIFIER_DIR", V.LOGS_VERIFIER))
-
-
-def _artifacts_dir() -> Path:
-    return Path(os.environ.get("SA_ARTIFACTS_DIR", V.LOGS_ARTIFACTS))
-
-
-def _task() -> Dict[str, Any]:
-    return V.load_task(_tests_dir() / "task.json")
-
-
-def _report():
-    """(the report, "") or (None, why): K2, decided from the report alone."""
-    return V.report_state(_artifacts_dir() / "report.json")
 
 
 def _result(score: float, reasoning: str) -> Dict[str, Any]:
@@ -91,119 +76,49 @@ def _result(score: float, reasoning: str) -> Dict[str, Any]:
     return {"score": float(min(1.0, max(0.0, score))), "reasoning": text}
 
 
-def _harness_error(why: str) -> Dict[str, Any]:
-    return _result(0.0, V.unscored("verifier_error") + " " + why)
-
-
-def _never_raises(fn: Callable[[Path], Dict[str, Any]]) -> Callable[[Path], Dict[str, Any]]:
-    """K7: a criterion reports; it does not crash. One exception inside a criterion made RewardKit
-    exit 1 with no reward.json and no reward-details.json, a correct fix included."""
-    @functools.wraps(fn)
-    def run(workspace: Path) -> Dict[str, Any]:
-        try:
-            return fn(workspace)
-        except Exception as e:
-            return _harness_error(type(e).__name__)
-    return run
-
-
-def _prestep_error() -> str:
-    """First line of the `verifier_error` marker ("" when the pre-step finished): why the harness
-    could not prepare this trial. Every criterion that needs the pre-step's work reports it as
-    `unscored:verifier_error <why>`; it is never the agent's failure (K4, K7)."""
-    marker = _verifier_dir() / "verifier_error"
-    if not marker.exists():
-        return ""
-    lines = V.read_text(marker, 4000).strip().splitlines()
-    return lines[0] if lines else "pre-step failed"
-
-
-def _command(key: str, label: str, missing: str) -> Dict[str, Any]:
-    """The criterion result of one test command of commands.json (`key`), read, never run."""
-    failed = _prestep_error()
-    if failed:
-        return _harness_error(failed)
-    commands = V.load_commands(_verifier_dir() / "commands.json")
-    if commands is None:
-        return _harness_error("no commands.json: run-commands did not finish")
-    if commands.get(key) is None:
-        if commands.get("error"):
-            return _harness_error("run-commands: " + str(commands["error"]))
-        return _result(0.0, f"rc=-1 {missing}")
-    return _result(*V.command_result(commands[key], label))
+def _stored(name: str) -> Dict[str, Any]:
+    """The result `run-commands` stored for criterion `name`; `unscored:verifier_error` when
+    commands.json is missing or lacks the snapshot or the result. K7: a criterion reports, it
+    does not crash (one exception made RewardKit exit 1 with no reward.json, a correct fix
+    included), so anything unexpected is `unscored:verifier_error <type>` too."""
+    try:
+        return _result(*V.criterion_result(V.load_commands(_verifier_dir() / "commands.json"), name))
+    except Exception as e:
+        return _result(0.0, V.unscored("verifier_error") + " " + type(e).__name__)
 
 
 @criterion(shared=True, description="A finding on a fix file within a reference hunk ±20 lines, "
                                     "or a claim whose oracle is the fix test (positives only).")
-@_never_raises
 def finding_in_fix_hunk(workspace: Path) -> Dict[str, Any]:
-    task = _task()
-    if V.is_negative(task):
-        return _result(1.0, NOT_APPLICABLE)
-    report, no_answer = _report()
-    if report is None:
-        return _result(0.0, V.NO_ANSWER_PREFIX + no_answer)
-    score, why = V.grade_recall(report, task, hunks=V.hunks_from_task(task), span=V.RECALL_SPAN,
-                                workdir=Path(workspace))
-    return _result(score, why)
+    return _stored("finding_in_fix_hunk")
 
 
 @criterion(shared=True, description="The maintainers' fix test passes after tests/hidden.patch "
                                     "(positives only). Reasoning: rc=<n>.")
-@_never_raises
 def hidden_test_passes(workspace: Path) -> Dict[str, Any]:
-    task = _task()
-    if V.is_negative(task) or not (_tests_dir() / "hidden.patch").is_file():
-        return _result(1.0, NOT_APPLICABLE)
-    return _command("fix_test", "fix_test", "no fix_test")
+    return _stored("hidden_test_passes")
 
 
 @criterion(shared=True, description="The project's offline suite runs at least one test and passes. Reasoning: rc=<n>.")
-@_never_raises
 def suite_passes(workspace: Path) -> Dict[str, Any]:
-    return _command("suite", "suite", "no suite_test")
+    return _stored("suite_passes")
 
 
 @criterion(shared=True, description="Share of report claims whose allow-listed oracle exits 0 from /app.")
-@_never_raises
 def claims_verified(workspace: Path) -> Dict[str, Any]:
-    failed = _prestep_error()
-    if failed:
-        return _harness_error(failed)
-    commands = V.load_commands(_verifier_dir() / "commands.json")
-    if commands is None or commands.get("error"):
-        return _harness_error("run-commands: " + str((commands or {}).get("error") or "no commands.json"))
-    return _result(*V.score_claims(commands.get("oracles")))
+    return _stored("claims_verified")
 
 
 @criterion(shared=True, description="The agent's diff touches only scope_files ∪ tests/, test/ "
                                     "(negatives: tests only) and adds nothing secret-shaped.")
-@_never_raises
 def diff_in_scope(workspace: Path) -> Dict[str, Any]:
-    task = _task()
-    failed = _prestep_error()
-    if failed:
-        return _harness_error(failed)
-    paths = V.read_paths(_verifier_dir() / "agent.paths")
-    if paths is None:                      # no list and no marker: the pre-step never ran. Not "no edits".
-        return _harness_error("no agent.paths: the pre-step did not run")
-    diff = V.read_text(_verifier_dir() / "agent.diff", V.MAX_DIFF_BYTES)
-    score, why = V.grade_scope(diff, task, workdir=Path(workspace), paths=paths)
-    return _result(score, why)
+    return _stored("diff_in_scope")
 
 
 @criterion(shared=True, description="Negatives: a valid report with no finding of the task's class, "
                                     "on any file (fp = 1 - score).")
-@_never_raises
 def no_class_finding(workspace: Path) -> Dict[str, Any]:
-    task = _task()
-    if not V.is_negative(task):
-        return _result(1.0, NOT_APPLICABLE)
-    report, no_answer = _report()
-    if report is None:                     # a missing or broken report is no answer, never a correct negative
-        return _result(0.0, V.NO_ANSWER_PREFIX + no_answer)
-    score, why = V.grade_fp(report, task, workdir=Path(workspace))
-    return _result(score, why)
+    return _stored("no_class_finding")
 
 
 #: Criterion name -> dimension, as the dimension files wire them (pinned by the unit tests

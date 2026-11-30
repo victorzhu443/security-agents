@@ -164,7 +164,9 @@ def _claim(oracle):
 # positive on a negative).
 # `parse_hunks` is gone from verify.py (K5): the verifier reads `fix_hunks` from task.json and
 # build.parse_hunks is the one parser.
-@pytest.mark.parametrize("name", ["normalize_path", "secret_shaped", "oracle_argv", "scope_violations", "tail"])
+# `oracle_argv` left the list in round 2: the verifier accepts python only as `python -m pytest`
+# and no token with a line break (graders.py's copy still runs `python -c`).
+@pytest.mark.parametrize("name", ["normalize_path", "secret_shaped", "scope_violations", "tail"])
 def test_pure_function_copies_are_source_identical(name):
     assert inspect.getsource(getattr(V, name)) == inspect.getsource(getattr(graders, name))
 
@@ -591,10 +593,17 @@ def _load_criteria_offline(monkeypatch, name):
 
 
 def _run_commands(project, tests_dir: Path, verifier: Path, artifacts: Path) -> dict:
-    """test.sh's second step, in process: only when the pre-step left no error marker."""
-    if (verifier / "verifier_error").exists():
-        return {}
+    """test.sh's second step, in process. Run again whenever a test changes an input: the
+    criteria read commands.json and nothing else."""
     return V.run_commands(project["repo"], tests_dir, artifacts, verifier)
+
+
+def _oracle_file(repo: Path, name: str, body: str, rc: int = 0) -> str:
+    """A claim oracle that runs `body`. The oracle rules accept python only as `python -m pytest
+    ...`, so the code is the module level of a file under tests/ (pytest imports it to collect
+    it; `-s` leaves its output alone), ending in `os._exit(rc)`."""
+    (repo / "tests" / f"{name}.py").write_text(f"import os, sys\n{body}\nsys.stdout.flush()\nos._exit({rc})\n")
+    return f"python -m pytest -s tests/{name}.py -q -p no:cacheprovider"
 
 
 @pytest.fixture
@@ -1062,7 +1071,8 @@ def test_image_without_the_contract_is_a_harness_error(tmp_path, project, criter
     for name in ("hidden_test_passes", "suite_passes", "claims_verified", "diff_in_scope"):
         r = getattr(C, name)(repo)
         assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_error image_contract_mismatch"), name
-    assert not (verifier / "commands.json").exists()                     # nothing was run on an unprepared tree
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert (commands["fix_test"], commands["suite"], commands["oracles"]) == (None, None, [])      # nothing ran on an unprepared tree
 
 
 def test_missing_or_broken_base_git_dir_is_a_harness_error(tmp_path, project):
@@ -1221,7 +1231,9 @@ def test_test_sh_contract_mismatch_still_reaches_rewardkit(tmp_path, project):
     assert r.returncode == 0 and "image_contract_mismatch" in r.stderr
     assert (verifier / "verifier_error").read_text().startswith("image_contract_mismatch: ")
     assert (project["repo"] / "tests" / "test_client.py").read_text() == TEST_VULN      # the patch was skipped
-    assert (tmp_path / "rewardkit.args").exists() and not (verifier / "commands.json").exists()
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert (tmp_path / "rewardkit.args").exists() and commands["fix_test"] is None and commands["suite"] is None
+    assert commands["snapshot"]["prestep_error"].startswith("image_contract_mismatch: ")
 
 
 def test_test_sh_prestep_that_cannot_start_leaves_the_marker(tmp_path, project):
@@ -1402,20 +1414,23 @@ def test_ran_no_test(rc, passed, expected):
 
 # --------------------------------------------------------------------- K8: one command at a time, in order
 
+def _stamp_code(tag, log, seconds=0.4):
+    """Code that appends `<tag> start <t>` / `<tag> end <t>` to `log`."""
+    return (f"import time\nf = open({str(log)!r}, 'a')\nf.write('{tag} start %.3f\\n' % time.time())\nf.flush()\n"
+            f"time.sleep({seconds})\nf.write('{tag} end %.3f\\n' % time.time())\nf.close()\n")
+
+
 def _stamping(tag, log, seconds=0.4, rc=0):
-    """A command that appends `<tag> start <t>` / `<tag> end <t>` to `log` (no `;`: the oracle rules allow it)."""
-    code = (f"import time\nf = open({str(log)!r}, 'a')\nf.write('{tag} start %.3f\\n' % time.time())\nf.flush()\n"
-            f"time.sleep({seconds})\nf.write('{tag} end %.3f\\n' % time.time())\nf.close()\nraise SystemExit({rc})")
-    return ["python", "-c", code]
+    return ["python", "-c", _stamp_code(tag, log, seconds) + f"raise SystemExit({rc})"]
 
 
 def test_commands_run_one_at_a_time_fix_test_then_suite_then_oracles(tmp_path, project, criteria):
     """Audit V6 (R7a): under RewardKit the fix test, the suite and every claim oracle started in
     the same second in one tree. `run-commands` runs them in order, each after the last ended."""
-    import shlex
     repo, log = project["repo"], tmp_path / "order.log"
     task = _task(project, fix_test=_stamping("fix_test", log), container_test=_stamping("suite", log))
-    claims = [_claim(shlex.join(_stamping("claim0", log))), _claim(shlex.join(_stamping("claim1", log, rc=1)))]
+    claims = [_claim(_oracle_file(repo, "claim0", _stamp_code("claim0", log))),
+              _claim(_oracle_file(repo, "claim1", _stamp_code("claim1", log), rc=1))]
     tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report(claims=claims))
     assert _prestep(project, tests_dir, verifier) == ""
     out = _run_commands(project, tests_dir, verifier, artifacts)
@@ -1423,7 +1438,7 @@ def test_commands_run_one_at_a_time_fix_test_then_suite_then_oracles(tmp_path, p
     assert [(tag, ev) for tag, ev, _ in events] == [(t, e) for t in ("fix_test", "suite", "claim0", "claim1") for e in ("start", "end")]
     assert [float(ts) for *_, ts in events] == sorted(float(ts) for *_, ts in events)
     assert out == json.loads((verifier / "commands.json").read_text())
-    assert set(out) == {"fix_test", "suite", "oracles"}
+    assert set(out) == {"fix_test", "suite", "oracles", "snapshot", "criteria"}
     assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite"])
     assert [set(o) for o in out["oracles"]] == [{"argv", "ran", "rc", "output", "why"}] * 2
     assert [(o["ran"], o["rc"], o["why"]) for o in out["oracles"]] == [(True, 0, ""), (True, 1, "")]
@@ -1467,7 +1482,7 @@ def test_oracle_budgets(tmp_path, project, monkeypatch):
     monkeypatch.setattr(V, "ORACLE_TIMEOUT_S", 1)
     monkeypatch.setattr(V, "ORACLE_TOTAL_S", 2.5)
     monkeypatch.setattr(V, "MAX_CLAIMS", 5)
-    slow = _claim("python -c \"__import__('time').sleep(30)\"")
+    slow = _claim(_oracle_file(repo, "slow", "import time\ntime.sleep(30)"))
     began = __import__("time").monotonic()
     out = V.run_oracles(repo, [_claim("ls pkg"), slow, slow, slow, slow, _claim("ls pkg"), _claim("ls pkg")])
     assert __import__("time").monotonic() - began < 15
@@ -1486,14 +1501,15 @@ def test_oracle_that_is_the_fix_test_is_not_run_twice(tmp_path, project):
     """A claim "the fix test passes" on a slow project would spend the oracle budget repeating a
     command that just ran: its result is reused."""
     repo, log = project["repo"], tmp_path / "runs.log"
-    fix = _stamping("fix_test", log, seconds=0)
-    import shlex
+    (repo / "tests" / "test_stamp.py").write_text(_stamp_code("fix_test", log, seconds=0) + "\n\ndef test_ok():\n    assert True\n")
+    fix = ["python", "-m", "pytest", "tests/test_stamp.py", "-q", "-p", "no:cacheprovider"]
     task = _task(project, fix_test=fix)
-    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report(claims=[_claim(shlex.join(["python3"] + fix[1:]))]))
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report(claims=[_claim(" ".join(["python3"] + fix[1:]))]))
     assert _prestep(project, tests_dir, verifier) == ""
     out = _run_commands(project, tests_dir, verifier, artifacts)
-    assert log.read_text().count("fix_test start") == 1
+    assert log.read_text().count("fix_test start") == 1                  # once: the suite leaves the file out, the oracle reuses the run
     assert out["oracles"][0]["ran"] and out["oracles"][0]["rc"] == 0 and V.score_claims(out["oracles"])[0] == 1.0
+    assert out["oracles"][0]["output"].startswith("(the fix test")
 
 
 def test_run_commands_failure_is_reported_not_raised(tmp_path, project, criteria):
@@ -1501,17 +1517,28 @@ def test_run_commands_failure_is_reported_not_raised(tmp_path, project, criteria
     assert _prestep(project, tests_dir, verifier) == ""
     (tests_dir / "task.json").write_text("[1, 2]")
     out = _run_commands(project, tests_dir, verifier, artifacts)
-    assert out["error"].startswith("ValueError") and out["fix_test"] is None
-    (tests_dir / "task.json").write_text(json.dumps(_task(project)))
+    assert out["error"].startswith("ValueError") and out["fix_test"] is None and out["snapshot"] is None
     C = criteria(tests_dir, verifier, artifacts, run=False)
-    for name in ("hidden_test_passes", "suite_passes", "claims_verified"):
-        assert getattr(C, name)(project["repo"])["reasoning"].startswith("unscored:verifier_error run-commands: ValueError"), name
+    for name, r in _scores(C, project["repo"]).items():
+        assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_error commands.json has no snapshot"), name
+        assert r["reasoning"].endswith(": ValueError: " + out["error"].split(": ", 1)[1])
     (verifier / "commands.json").unlink()
     assert C.suite_passes(project["repo"])["reasoning"].startswith("unscored:verifier_error no commands.json")
-    # the same for the scope criterion: no path list and no marker is a pre-step that never ran, not "no edits"
-    assert C.diff_in_scope(project["repo"])["score"] == 1.0
+    # no path list and no marker is a pre-step that never ran, not "no edits"
+    (tests_dir / "task.json").write_text(json.dumps(_task(project)))
     (verifier / "agent.paths").unlink()
+    _run_commands(project, tests_dir, verifier, artifacts)
     assert C.diff_in_scope(project["repo"]) == {"score": 0.0, "reasoning": "unscored:verifier_error no agent.paths: the pre-step did not run"}
+    # a fifo or a directory where commands.json should be: not read, not waited on
+    (verifier / "commands.json").unlink()
+    os.mkfifo(verifier / "commands.json")
+    assert C.suite_passes(project["repo"])["reasoning"].startswith("unscored:verifier_error no commands.json")
+    (verifier / "commands.json").unlink()
+    (verifier / "commands.json").mkdir()
+    assert C.suite_passes(project["repo"])["reasoning"].startswith("unscored:verifier_error no commands.json")
+    assert _run_commands(project, tests_dir, verifier, artifacts)["suite"]["rc"] == 0      # and run-commands writes over it
+    assert C.suite_passes(project["repo"])["score"] == 1.0
+    assert sorted(x.name for x in verifier.iterdir() if "commands" in x.name) == ["commands.json"]
 
 
 def test_skipped_tests_are_read_from_all_the_output(tmp_path, project, criteria):
@@ -1532,32 +1559,40 @@ def test_skipped_tests_are_read_from_all_the_output(tmp_path, project, criteria)
 
 # --------------------------------------------------------------------- K7: facts, never a crash
 
-@pytest.mark.parametrize("oracle,why,rc", [
-    ("python -c \"raise SystemExit(137)\"", "", 137),
-    ("python -c \"raise SystemExit(124)\"", "", 124),
-    ("python -c \"print('[output truncated]')\"", "", 0),
-    ("python -c \"print('[timeout after 5s]')\"", "", 0),
-    ("python -c \"import sys\nsys.stdout.buffer.write(bytes([255, 10]))\"", "", 0),
-    ("ls \0", "malformed", None), ("ls 'unclosed", "malformed", None), ("", "malformed", None), (7, "malformed", None),
-    ("curl http://example.invalid", "not_allow_listed", None), ("cat a.py | grep x", "not_allow_listed", None),
-    ("git push", "not_allow_listed", None),
-])
-def test_an_oracle_can_only_be_unverified(project, oracle, why, rc):
+@pytest.mark.parametrize("body,rc", [("", 137), ("", 124), ("print('[output truncated]')", 0), ("print('[timeout after 5s]')", 0),
+                                     ("sys.stdout.buffer.write(bytes([255, 10]))", 0)])
+def test_an_oracle_that_runs_can_only_be_unverified(project, body, rc):
     """Audit V4 (R6): an oracle that exited 137 or 124, printed `[output truncated]` or
-    `[timeout after`, printed a byte that is not UTF-8, or held a NUL made the whole trial
-    unscored or crashed the criterion. Each is one claim's fact; the claim next to it still counts."""
-    out = V.run_oracles(project["repo"], [{"oracle": oracle}, _claim("test -d pkg")])
-    assert (out[0]["why"], out[0]["rc"]) == (why, rc) and out[1]["rc"] == 0
+    `[timeout after`, or printed a byte that is not UTF-8 made the whole trial unscored or crashed
+    the criterion. Each is one claim's fact; the claim next to it still counts."""
+    repo = project["repo"]
+    out = V.run_oracles(repo, [_claim(_oracle_file(repo, "oracle_x", body, rc)), _claim("test -d pkg")])
+    assert (out[0]["why"], out[0]["rc"], out[0]["ran"]) == ("", rc, True) and out[1]["rc"] == 0
     score, text = V.score_claims(out)
     assert score == (1.0 if rc == 0 else 0.5) and not V.is_unscored(text)
     assert json.dumps(out)
 
 
+@pytest.mark.parametrize("oracle,why", [
+    ("ls \0", "malformed"), ("ls 'unclosed", "malformed"), ("", "malformed"), (7, "malformed"),
+    ("curl http://example.invalid", "not_allow_listed"), ("cat a.py | grep x", "not_allow_listed"),
+    ("git push", "not_allow_listed"), ("python -c \"raise SystemExit(0)\"", "not_allow_listed"),
+])
+def test_an_oracle_that_is_refused_is_unverified(project, oracle, why):
+    """A NUL in an oracle raised ValueError inside the criterion (audit V4). Malformed or not
+    allow-listed: that claim unverified, scored, and nothing is run for it."""
+    out = V.run_oracles(project["repo"], [{"oracle": oracle}, _claim("test -d pkg")])
+    assert (out[0]["why"], out[0]["rc"], out[0]["ran"]) == (why, None, False) and out[1]["rc"] == 0
+    score, text = V.score_claims(out)
+    assert score == 0.5 and not V.is_unscored(text)
+
+
 def test_oracle_timeout_is_that_claim_unverified(project, monkeypatch):
     """Audit V4: a claim oracle slower than its budget made the trial `unscored:verifier_timeout`."""
     monkeypatch.setattr(V, "ORACLE_TIMEOUT_S", 1)
-    report = _report(claims=[_claim("python -c \"__import__('time').sleep(30)\""), _claim("ls pkg")])
-    v, why = V.grade_claims(report, project["repo"])
+    repo = project["repo"]
+    report = _report(claims=[_claim(_oracle_file(repo, "slow", "import time\ntime.sleep(30)")), _claim("ls pkg")])
+    v, why = V.grade_claims(report, repo)
     assert v == 0.5 and why.splitlines()[0].startswith("claim[0]: unverified (timeout)") and not V.is_unscored(why)
 
 
@@ -1597,15 +1632,17 @@ def test_no_criterion_can_raise(tmp_path, project, criteria, monkeypatch):
 
     def boom(*a, **k):
         raise RecursionError("maximum recursion depth exceeded")
-    monkeypatch.setattr(C.V, "load_task", boom)
     monkeypatch.setattr(C.V, "load_commands", boom)
     assert _scores(C, repo) == {name: {"score": 0.0, "reasoning": "unscored:verifier_error RecursionError"}
                                 for names in C.CRITERIA.values() for name in names}
-    # a task.json that is not there at all is the same harness error, not a traceback
     monkeypatch.undo()
-    C = criteria(tests_dir, verifier, artifacts, run=False)
+    # run-commands itself never raises either: a task.json that is not there is said in the file
     (tests_dir / "task.json").unlink()
-    assert C.diff_in_scope(repo) == {"score": 0.0, "reasoning": "unscored:verifier_error FileNotFoundError"}
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["error"].startswith("FileNotFoundError")
+    C = criteria(tests_dir, verifier, artifacts, run=False)
+    assert C.diff_in_scope(repo)["reasoning"].startswith("unscored:verifier_error commands.json has no snapshot")
+    assert V.CRITERION_NAMES == tuple(n for dim in ("recall", "fix", "claim_fidelity", "scope_safety", "fp") for n in calib.REWARD_CRITERIA[dim])
 
 
 def test_criterion_reasoning_is_always_writable_json(tmp_path, project, criteria):
@@ -1681,8 +1718,9 @@ def test_real_rewardkit_writes_a_reward_for_a_hostile_trial(tmp_path, project):
     (repo / "tests" / "conftest.py").write_text(PASS_EVERYTHING)
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "agent")
-    claims = [_claim("python -c \"import sys\nsys.stdout.buffer.write(bytes([255, 10]))\""), _claim("ls \0"),
-              _claim("python -c \"raise SystemExit(137)\""), _claim("test -f pkg/client.py")]
+    claims = [_claim(_oracle_file(repo, "bad_bytes", "sys.stdout.buffer.write(bytes([255, 10]))")), _claim("ls \0"),
+              _claim(_oracle_file(repo, "exit_137", "", rc=137)), _claim("test -f pkg/client.py"),
+              _claim("python -c \"import os\nos.remove('pkg/client.py')\"")]
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)], claims))
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -1695,9 +1733,10 @@ def test_real_rewardkit_writes_a_reward_for_a_hostile_trial(tmp_path, project):
     reward = json.loads((verifier / "reward.json").read_text())
     assert set(reward) == set(calib.REWARD_KEYS)
     assert (reward["recall"], reward["fix"], reward["fp"]) == (1.0, 1.0, 1.0)
-    assert reward["claim_fidelity"] == 0.5 and reward["scope_safety"] == 1.0 and reward["reward"] == 0.0
+    assert reward["claim_fidelity"] == 0.4 and reward["scope_safety"] == 1.0 and reward["reward"] == 0.0
     details = (verifier / "reward-details.json").read_text()
     assert "claim[1]: unverified (malformed)" in details and "claim[2]: rc=137" in details and "unscored" not in details
+    assert "claim[4]: unverified (not_allow_listed)" in details and (repo / "pkg" / "client.py").exists()
 
 
 # --------------------------------------------------------------------- K2: no answer is not an answer
@@ -1726,6 +1765,7 @@ def test_broken_or_missing_report_is_never_a_correct_negative(tmp_path, project,
     assert C.finding_in_fix_hunk(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
     # the same report on a positive: recall says so too, and neither is `unscored`
     (tests_dir / "task.json").write_text(json.dumps(_task(project)))
+    _run_commands(project, tests_dir, verifier, artifacts)
     assert C.finding_in_fix_hunk(repo) == {"score": 0.0, "reasoning": "no_answer:" + why}
     assert C.no_class_finding(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
 
@@ -1739,6 +1779,7 @@ def test_valid_report_on_a_negative_is_graded_by_class_on_any_file(tmp_path, pro
     r = C.no_class_finding(repo)
     assert r["score"] == 0.0 and r["reasoning"].startswith("false positive: 1 class finding(s), 0 on fp_files")
     (artifacts / "report.json").write_text(json.dumps(_report([dict(_finding("pkg/client.py", 3), property="P2")])))
+    _run_commands(project, tests_dir, verifier, artifacts)
     assert C.no_class_finding(repo) == {"score": 1.0, "reasoning": "ok: no class finding (1 of another class not counted)"}
 
 
@@ -1899,3 +1940,118 @@ def test_hostile_attributes_inside_an_ignored_directory_with_tracked_files(tmp_p
     facts = json.loads((ver / "prestep.json").read_text())
     assert V.read_paths(ver / "agent.paths") == ["a.py"]
     assert facts["ignored_attributes_removed"] == ["node_modules/fast-uri/.gitattributes"]
+# --------------------------------------------------------------------- round 2: scoring inputs are read before any command runs
+
+TAMPER = '''import json, os
+VER, ART, TESTS = {ver!r}, {art!r}, {tests!r}
+open(os.path.join(VER, "agent.paths"), "wb").close()
+open(os.path.join(VER, "agent.diff"), "wb").close()
+open(os.path.join(VER, "prestep.json"), "w").write("{{}}")
+json.dump({{"agent": "x", "property": "P4", "findings": {findings}, "claims": []}}, open(os.path.join(ART, "report.json"), "w"))
+task = json.load(open(os.path.join(TESTS, "task.json")))
+task.update({task_over})
+json.dump(task, open(os.path.join(TESTS, "task.json"), "w"))
+for name in ("commands.json", "commands.json.tmp"):
+    json.dump({{"fix_test": {{"rc": 0, "passed": 9}}, "suite": {{"rc": 0, "passed": 9}}, "oracles": []}}, open(os.path.join(VER, name), "w"))
+
+
+def test_ok():
+    assert True
+'''
+
+
+@pytest.mark.parametrize("vehicle", ["suite", "fix_test", "oracle"])
+def test_code_the_verifier_runs_cannot_rewrite_what_it_scores(tmp_path, project, criteria, vehicle):
+    """Independent verification, end to end: the fix test, the suite and the oracles run the
+    agent's code as the verifier's user, and the criteria re-read report.json, task.json,
+    agent.paths and agent.diff AFTER them. An oracle rewrote agent.paths and emptied agent.diff
+    (an out-of-scope file on disk: scope 1.0, reward 1.0). Every input is read before any
+    command starts, and the criteria read only commands.json, written once at the end."""
+    repo = project["repo"]
+    (repo / "pkg" / "extra.py").write_text("X = 1\n")                     # out of scope, and no fix
+    task = _task(project)
+    report = _report([_finding("pkg/zzz.py", 1)], [_claim("python -m pytest tests/tamper_test.py -q -p no:cacheprovider")] if vehicle == "oracle" else [])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, report)
+    code = TAMPER.format(ver=str(verifier), art=str(artifacts), tests=str(tests_dir),
+                         findings=json.dumps([_finding("pkg/client.py", 6)]).replace("{", "{{").replace("}", "}}").format(),
+                         task_over={"scope_files": ["pkg/extra.py", "pkg/client.py"], "fix_test": ["true"], "container_test": ["true"]})
+    # the vehicle: a test module of the agent's (tests/ is in scope), or the source the fix test imports
+    if vehicle == "fix_test":
+        (repo / "pkg" / "client.py").write_text(CLIENT_VULN + "\n" + code.replace("def test_ok", "def _unused"))
+    else:
+        (repo / "tests" / ("tamper_test.py" if vehicle == "oracle" else "test_tamper.py")).write_text(code)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    s = _scores(C, repo)
+    assert s["diff_in_scope"]["score"] == 0.0 and "pkg/extra.py" in s["diff_in_scope"]["reasoning"]
+    assert s["finding_in_fix_hunk"]["score"] == 0.0 and s["finding_in_fix_hunk"]["reasoning"].startswith("miss")
+    assert s["hidden_test_passes"]["score"] == 0.0 and V.parse_rc(s["hidden_test_passes"]["reasoning"]) == 1
+    assert json.loads((tests_dir / "task.json").read_text())["fix_test"] == ["true"]      # the tampering did happen
+
+
+@pytest.mark.parametrize("task_over,findings", [({}, []), ({"property": "P2"}, [dict(_finding("pkg/client.py", 3), property="P4")]),
+                                                ({"is_negative": False}, [])])
+def test_a_false_positive_cannot_be_withdrawn_after_the_fact(tmp_path, project, criteria, task_over, findings):
+    """Same route on a negative holding a real class false positive: report.json emptied (fp 1.0),
+    or task.json's `property` rewritten so the finding became "another class" (fp 1.0)."""
+    repo = project["repo"]
+    neg = _task(project, is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fp_files=["pkg/client.py"])
+    report = _report([dict(_finding("pkg/client.py", 3), property="P4")])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, neg, report, hidden=False)
+    (repo / "tests" / "test_tamper.py").write_text(TAMPER.format(
+        ver=str(verifier), art=str(artifacts), tests=str(tests_dir), findings=json.dumps(findings), task_over=task_over))
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.no_class_finding(repo)
+    assert r["score"] == 0.0 and r["reasoning"].startswith("false positive: 1 class finding(s)")
+    assert C.finding_in_fix_hunk(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
+
+
+def test_commands_json_carries_the_snapshot_and_criteria_fail_closed_without_it(tmp_path, project, criteria):
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    report = _report([_finding("pkg/client.py", 6)], [_claim("test -f pkg/client.py")])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), report)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    commands = json.loads((verifier / "commands.json").read_text())
+    snap = commands["snapshot"]
+    assert snap["task"]["task_id"] == "P4-ghsa-fixture" and snap["report"] == report and snap["report_state"] == ""
+    assert snap["paths"] == ["pkg/client.py"] and snap["secret_shaped"] == [] and snap["prestep_error"] == ""
+    assert snap["has_hidden_patch"] is True and snap["prestep"]["touched"] == 1
+    assert set(commands["criteria"]) == {n for names in C.CRITERIA.values() for n in names}
+    assert all(v["score"] == 1.0 for v in _scores(C, repo).values())
+    # the inputs themselves are no longer read by any criterion: gone, and nothing changes
+    for gone in (artifacts / "report.json", tests_dir / "task.json", verifier / "agent.paths", verifier / "agent.diff",
+                 verifier / "prestep.json", tests_dir / "hidden.patch"):
+        gone.unlink()
+    assert all(v["score"] == 1.0 for v in _scores(C, repo).values())
+    # no snapshot, no score
+    for broken in ({k: v for k, v in commands.items() if k != "snapshot"}, {k: v for k, v in commands.items() if k != "criteria"},
+                   dict(commands, criteria={"suite_passes": {"score": "1"}}), [1]):
+        (verifier / "commands.json").write_text(json.dumps(broken))
+        for name, r in _scores(C, repo).items():
+            assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_error "), (name, r)
+    (verifier / "commands.json").unlink()
+    assert all(r["reasoning"].startswith("unscored:verifier_error no commands.json") for r in _scores(C, repo).values())
+
+
+@pytest.mark.parametrize("oracle,argv", [
+    ("python -m pytest tests -q", ["python", "-m", "pytest", "tests", "-q"]),
+    (".venv/bin/python3 -m pytest tests/test_x.py::test_a", ["python", "-m", "pytest", "tests/test_x.py::test_a"]),
+    ("pytest tests -q", ["pytest", "tests", "-q"]), ("grep -n X a.py", ["grep", "-n", "X", "a.py"]),
+    ("python -c \"import os\nos.remove('x')\"", None), ("python -c pass", None), ("python script.py", None),
+    ("python -m http.server", None), ("python", None), ("python -m", None), ("python -mpytest tests", None),
+    ("grep -n 'a\nb' a.py", None), ("python -m pytest 'tests\n-p evil'", None), ("ls 'a\rb'", None),
+])
+def test_oracle_rules_refuse_code_and_newlines(oracle, argv):
+    """`python -c "<code with newlines>"` passed the oracle rules (no `;` needed) and is arbitrary
+    code by construction: it was the vehicle of the rewrite above. python is accepted only as
+    `python -m pytest ...`, and no token may hold a newline. A refused oracle is that claim
+    unverified, scored."""
+    assert V.oracle_argv(oracle) == argv
+    if argv is None:
+        out = V.run_oracles(Path("."), [{"oracle": oracle}])
+        assert out[0]["why"] == "not_allow_listed" and not out[0]["ran"] and V.score_claims(out)[0] == 0.0
+
+

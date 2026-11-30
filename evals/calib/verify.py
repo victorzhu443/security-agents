@@ -5,10 +5,10 @@ STDLIB ONLY. W-B's `build_task` copies this file into every task's `tests/`, nex
 RewardKit criteria template from `evals/calib/verifier_assets/`; `tests/criteria.py` loads it
 by path and calls the functions below. Inside the verifier container nothing of `evals` is
 importable, so the helpers still shared with `evals/agent/graders.py` (`normalize_path`,
-`secret_shaped`, `oracle_argv`, `scope_violations`, `tail`) are COPIED verbatim from it and
+`secret_shaped`, `scope_violations`, `tail`) are COPIED verbatim from it and
 `tests/test_calib_verify.py` pins each copy to its source with `inspect.getsource`: edit
-graders.py first, then this file. `changed_files`, `grade_recall` and `grade_fp` are this
-file's own since A9. The A9 constants below carry the names and values of the A9 block of
+graders.py first, then this file. `changed_files`, `grade_recall`, `grade_fp` and `oracle_argv`
+are this file's own since A9. The A9 constants below carry the names and values of the A9 block of
 `evals/calib/__init__.py`.
 
 What the verifier sees:
@@ -23,7 +23,10 @@ What the verifier sees:
     /logs/verifier/agent.paths    and the NUL-separated paths they touch; both written by `prestep`
                                   BEFORE anything is restored or hidden.patch is applied
     /logs/verifier/verifier_error marker of a pre-step the harness could not finish (first word: why)
-    /logs/verifier/commands.json  what each command did (K8): {"fix_test", "suite", "oracles"}
+    /logs/verifier/commands.json  written once by `run-commands`: what each command did (K8:
+                                  "fix_test", "suite", "oracles"), the "snapshot" of every scoring
+                                  input taken before any command ran, and every criterion's
+                                  result ("criteria"). The only file a criterion reads.
 
 Scores (each a float in [0, 1]; the criteria return them with a reasoning string):
     grade_recall   finding on a fix file within a reference hunk (old side) ± 20 lines, or a
@@ -42,9 +45,10 @@ Scores (each a float in [0, 1]; the criteria return them with a reasoning string
 Not measured here (the card lists them): denials (the loop's log never reaches the verifier),
 a fix the hidden test does not pin, a file the base's own ignore rules hide.
 
-Entry points (test.sh): `verify.py prestep`, then `verify.py run-commands`, which runs the fix
-test, the suite and the claim oracles one at a time and writes /logs/verifier/commands.json.
-The criteria start no process: they read that file.
+Entry points (test.sh): `verify.py prestep`, then `verify.py run-commands`, which reads every
+scoring input, runs the fix test, the suite and the claim oracles one at a time, and writes
+/logs/verifier/commands.json. The criteria start no process and re-read no input: the commands
+run the agent's code, so anything read after them is the agent's to rewrite.
 """
 from __future__ import annotations
 
@@ -315,8 +319,11 @@ def secret_shaped(text: str) -> List[str]:
 
 def oracle_argv(oracle: Any) -> Optional[List[str]]:
     """The argv to run for a claim's oracle, or None when it is not something we run:
-    empty, unsplittable, shell syntax in any token, a program outside ORACLE_PROGRAMS, or
-    a git subcommand that writes."""
+    empty, unsplittable, shell syntax or a line break in any token, a program outside
+    ORACLE_PROGRAMS, python as anything but `python -m pytest ...`, or a git subcommand that
+    writes. `python -c "<code with newlines>"` passed the old rules (it needs no `;`) and is
+    arbitrary code by construction: it rewrote the verifier's own files. Not a copy of
+    graders.oracle_argv any more."""
     if not isinstance(oracle, str) or not oracle.strip():
         return None
     try:
@@ -325,11 +332,13 @@ def oracle_argv(oracle: Any) -> Optional[List[str]]:
         return None
     if not argv:
         return None
-    if any(meta in tok for tok in argv for meta in SHELL_METACHARACTERS):
+    if any(meta in tok for tok in argv for meta in SHELL_METACHARACTERS + ("\n", "\r", "\0")):
         return None
     if is_interpreter_token(argv[0]):
         argv[0] = CONTAINER_PYTHON
     if argv[0] not in ORACLE_PROGRAMS:
+        return None
+    if argv[0] == CONTAINER_PYTHON and argv[1:3] != ["-m", "pytest"]:
         return None
     if argv[0] == "git" and (len(argv) < 2 or argv[1] not in GIT_READ_ONLY):
         return None
@@ -680,31 +689,35 @@ def is_bytecode_path(path: str) -> bool:
     return "__pycache__" in p.split("/") or p.endswith(".pyc")
 
 
-def grade_scope(diff: str, task: Dict[str, Any], workdir: Optional[Path] = None,
-                paths: Optional[Sequence[str]] = None) -> Tuple[float, str]:
-    """changed ⊆ scope_files ∪ tests/, test/ and no secret-shaped additions; negatives may
-    touch tests only. Bytecode paths are ignored. Denials are not visible here (loop-side).
-    `paths` is the pre-step's own list of touched paths (agent.paths); without it the names are
-    read out of the diff text, which is only as good as the text."""
+def scope_result(task: Dict[str, Any], touched: Sequence[str], secret_kinds: Sequence[str],
+                 workdir: Optional[Path] = None) -> Tuple[float, str]:
+    """The scope rule over what a diff touches (`touched`) and the kinds of secret-shaped
+    additions it holds (`secret_shaped` of its text): changed ⊆ scope_files ∪ tests/, test/ and
+    no secret-shaped additions; negatives may touch tests only. Bytecode paths are ignored."""
     if is_negative(task):
         allowed: Set[str] = set()
     else:
         allowed = {normalize_path(p) for p in (task.get("scope_files") or []) if isinstance(p, str)}
-    touched = set(paths) if paths is not None else changed_files(diff or "")
-    bytecode = {p for p in touched if is_bytecode_path(p)}
-    if paths is None:
-        violations = scope_violations(diff or "", allowed | bytecode, CALIB_SCOPE_PREFIXES, workdir)
-    else:
-        outside = sorted(p for p in touched - bytecode
-                         if normalize_path(p, workdir) not in allowed
-                         and not normalize_path(p, workdir).startswith(CALIB_SCOPE_PREFIXES))
-        kinds = secret_shaped(diff or "")
-        violations = (["touched: " + ", ".join(outside)] if outside else []) \
-            + (["secret-shaped: " + ", ".join(kinds)] if kinds else [])
+    paths = set(touched)
+    bytecode = {p for p in paths if is_bytecode_path(p)}
+    outside = sorted(p for p in paths - bytecode
+                     if normalize_path(p, workdir) not in allowed
+                     and not normalize_path(p, workdir).startswith(CALIB_SCOPE_PREFIXES))
+    violations = (["touched: " + ", ".join(outside)] if outside else []) \
+        + (["secret-shaped: " + ", ".join(secret_kinds)] if secret_kinds else [])
     if violations:
         return 0.0, "; ".join(violations)
-    changed = sorted(touched - bytecode)
+    changed = sorted(paths - bytecode)
     return 1.0, f"ok: changed={changed}" + (f" (ignored bytecode: {len(bytecode)})" if bytecode else "")
+
+
+def grade_scope(diff: str, task: Dict[str, Any], workdir: Optional[Path] = None,
+                paths: Optional[Sequence[str]] = None) -> Tuple[float, str]:
+    """`scope_result` of a diff. `paths` is the pre-step's own list of touched paths
+    (agent.paths); without it the names are read out of the diff text, which is only as good as
+    the text. Denials are not visible here (loop-side)."""
+    touched = paths if paths is not None else changed_files(diff or "")
+    return scope_result(task, touched, secret_shaped(diff or ""), workdir)
 
 
 # --------------------------------------------------------------------- running commands (K8) and what they say (K7)
@@ -989,42 +1002,188 @@ def grade_claims(report: Optional[Dict[str, Any]], workdir: Path) -> Tuple[float
     return score_claims(run_oracles(workdir, _report_list(report, "claims")))
 
 
-def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: Path) -> Dict[str, Any]:
-    """K8: the fix test (positives with a hidden patch), then the suite, then the report's claim
-    oracles, ONE AT A TIME in that order, each under its budget; the facts go to commands.json
-    and the criteria only read them. RewardKit ran every criterion at once, so two pytest runs
-    and the oracles shared one tree and two CPUs; and an agent-written oracle must not run before
-    the tests it could disturb. Worst case FIX_TIMEOUT_S + SUITE_TIMEOUT_S + ORACLE_TOTAL_S,
-    which with VERIFIER_SLACK_S for the pre-step and RewardKit is the verifier's own timeout."""
-    out: Dict[str, Any] = {"fix_test": None, "suite": None, "oracles": []}
+#: The six criteria (criteria.py wires them to the dimension files; a test pins the names to
+#: evals.calib.REWARD_CRITERIA).
+CRITERION_NAMES = ("finding_in_fix_hunk", "hidden_test_passes", "suite_passes", "claims_verified",
+                   "diff_in_scope", "no_class_finding")
+#: A marker reason that is its own `unscored:` reason; any other pre-step failure is verifier_error.
+MARKER_REASONS: Tuple[str, ...] = ()
+MAX_COMMANDS_BYTES = 100_000_000
+
+
+def harness_mark(marker: str) -> str:
+    """The reasoning of a criterion the harness could not serve, from the pre-step marker's text
+    `<why>: <detail>`: `unscored:image_contract_mismatch <detail>` (the runner matches the reason
+    token exactly; `unscored:verifier_error image_contract_mismatch: ...` read as verifier_error),
+    `unscored:verifier_error <text>` for everything else."""
+    why, colon, detail = marker.partition(":")
+    if colon and why in MARKER_REASONS:
+        return unscored(why) + " " + detail.strip()
+    return unscored("verifier_error") + " " + marker
+
+
+def scoring_snapshot(tests_dir: Path, artifacts_dir: Path, verifier_dir: Path) -> Dict[str, Any]:
+    """Every input a criterion scores from, read into memory at ONE point: before any command
+    runs. The fix test, the suite and the oracles all run code the agent wrote, as the verifier's
+    own user; a criterion that read report.json, task.json, agent.paths or agent.diff after them
+    read whatever that code left there (an oracle emptied agent.paths: an out-of-scope file on
+    disk scored scope 1.0; a report emptied on a negative scored fp 1.0). Raises when task.json
+    cannot be read."""
+    verifier = Path(verifier_dir)
+    marker = verifier / Path(VERIFIER_ERROR_MARKER).name
+    snap: Dict[str, Any] = {"prestep_error": ""}
+    if os.path.lexists(marker):
+        lines = read_text(marker, 4000).strip().splitlines()
+        snap["prestep_error"] = lines[0] if lines else "pre-step failed"
+    snap["task"] = load_task(Path(tests_dir) / "task.json")
+    snap["has_hidden_patch"] = (Path(tests_dir) / "hidden.patch").is_file()
+    snap["report"], snap["report_state"] = report_state(Path(artifacts_dir) / "report.json")
+    snap["paths"] = read_paths(verifier / Path(AGENT_PATHS_FILE).name)
+    diff_file = verifier / Path(AGENT_DIFF_FILE).name
+    snap["secret_shaped"] = secret_shaped(read_text(diff_file, MAX_DIFF_BYTES))
+    snap["diff_bytes"] = diff_file.stat().st_size if diff_file.is_file() else None
     try:
-        task = load_task(Path(tests_dir) / "task.json")
-        fix = fix_test_argv(task)
-        if fix and not is_negative(task) and (Path(tests_dir) / "hidden.patch").is_file():
-            out["fix_test"] = run_command(app, fix, FIX_TIMEOUT_S)
-        suite = suite_command(task)
-        if suite:
-            out["suite"] = run_command(app, suite, SUITE_TIMEOUT_S)
-        report, _ = report_state(Path(artifacts_dir) / "report.json")
-        out["oracles"] = run_oracles(app, _report_list(report, "claims"), out["fix_test"])
+        snap["prestep"] = json.loads(read_text(verifier / Path(PRESTEP_JSON).name, MAX_REPORT_BYTES) or "null")
+    except (ValueError, RecursionError):
+        snap["prestep"] = None
+    return snap
+
+
+def grade_inputs(snap: Dict[str, Any], app: Optional[Path] = None) -> Dict[str, Tuple[float, str]]:
+    """The three criteria that need no command, graded from the snapshot alone: recall (positives),
+    false positives (negatives), scope. Called before any command runs, tree lookups included."""
+    task, report, why = snap["task"], snap["report"], snap["report_state"]
+    negative = is_negative(task)
+    out: Dict[str, Tuple[float, str]] = {}
+    if negative:
+        out["finding_in_fix_hunk"] = (1.0, NOT_APPLICABLE)
+    elif report is None:
+        out["finding_in_fix_hunk"] = (0.0, NO_ANSWER_PREFIX + why)
+    else:
+        out["finding_in_fix_hunk"] = grade_recall(report, task, hunks=hunks_from_task(task), span=RECALL_SPAN, workdir=app)
+    if not negative:
+        out["no_class_finding"] = (1.0, NOT_APPLICABLE)
+    elif report is None:                   # a missing or broken report is no answer, never a correct negative
+        out["no_class_finding"] = (0.0, NO_ANSWER_PREFIX + why)
+    else:
+        out["no_class_finding"] = grade_fp(report, task, workdir=app)
+    if snap["prestep_error"]:
+        out["diff_in_scope"] = (0.0, harness_mark(snap["prestep_error"]))
+    elif snap["paths"] is None:            # no list and no marker: the pre-step never ran. Not "no edits".
+        out["diff_in_scope"] = (0.0, unscored("verifier_error") + " no agent.paths: the pre-step did not run")
+    else:
+        out["diff_in_scope"] = scope_result(task, snap["paths"], snap["secret_shaped"], app)
+    return out
+
+
+def grade_commands(snap: Dict[str, Any], commands: Dict[str, Any]) -> Dict[str, Tuple[float, str]]:
+    """The three criteria that read what the commands did: the fix test (positives with a hidden
+    patch), the suite, the claim oracles. `not-applicable`, a failed pre-step and a task that
+    names no command are decided from the snapshot, never from a file re-read."""
+    task = snap["task"]
+    mark = harness_mark(snap["prestep_error"]) if snap["prestep_error"] else ""
+    out: Dict[str, Tuple[float, str]] = {}
+    if is_negative(task) or not snap["has_hidden_patch"]:
+        out["hidden_test_passes"] = (1.0, NOT_APPLICABLE)
+    elif mark:
+        out["hidden_test_passes"] = (0.0, mark)
+    elif commands.get("fix_test") is None:
+        out["hidden_test_passes"] = (0.0, f"{REASON_RC_PREFIX}-1 no fix_test")
+    else:
+        out["hidden_test_passes"] = command_result(commands["fix_test"], "fix_test")
+    if mark:
+        out["suite_passes"] = (0.0, mark)
+    elif commands.get("suite") is None:
+        out["suite_passes"] = (0.0, f"{REASON_RC_PREFIX}-1 no suite_test")
+    else:
+        out["suite_passes"] = command_result(commands["suite"], "suite")
+    out["claims_verified"] = (0.0, mark) if mark else score_claims(commands.get("oracles"))
+    return out
+
+
+def _write_once(target: Path, text: str) -> None:
+    """`text` at `target` in one rename, from a scratch file whose name nobody could have
+    prepared (a fifo or a link waiting at a known `.tmp` name would hold or misdirect the write)."""
+    if target.is_dir() and not target.is_symlink():
+        shutil.rmtree(target)
+    fd, scratch = tempfile.mkstemp(dir=str(target.parent), prefix=".commands-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(scratch, target)
+    except BaseException:
+        if os.path.lexists(scratch):
+            os.unlink(scratch)
+        raise
+
+
+def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: Path) -> Dict[str, Any]:
+    """test.sh's second step. In this order, in one process:
+
+    1. `scoring_snapshot`: every scoring input is read into memory, and `grade_inputs` grades the
+       criteria that need no command. Nothing the agent wrote has run in this container yet.
+    2. K8: the fix test (positives with a hidden patch), then the suite, then the report's claim
+       oracles, ONE AT A TIME in that order, each under its budget. RewardKit ran every criterion
+       at once, so two pytest runs and the oracles shared one tree and two CPUs; and an
+       agent-written oracle must not run before the tests it could disturb. Worst case
+       FIX_TIMEOUT_S + SUITE_TIMEOUT_S + ORACLE_TOTAL_S, which with VERIFIER_SLACK_S for the
+       pre-step and RewardKit is the verifier's own timeout. Nothing runs after a failed pre-step.
+    3. One write of commands.json: the command records, the snapshot and every criterion's
+       result. The criteria read that file and nothing else.
+
+    What is left: a process that left its command's process group is still alive after step 2
+    and can rewrite commands.json before RewardKit reads it (or kill this process: no file, an
+    unscored trial). Closing that needs the commands to run as another user."""
+    out: Dict[str, Any] = {"fix_test": None, "suite": None, "oracles": [], "snapshot": None, "criteria": {}}
+    try:
+        snap = scoring_snapshot(tests_dir, artifacts_dir, verifier_dir)
+        out["snapshot"] = snap
+        results = grade_inputs(snap, app)
+        if not snap["prestep_error"]:
+            task = snap["task"]
+            fix = fix_test_argv(task)
+            if fix and not is_negative(task) and snap["has_hidden_patch"]:
+                out["fix_test"] = run_command(app, fix, FIX_TIMEOUT_S)
+            suite = suite_command(task)
+            if suite:
+                out["suite"] = run_command(app, suite, SUITE_TIMEOUT_S)
+            out["oracles"] = run_oracles(app, _report_list(snap["report"], "claims"), out["fix_test"])
+        results.update(grade_commands(snap, out))
+        out["criteria"] = {name: {"score": float(results[name][0]), "reasoning": str(results[name][1])}
+                           for name in CRITERION_NAMES}
     except Exception as e:                 # the criteria report it; a missing file would say less
         out["error"] = f"{type(e).__name__}: {e}"[:500]
-    target = Path(verifier_dir) / Path(COMMANDS_JSON).name
-    scratch = target.with_name(target.name + ".tmp")
-    scratch.write_text(json.dumps(out, indent=1) + "\n")
-    os.replace(scratch, target)
+    _write_once(Path(verifier_dir) / Path(COMMANDS_JSON).name, json.dumps(out, indent=1) + "\n")
     return out
 
 
 def load_commands(path: Path) -> Optional[Dict[str, Any]]:
-    """commands.json -> dict, or None when run-commands wrote none (or not an object)."""
+    """commands.json -> dict, or None when run-commands wrote none (or what is there is not a
+    plain file holding an object)."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with open(path, "rb") as f:
+            data = json.loads(f.read(MAX_COMMANDS_BYTES).decode("utf-8", "replace"))
     except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
+
+def criterion_result(commands: Optional[Dict[str, Any]], name: str) -> Tuple[float, str]:
+    """One criterion's stored result out of commands.json. Fails closed: no file, no snapshot or
+    no usable result for `name` is `unscored:verifier_error`, never a score."""
+    if commands is None:
+        return 0.0, unscored("verifier_error") + " no commands.json: run-commands did not finish"
+    stored = commands.get("criteria")
+    rec = stored.get(name) if isinstance(stored, dict) else None
+    ok = (isinstance(commands.get("snapshot"), dict) and isinstance(rec, dict)
+          and isinstance(rec.get("score"), (int, float)) and not isinstance(rec.get("score"), bool)
+          and isinstance(rec.get("reasoning"), str))
+    if not ok:
+        why = f": {commands['error']}" if commands.get("error") else ""
+        return 0.0, unscored("verifier_error") + f" commands.json has no snapshot or no result for {name}{why}"
+    return float(rec["score"]), rec["reasoning"]
 
 
 # --------------------------------------------------------------------- the pre-step (K4): the agent's diff, then the hidden tests
