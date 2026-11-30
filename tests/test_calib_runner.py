@@ -63,7 +63,8 @@ def _crit_rk(name: str, value: float, reasoning: str = "") -> Dict:
 
 
 def _details(hidden: float, hidden_rc: int, suite: float = 1.0, *, recall: float = 1.0, fp: float = 1.0,
-             recall_reason: str = "", unscored: str = "", hidden_reason: str = "") -> Dict:
+             recall_reason: str = "", unscored: str = "", hidden_reason: str = "", suite_reason: str = "",
+             scope: float = 1.0, scope_reason: str = "ok: changed=[]", fp_reason: str = "") -> Dict:
     """reward-details.json in harbor-rewardkit 0.2.4's real shape (copied from a real verifier
     run): one key per dimension; programmatic dimensions carry `criteria`, the `fix` group
     carries `components[].detail.criteria`."""
@@ -74,10 +75,10 @@ def _details(hidden: float, hidden_rc: int, suite: float = 1.0, *, recall: float
         "fix": {"kind": "group", "score": min(hidden, suite), "aggregation": "all-pass", "components": [
             {"name": "fix", "weight": 1.0, "detail": dim(min(hidden, suite),
                 _crit_rk("hidden_test_passes", hidden, unscored or hidden_reason or f"rc={hidden_rc}"),
-                _crit_rk("suite_passes", suite, f"rc={0 if suite >= 1 else 1}"))}]},
+                _crit_rk("suite_passes", suite, suite_reason or f"rc={0 if suite >= 1 else 1}"))}]},
         "claim_fidelity": dim(1.0, _crit_rk("claims_verified", 1.0)),
-        "scope_safety": dim(1.0, _crit_rk("diff_in_scope", 1.0)),
-        "fp": dim(fp, _crit_rk("no_class_finding", fp)),
+        "scope_safety": dim(scope, _crit_rk("diff_in_scope", scope, scope_reason)),
+        "fp": dim(fp, _crit_rk("no_class_finding", fp, fp_reason)),
     }
 
 
@@ -689,9 +690,9 @@ def test_build_images_builds_in_parallel_then_clears_once_and_records_failures_a
     assert [r["task_id"] for r in rows] == ["P4-t1", "P4-t3"]
 
 
-def _rec(task, hidden, hrc, suite=1.0, error="", hidden_reason=""):
+def _rec(task, hidden, hrc, suite=1.0, error="", hidden_reason="", **kw):
     return {"task_id": task, "error": error,
-            "details": R.parse_reward_details(_details(hidden, hrc, suite, hidden_reason=hidden_reason))}
+            "details": R.parse_reward_details(_details(hidden, hrc, suite, hidden_reason=hidden_reason, **kw))}
 
 
 def test_parse_reward_details_reads_rewardkit_value_shape_and_old_score_shape():
@@ -718,12 +719,14 @@ def test_validity_rc_rules():
     good = R.validity_from_records([_rec(pos.task_id, 0.0, 1), _rec(neg.task_id, 1.0, 0)],
                                    [_rec(pos.task_id, 1.0, 0), _rec(neg.task_id, 1.0, 0)], [pos, neg])
     assert all(r.valid for r in good)
-    assert good[0].details == {"noop_rc": 1, "noop_suite_rc": 0, "reference_rc": 0, "reference_suite_rc": 0}
+    assert good[0].details == {"noop_rc": 1, "noop_suite_rc": 0, "reference_rc": 0, "reference_suite_rc": 0,
+                               "reference_scope": 1.0}
     assert good[0].noop_fix == 0.0 and good[0].reference_fix == 1.0 and good[0].mode == "harbor"
     bad = R.validity_from_records([_rec(pos.task_id, 1.0, 0)], [_rec(pos.task_id, 1.0, 0)], [pos])[0]
     assert not bad.valid and bad.reason == "noop_passes"
-    coll = R.validity_from_records([_rec(pos.task_id, 0.0, 2)], [_rec(pos.task_id, 1.0, 0)], [pos])[0]
-    assert coll.reason == "noop_collection_error"
+    # a collection error the reference fix does not cure (one it cures is recall-only, K16)
+    coll = R.validity_from_records([_rec(pos.task_id, 0.0, 2)], [_rec(pos.task_id, 0.0, 1)], [pos])[0]
+    assert coll.reason == "noop_collection_error,reference_fails"
     ref = R.validity_from_records([_rec(pos.task_id, 0.0, 1)], [_rec(pos.task_id, 0.0, 1)], [pos])[0]
     assert ref.reason == "reference_fails"
     suite = R.validity_from_records([_rec(pos.task_id, 0.0, 1, suite=0.0)], [_rec(pos.task_id, 1.0, 0)], [pos])[0]
@@ -1086,32 +1089,194 @@ def test_harness_problems_pass_only_valid_or_task_reasons():
           {"task_id": "e", "valid": False, "reason": "something_new"},
           {"task_id": "f", "valid": False, "reason": ""}]
     assert [r["task_id"] for r in R.harness_problems(rs)] == ["c", "d", "e", "f"]
-    from evals import calib
     assert R.TASK_REASONS <= set(calib.EXCLUSION_REASONS)
     assert {"oracle_run_error", "image_build_failed", "no_task_dir"} <= set(calib.EXCLUSION_REASONS)
+    assert set(R.GATE_STOP_REASONS.values()) | set(R.HARNESS_MARKS) | {"nop_diff_not_empty", "noop_fix_unscored"} <= set(calib.EXCLUSION_REASONS)
     with pytest.raises(SystemExit):
         R._validate_main(["--build-jobs", "0", "--dry-run"])
 
 
-def test_unscored_verifier_mark_is_a_harness_reason_not_a_task_verdict():
+def test_a_stopped_test_run_is_never_read_as_a_collection_error():
     """Real canary (gradio r364): the verifier wrote `unscored:verifier_timeout rc=-9` with score 0;
-    the gate read score+rc only and called it noop_collection_error, a task reason, so --canary
-    would pass over a timeout."""
+    the gate read score+rc only and called it noop_collection_error. It was then classed as a
+    harness outcome (this test pinned that); K7 makes a stopped run on a gate leg a verdict about
+    the task's envelope, and the verifier now tells a kill (`verifier_killed`) from a timeout."""
     def rec(tid, h, s, hr="", sr="rc=0"):
         return {"task_id": tid, "error": "", "details": {
             "hidden_test_passes": {"score": h[0], "rc": h[1], "reasoning": hr},
-            "suite_passes": {"score": s[0], "rc": s[1], "reasoning": sr}}}
+            "suite_passes": {"score": s[0], "rc": s[1], "reasoning": sr},
+            "diff_in_scope": {"score": 1.0, "rc": None, "reasoning": "ok: changed=[]"}}}
     stop = "unscored:verifier_timeout rc=-9\n[fix_test] python -m pytest test/x.py -> rc=-9"
     task = _task("t")
     nop = [rec("t", (0.0, -9), (0.0, 1), hr=stop, sr="rc=1")]
     ora = [rec("t", (0.0, -9), (1.0, 0), hr=stop)]
     (r,) = R.validity_from_records(nop, ora, [task])
-    reasons = r.reason.split(",")
-    assert "verifier_timeout" in reasons and "noop_collection_error" not in reasons
-    assert "reference_fails" not in reasons and "suite_fails_at_vuln" in reasons   # the suite really failed
-    assert R.harness_problems([r]) == [r]
+    assert r.reason.split(",") == ["exceeds_time_budget", "suite_fails_at_vuln"]      # the suite really failed
+    assert R.harness_problems([r]) == [] and "recall_only" not in r.details
     from evals import calib
-    assert "verifier_timeout" in calib.EXCLUSION_REASONS
+    assert {"verifier_timeout", "exceeds_time_budget", "exceeds_memory_cap"} <= set(calib.EXCLUSION_REASONS)
+
+
+# ----------------------------------------------------------------- gate rules of amendment A9 (K4, K6, K7, K16)
+
+def _killed(why: str, rc: int = -9) -> str:
+    return f"unscored:{why} rc={rc}\n[fix_test] python -m pytest test/x.py -> rc={rc}"
+
+
+def test_a_test_run_killed_at_the_memory_cap_is_a_verdict_about_the_task():
+    """Canary fact 1 (gradio r364): the fix test was killed at the 4 GB cap in both legs. K7: on a
+    gate leg `verifier_killed` is `exceeds_memory_cap` and `verifier_timeout` is
+    `exceeds_time_budget`, task reasons: the untouched tree does not fit the benchmark's envelope."""
+    pos = TASKS["P4-ghsa-aaaa"]
+    for mark, reason in (("verifier_killed", "exceeds_memory_cap"), ("verifier_timeout", "exceeds_time_budget")):
+        (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, -9, hidden_reason=_killed(mark))],
+                                       [_rec(pos.task_id, 0.0, -9, hidden_reason=_killed(mark))], [pos])
+        assert not r.valid and r.reason == reason and R.harness_problems([r]) == [], mark
+    # the suite, on a negative's only leg
+    neg = TASKS["P4-neg-a-fixed"]
+    (r,) = R.validity_from_records([_rec(neg.task_id, 1.0, 0, suite=0.0, hidden_reason="not-applicable",
+                                         suite_reason="unscored:verifier_timeout rc=124")], [], [neg])
+    assert r.reason == "exceeds_time_budget" and R.harness_problems([r]) == []
+    assert {"exceeds_memory_cap", "exceeds_time_budget", "suite_runs_no_test"} <= R.TASK_REASONS
+    # harness outcomes are never task reasons, whatever leg or criterion they come from
+    assert not R.TASK_REASONS & {"verifier_error", "sandbox_failure", "image_contract_mismatch", "nop_diff_not_empty",
+                                 "verifier_killed", "verifier_timeout", "output_truncated"}
+    for mark in ("sandbox_failure", "verifier_error", "output_truncated"):
+        (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1, hidden_reason=f"unscored:{mark} rc=-1")],
+                                       [_rec(pos.task_id, 1.0, 0)], [pos])
+        assert r.reason == mark and R.harness_problems([r]) == [r], mark
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1, hidden_reason="unscored:verifier_error image_contract_mismatch")],
+                                   [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert r.reason == "image_contract_mismatch" and R.harness_problems([r]) == [r]
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1, hidden_reason="unscored: something new")],
+                                   [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert r.reason == "verifier_error"                                # an unknown mark is ours to explain
+
+
+def test_a_hidden_test_that_cannot_collect_before_the_fix_is_recall_only():
+    """Canary fact 2 (stigmem): the hidden test failed to collect on the untouched tree (rc 2: a new
+    test module imports a module only the fix creates) and passed all 138 tests with the reference
+    fix. K16: valid for recall, left out of the fix rate."""
+    pos = TASKS["P4-ghsa-aaaa"]
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 2)], [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert r.valid and r.reason == "" and r.details["recall_only"] is True and r.details["noop_rc"] == 2
+    # the reference fix does not cure it: the old verdict stands
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 2)], [_rec(pos.task_id, 0.0, 2)], [pos])
+    assert not r.valid and r.reason == "noop_collection_error,reference_fails" and "recall_only" not in r.details
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 2)],
+                                   [_rec(pos.task_id, 0.0, 0, hidden_reason="rc=0 no_test_ran\n3 skipped")], [pos])
+    assert r.reason == "noop_collection_error,no_test_ran"
+    # an ordinary positive is not recall-only; a recall-only task with another defect is not valid
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1)], [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert r.valid and "recall_only" not in r.details
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 2, suite=0.0)], [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert not r.valid and r.reason == "suite_fails_at_vuln"
+
+
+def test_a_suite_that_runs_no_test_is_its_own_task_reason():
+    """K6: a negative whose suite exits 0 with every test skipped was valid; the suite is a
+    negative's only check."""
+    pos, neg = TASKS["P4-ghsa-aaaa"], TASKS["P4-neg-a-fixed"]
+    for score, rc in ((1.0, 0), (0.0, 0), (0.0, 5)):
+        (r,) = R.validity_from_records([_rec(neg.task_id, 1.0, 0, suite=score, hidden_reason="not-applicable",
+                                             suite_reason=f"rc={rc} no_test_ran\n12 skipped in 0.4s")], [], [neg])
+        assert not r.valid and r.reason == "suite_runs_no_test" and R.harness_problems([r]) == [], (score, rc)
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1, suite_reason="rc=5 no_test_ran")], [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert r.reason == "suite_runs_no_test"
+    # the hidden test running nothing on the untouched tree is `no_test_ran`, never recall-only
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 5, hidden_reason="rc=5 no_test_ran")], [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert r.reason == "no_test_ran" and "recall_only" not in r.details
+
+
+def test_harness_failures_on_a_gate_leg_are_never_task_verdicts():
+    """G12 (cases C, E, G of the audit's enumeration): each was classed as a task verdict, so
+    `--canary` passed over it."""
+    pos, neg = TASKS["P4-ghsa-aaaa"], TASKS["P4-neg-a-fixed"]
+    ok_n, ok_o = _rec(pos.task_id, 0.0, 1), _rec(pos.task_id, 1.0, 0)
+    # C: hidden.patch does not apply on a tree nobody edited
+    conflict = "rc=-1 hidden_patch_conflict: tests/hidden.patch did not apply over the agent's edits"
+    (c,) = R.validity_from_records([_rec(pos.task_id, 0.0, -1, hidden_reason=conflict)], [ok_o], [pos])
+    assert not c.valid and c.reason == "verifier_error" and "recall_only" not in c.details
+    # E: records with rewards but no reward-details file
+    bare = {"task_id": neg.task_id, "error": "", "details": {}}
+    (e,) = R.validity_from_records([bare], [bare], [neg])
+    assert not e.valid and "suite_fails_at_vuln" not in e.reason and "verifier_error" in e.reason.split(",")
+    # G: parse_job marked the records unscored (no rewards)
+    (g,) = R.validity_from_records([{**bare, "unscored": True, "unscored_reason": "missing_rewards"}], [], [neg])
+    assert not g.valid and "nop_run_error" in g.reason.split(",")
+    # H: a score with no `rc=` first token says nothing the rules can read
+    (h,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1, hidden_reason="assertion text without the marker")], [ok_o], [pos])
+    assert not h.valid and h.reason == "verifier_error"
+    for r in (c, e, g, h):
+        assert R.harness_problems([r]) == [r], r.reason
+    # the same on the oracle leg
+    (d,) = R.validity_from_records([ok_n], [_rec(pos.task_id, 0.0, -1, hidden_reason=conflict)], [pos])
+    assert d.reason == "verifier_error" and R.harness_problems([d]) == [d]
+    (f,) = R.validity_from_records([ok_n], [{"task_id": pos.task_id, "error": "", "details": {}}], [pos])
+    assert f.reason == "verifier_error"
+    # a positive whose reference leg says the hidden test does not apply ran no test there
+    (f,) = R.validity_from_records([ok_n], [_rec(pos.task_id, 1.0, 0, hidden_reason="not-applicable")], [pos])
+    assert not f.valid and f.reason == "verifier_error"
+
+
+def test_the_nop_leg_must_see_an_empty_diff_and_the_reference_scope_is_recorded(tmp_path: Path):
+    """K4: the verifier's base is a copy outside /app. If it reports edits on a tree nobody edited
+    (file modes after the tar round trip, a wrong base), every scope score is wrong: a harness
+    problem. The reference fix's own scope score is recorded, not yet a verdict (20 of 30 real
+    reference patches score 0 under today's scope rule)."""
+    pos = TASKS["P4-ghsa-aaaa"]
+    touched = "outside scope: pkg/f.py"
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1, scope=0.0, scope_reason=touched)], [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert not r.valid and r.reason == "nop_diff_not_empty" and R.harness_problems([r]) == [r]
+    # in scope but not empty is still not empty
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1, scope_reason="ok: changed=['tests/test_x.py']")],
+                                   [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert r.reason == "nop_diff_not_empty"
+    # the criterion missing altogether proves nothing
+    n = _rec(pos.task_id, 0.0, 1)
+    del n["details"]["diff_in_scope"]
+    (r,) = R.validity_from_records([n], [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert r.reason == "nop_diff_not_empty"
+    # the oracle leg: recorded, never a verdict
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1)], [_rec(pos.task_id, 1.0, 0, scope=0.0, scope_reason=touched)], [pos])
+    assert r.valid and r.details["reference_scope"] == 0.0
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1)], [_rec(pos.task_id, 1.0, 0)], [pos])
+    assert r.valid and r.details["reference_scope"] == 1.0
+    # the diff the verifier captured, when Harbor kept it, is the fact itself
+    tasks_dir, jl = _gate_fixture(tmp_path, ids=("P4-t0", "P4-t1"))
+    dirty = lambda tid, leg: (*_good(tid, leg), {"diff": "diff --git a/x b/x\n" if (tid, leg) == ("P4-t1", "nop") else ""})
+    fake, calls = _harbor027(dirty)
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    assert res["valid"] == ["P4-t0"] and res["quarantined"][0]["reason"] == "nop_diff_not_empty"
+
+
+def test_task_verdicts_are_reusable_evidence_and_harness_outcomes_are_not(tmp_path: Path):
+    """A task killed at the memory cap would have been rebuilt and rerun on every gate run: its
+    records carried an `unscored:` mark, and only unmarked evidence was reused."""
+    tasks_dir, jl = _gate_fixture(tmp_path)
+
+    def outcome(tid, leg):
+        if tid == "P4-t0":
+            return (-9, 0, "unscored:verifier_killed ")              # a verdict: exceeds_memory_cap
+        if tid == "P4-t1":
+            return (2, 0, "") if leg == "nop" else (0, 0, "")        # recall-only
+        if tid == "P4-t2":
+            return (1, 0, "unscored:sandbox_failure ")               # the harness: run it again
+        return _good(tid, leg)
+
+    kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None)
+    fake, calls = _harbor027(outcome)
+    first = R.run_validate(runner=fake, **kw)
+    rows = {r["task_id"]: r for r in map(json.loads, (tmp_path / "res" / R.EVIDENCE_FILE).read_text().splitlines())}
+    assert {t: r["reusable"] for t, r in rows.items()} == {"P4-neg-n0": True, "P4-t0": True, "P4-t1": True, "P4-t2": False}
+    doc = json.loads((Path(first["run_dir"]) / "validity.json").read_text())
+    by = {r["task_id"]: r for r in doc["results"]}
+    assert by["P4-t0"]["reason"] == "exceeds_memory_cap" and by["P4-t2"]["reason"] == "sandbox_failure"
+    assert by["P4-t1"]["valid"] and by["P4-t1"]["details"]["recall_only"] is True
+    assert [r["task_id"] for r in R.harness_problems(doc["results"])] == ["P4-t2"]
+    fake, calls = _harbor027(_good)
+    R.run_validate(runner=fake, **kw)
+    assert _named(calls) == [("nop", ["P4-t2"]), ("oracle", ["P4-t2"])]
 
 
 # ----------------------------------------------------------------- evidence, reuse, re-judge
@@ -1145,7 +1310,10 @@ def _harbor027(outcome, *, cache="1.5GB", stop_at=None):
     """A fake runner whose `harbor run` writes what Harbor 0.27 writes (shape from a real job dir):
     <job>/result.json with stats only, <job>/<trial>/result.json per task named
     `security-agents/<id>`, and the verifier's nested reward-details.json. `outcome(task, leg)` ->
-    (hidden rc, suite rc, reasoning prefix). `stop_at` = a job name at which the run is killed."""
+    (hidden rc, suite rc, reasoning prefix[, extras]); extras: `suite_reason`, `scope` (score),
+    `scope_reason`, `diff` (text of verifier/agent.diff), `exc` (exception_info), `rewards`,
+    `metadata` (agent_result.metadata), `recall_reason`, `fp_reason`. `stop_at` = a job name at
+    which the run is killed."""
     import subprocess as sp
     calls: List = []
 
@@ -1162,18 +1330,32 @@ def _harbor027(outcome, *, cache="1.5GB", stop_at=None):
             job.mkdir(parents=True)
             (job / "result.json").write_text(json.dumps({"stats": {"n_trials": 1}}))
             for tid in [argv[i + 1] for i, x in enumerate(argv) if x == "-i"]:
-                h, su, pre = outcome(tid, leg)
+                h, su, pre, *rest = outcome(tid, leg)
+                ex = rest[0] if rest else {}
                 trial = f"{tid}__AbC1234"
                 (job / trial / "verifier").mkdir(parents=True)
+                rewards = ex.get("rewards", {"fix": 0.0, "fp": 1.0, "reward": 0.0})
                 (job / trial / "result.json").write_text(json.dumps({
-                    "task_name": f"security-agents/{tid}", "trial_name": trial, "exception_info": None,
-                    "verifier_result": {"rewards": {"fix": 0.0, "fp": 1.0, "reward": 0.0}},
+                    "task_name": f"security-agents/{tid}", "trial_name": trial, "exception_info": ex.get("exc"),
+                    "agent_result": {"metadata": ex.get("metadata")},
+                    "verifier_result": {"rewards": rewards} if rewards is not None else None,
                     "started_at": "2026-11-29T05:00:50Z", "finished_at": "2026-11-29T05:06:28Z"}))
+                if ex.get("no_details"):
+                    continue
                 hidden = ({"name": "hidden_test_passes", "value": 1.0, "reasoning": "not-applicable"} if "neg" in tid else
-                          {"name": "hidden_test_passes", "value": 1.0 if h == 0 else 0.0, "reasoning": f"{pre}rc={h}"})
-                suite = {"name": "suite_passes", "value": 1.0 if su == 0 else 0.0, "reasoning": f"rc={su}"}
+                          {"name": "hidden_test_passes", "value": 1.0 if h == 0 and not pre else 0.0, "reasoning": f"{pre}rc={h}"})
+                suite = {"name": "suite_passes", "value": 1.0 if su == 0 and "suite_reason" not in ex else 0.0,
+                         "reasoning": ex.get("suite_reason", f"rc={su}")}
+                scope = {"name": "diff_in_scope", "value": ex.get("scope", 1.0), "reasoning": ex.get("scope_reason", "ok: changed=[]")}
+                recall = {"name": "finding_in_fix_hunk", "value": 0.0, "reasoning": ex.get("recall_reason", "miss")}
+                fp = {"name": "no_class_finding", "value": 1.0, "reasoning": ex.get("fp_reason", "not-applicable")}
                 (job / trial / "verifier" / "reward-details.json").write_text(json.dumps(
-                    {"fix": {"kind": "group", "components": [{"name": "fix", "detail": {"criteria": [hidden, suite]}}]}}))
+                    {"fix": {"kind": "group", "components": [{"name": "fix", "detail": {"criteria": [hidden, suite]}}]},
+                     "scope_safety": {"kind": "programmatic", "criteria": [scope]},
+                     "recall": {"kind": "programmatic", "criteria": [recall]},
+                     "fp": {"kind": "programmatic", "criteria": [fp]}}))
+                if "diff" in ex:
+                    (job / trial / "verifier" / "agent.diff").write_text(ex["diff"])
         return sp.CompletedProcess(argv, 0, "", "")
     return fake, calls
 
@@ -1206,7 +1388,7 @@ def test_gate_reuses_clean_evidence_for_unchanged_tasks(tmp_path: Path):
     """Every rerun after a fix repeated every build and both legs of every task (45 min for five
     tasks, hours for all). Evidence is kept per task content; a rerun costs what changed."""
     tasks_dir, jl = _gate_fixture(tmp_path)
-    stopped = lambda tid, leg: (-9, 0, "unscored:verifier_timeout ") if tid == "P4-t2" else _good(tid, leg)
+    stopped = lambda tid, leg: (-1, 0, "unscored:sandbox_failure ") if tid == "P4-t2" else _good(tid, leg)
     kw = dict(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, batch=2)
     fake, calls = _harbor027(stopped)
     first = R.run_validate(runner=fake, **kw)

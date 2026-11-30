@@ -71,8 +71,9 @@ from ..agent.types import SCORE_NAMES, SPLITS, Task, ValidityResult
 from ..metrics import fmt_ci, fpr, pass_at_k, pass_pow_k, wilson_ci
 from ..registry import canary as registry_canary
 from ..run import RESULTS, git_sha, make_run_id, toolkit_version
-from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, EVAL_ID, HARBOR_VERSION, REGISTRY_FILE, REPO,
-               REWARD_DIMENSIONS, SELECTION_FILE, TASKS_DIR, TASKS_JSONL)
+from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, EVAL_ID, HARBOR_VERSION, NO_ANSWER_PREFIX, NO_TEST_RAN,
+               NOT_APPLICABLE, REASON_RC_PREFIX, REGISTRY_FILE, REPO, REWARD_DIMENSIONS, SELECTION_FILE, TASKS_DIR,
+               TASKS_JSONL, UNSCORED_PREFIX)
 from . import split as splitmod
 from .sast_host import _sast_main
 from .stats import clustered_stderr, compare, per_task_pass, power_note
@@ -352,6 +353,7 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
                 details = {}
         unscored, reason = unscored_state(exc_type, rewards, details)
         info = tr.get("agent_info") or {}
+        diff_file = job_dir / trial_name / "verifier" / "agent.diff"
         out.append({
             "task_id": task_id, "trial": counter[task_id], "trial_name": trial_name,
             "value": rewards, "rewards": rewards,
@@ -361,6 +363,8 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
                          "agent_version": info.get("version"), "exception_type": exc_type or None},
             "unscored": unscored, "unscored_reason": reason,
             "details": details,
+            # bytes of the diff the verifier captured (K4), None when Harbor kept no such file
+            "agent_diff_bytes": diff_file.stat().st_size if diff_file.is_file() else None,
             "cost_usd": float(ar.get("cost_usd") or 0.0),
             "tokens": {"input": int(ar.get("n_input_tokens") or 0), "cache": int(ar.get("n_cache_tokens") or 0),
                        "output": int(ar.get("n_output_tokens") or 0)},
@@ -874,29 +878,127 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
 
 # ----------------------------------------------------------------- calib-validate
 
-def _crit(rec: Dict, name: str) -> Tuple[Optional[float], Optional[int]]:
-    d = (rec.get("details") or {}).get(name) or {}
-    return (d.get("score"), d.get("rc")) if d else (None, None)
+#: K7. What a verifier's "this command did not complete" mark means on a gate leg. Nobody edited
+#: the tree on these legs, so a test run killed at the memory cap or stopped at its time budget is
+#: a fact about the task: it does not fit the benchmark's envelope. (The first canary read a
+#: killed run as noop_collection_error, then as a harness outcome; gradio's fix test is killed at
+#: the 4 GB cap on both legs, every time.)
+GATE_STOP_REASONS = {"verifier_killed": "exceeds_memory_cap", "verifier_timeout": "exceeds_time_budget"}
+#: Marks that are ours to fix, on any leg and any criterion (K7).
+HARNESS_MARKS = ("sandbox_failure", "verifier_error", "image_contract_mismatch", "output_truncated")
+FIX_CRITERIA = ("hidden_test_passes", "suite_passes")
+_FIRST_RC = re.compile(r"rc=(-?\d+)$")
 
 
-def _reasoning(rec: Dict, name: str) -> str:
-    return str(((rec.get("details") or {}).get(name) or {}).get("reasoning") or "")
+def criterion_fact(rec: Dict, name: str) -> Dict[str, Any]:
+    """One criterion of one record, read by the first token of its reasoning and nothing else
+    (the A9 grammar in evals/calib/__init__.py) -> {state, score, rc, why, no_test}:
+
+        absent     the record has no such criterion
+        ran        `rc=<n>`: the command completed; `no_test` when `no_test_ran` follows on the line
+        stopped    `unscored:<why>`: it did not complete; `why` is the mark (verifier_error when unknown)
+        n/a        `not-applicable`
+        malformed  anything else: a score the rules cannot interpret
+
+    A `hidden_patch_conflict` line is `stopped` with verifier_error: after K4 the verifier resets
+    the paths the hidden patch names before applying it, so a conflict is never the tree's doing."""
+    d = (rec.get("details") or {}).get(name)
+    fact: Dict[str, Any] = {"state": "absent", "score": None, "rc": None, "why": "", "no_test": False}
+    if not d:
+        return fact
+    fact["score"], fact["rc"] = d.get("score"), d.get("rc")
+    line = (str(d.get("reasoning") or "").splitlines() or [""])[0]
+    tokens = line.split()
+    first = tokens[0] if tokens else ""
+    if first.startswith(UNSCORED_PREFIX):
+        why = first[len(UNSCORED_PREFIX):]
+        if "image_contract_mismatch" in tokens[:2]:
+            why = "image_contract_mismatch"
+        fact.update(state="stopped", why=why if why in GATE_STOP_REASONS or why in HARNESS_MARKS else "verifier_error")
+    elif "hidden_patch_conflict" in line:
+        fact.update(state="stopped", why="verifier_error")
+    elif first == NOT_APPLICABLE:
+        fact["state"] = "n/a"
+    elif first.startswith(REASON_RC_PREFIX) and _FIRST_RC.match(first):
+        fact.update(state="ran", rc=int(_FIRST_RC.match(first).group(1)), no_test=NO_TEST_RAN in tokens[1:])
+    else:
+        fact["state"] = "malformed"
+    return fact
 
 
-def _unscored(rec: Dict, name: str) -> str:
-    """The verifier's own "this run was stopped, not judged" mark (`unscored:<reason> ...`, e.g.
-    verifier_timeout at rc -9), or "". Reading only score and rc turned a timeout into
-    noop_collection_error, a task reason, so a canary passed over it."""
-    r = _reasoning(rec, name)
-    return r.split()[0].split(":", 1)[1] if r.startswith("unscored:") else ""
+def _nop_diff_empty(rec: Dict) -> bool:
+    """K4: did the verifier see an untouched tree? The captured diff's size when Harbor kept the
+    file, else the scope criterion saying it changed nothing. No such statement is not "empty"."""
+    size = rec.get("agent_diff_bytes")
+    if size is not None:
+        return size == 0
+    d = (rec.get("details") or {}).get("diff_in_scope") or {}
+    return float(d.get("score") or 0.0) >= 1.0 and str(d.get("reasoning") or "").startswith("ok: changed=[]")
+
+
+def _leg_reasons(rec: Dict, leg: str, is_negative: bool, cures_collection: bool) -> Tuple[List[str], bool]:
+    """The reasons one gate leg gives (`leg` nop | oracle) -> (reasons, recall_only). A reason is
+    a task verdict only when the command completed, or was stopped by the envelope (K7); a missing
+    criterion, an uninterpretable one, a harness mark and a run error are harness reasons."""
+    run_error = "nop_run_error" if leg == "nop" else "oracle_run_error"
+    reasons: List[str] = []
+    facts = {name: criterion_fact(rec, name) for name in (rec.get("details") or {})}
+    stopped = [f for f in facts.values() if f["state"] == "stopped"]
+    if rec.get("error") or (rec.get("unscored") and not stopped):   # Harbor's exception, or no rewards at all
+        reasons.append(run_error)
+    for name, f in facts.items():                                  # a mark on any other criterion is the harness
+        if f["state"] == "stopped" and name not in FIX_CRITERIA:
+            reasons.append(f["why"] if f["why"] in HARNESS_MARKS else "verifier_error")
+    recall_only = False
+    h, s = criterion_fact(rec, "hidden_test_passes"), criterion_fact(rec, "suite_passes")
+    if h["state"] == "stopped":
+        reasons.append(GATE_STOP_REASONS.get(h["why"], h["why"]))
+    elif not is_negative:
+        if h["state"] == "absent":
+            reasons.append("noop_fix_unscored" if leg == "nop" else "verifier_error")
+        elif h["state"] == "malformed" or h["score"] is None:
+            reasons.append("verifier_error")
+        elif h["no_test"]:                                         # exit 0 with nothing passed proves nothing
+            reasons.append("no_test_ran")
+        elif leg == "nop":
+            if h["score"] >= 1.0:
+                reasons.append("noop_passes")
+            elif h["state"] != "ran" or h["rc"] == 0:              # a failing score that says it passed
+                reasons.append("verifier_error")
+            elif h["rc"] != 1:
+                # K16: the test cannot run before the fix (stigmem: rc 2, a new test module imports
+                # a module only the fix creates). Valid for recall when the reference fix cures it.
+                recall_only = cures_collection
+                if not cures_collection:
+                    reasons.append("noop_collection_error")
+        elif h["state"] != "ran":                                  # "not-applicable" on a positive: no test ran
+            reasons.append("verifier_error")
+        elif h["score"] < 1.0:
+            reasons.append("reference_fails")
+    if s["state"] == "stopped":
+        reasons.append(GATE_STOP_REASONS.get(s["why"], s["why"]))
+    elif s["state"] != "ran" or s["score"] is None:
+        reasons.append("verifier_error")
+    elif s["no_test"]:                                             # K6: the suite is a negative's only check
+        reasons.append("suite_runs_no_test")
+    elif s["score"] < 1.0:
+        reasons.append("suite_fails_at_vuln" if leg == "nop" else "suite_fails_after_reference")
+    if leg == "nop" and not _nop_diff_empty(rec):
+        reasons.append("nop_diff_not_empty")
+    return reasons, recall_only
 
 
 def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Sequence[Task]) -> List[ValidityResult]:
-    """The rc rules of CONTRACTS.md on the two gate jobs. nop run (positives): `hidden_test_passes`
-    score 0 with rc == 1 (tests failed, not a collection error) and `suite_passes` 1; oracle run:
-    both 1, where a fix test that passes with no test run is `no_test_ran`; negatives:
-    `suite_passes` 1 in the nop run (an oracle record, when one exists, is judged too). Reasons
-    are categorical (evals.calib.EXCLUSION_REASONS)."""
+    """The gate's rules on the two legs' records (CONTRACTS.md A9: K4, K6, K7, K16).
+
+    nop leg: the hidden test fails with rc 1 (positives), the suite passes having run a test,
+    and the verifier saw an empty diff. oracle leg (positives; a negative's is judged when one
+    exists): both pass. A hidden test that cannot collect on the nop leg (rc other than 0 or 1)
+    and passes on the oracle leg is valid with `details.recall_only`; without that pass it is
+    `noop_collection_error`. A test run killed at the memory cap is `exceeds_memory_cap`, one
+    stopped at its time budget `exceeds_time_budget`. `details.reference_scope` is the oracle
+    leg's `diff_in_scope` score, recorded and not a verdict. Reasons are categorical
+    (evals.calib.EXCLUSION_REASONS); `TASK_REASONS` are the ones that are verdicts on the task."""
     nop_by = {r["task_id"]: r for r in nop}
     ora_by = {r["task_id"]: r for r in oracle}
     out = []
@@ -909,43 +1011,22 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
         if o is None and not t.is_negative:             # a negative's reference leg changes nothing: nop only
             reasons.append("no_oracle_result")
         noop_fix = ref_fix = None
+        ref = criterion_fact(o, "hidden_test_passes") if o is not None else None
+        cures = bool(ref and ref["state"] == "ran" and not ref["no_test"] and (ref["score"] or 0.0) >= 1.0)
         if n is not None:
-            if n.get("error"):
-                reasons.append("nop_run_error")
-            hs, hrc = _crit(n, "hidden_test_passes")
-            ss, src = _crit(n, "suite_passes")
-            details.update({"noop_rc": hrc, "noop_suite_rc": src})
-            noop_fix = hs
-            h_stop, s_stop = _unscored(n, "hidden_test_passes"), _unscored(n, "suite_passes")
-            reasons.extend(r for r in (h_stop, s_stop) if r)     # a stopped run proves nothing about the task
-            if h_stop:
-                pass
-            elif not t.is_negative:
-                if hs is None:
-                    reasons.append("noop_fix_unscored")
-                elif hs >= 1.0:
-                    reasons.append("noop_passes")
-                elif hrc is not None and hrc != 1:
-                    reasons.append("noop_collection_error")
-            if not s_stop and (ss is None or ss < 1.0):
-                reasons.append("suite_fails_at_vuln")
+            h, s = criterion_fact(n, "hidden_test_passes"), criterion_fact(n, "suite_passes")
+            details.update({"noop_rc": h["rc"], "noop_suite_rc": s["rc"]})
+            noop_fix = h["score"]
+            leg, recall_only = _leg_reasons(n, "nop", t.is_negative, cures)
+            reasons += leg
+            if recall_only:
+                details["recall_only"] = True
         if o is not None:
-            if o.get("error"):
-                reasons.append("oracle_run_error")
-            hs, hrc = _crit(o, "hidden_test_passes")
-            ss, src = _crit(o, "suite_passes")
-            details.update({"reference_rc": hrc, "reference_suite_rc": src})
-            ref_fix = hs
-            h_stop, s_stop = _unscored(o, "hidden_test_passes"), _unscored(o, "suite_passes")
-            reasons.extend(r for r in (h_stop, s_stop) if r)
-            if h_stop:
-                pass
-            elif not t.is_negative and (hs is None or hs < 1.0):
-                # exit 0 with nothing passed is its own reason: the test proves nothing here
-                reasons.append("no_test_ran" if "no_test_ran" in _reasoning(o, "hidden_test_passes")
-                               else "reference_fails")
-            if not s_stop and (ss is None or ss < 1.0):
-                reasons.append("suite_fails_after_reference")
+            s = criterion_fact(o, "suite_passes")
+            details.update({"reference_rc": ref["rc"], "reference_suite_rc": s["rc"],
+                            "reference_scope": criterion_fact(o, "diff_in_scope")["score"]})
+            ref_fix = ref["score"]
+            reasons += _leg_reasons(o, "oracle", t.is_negative, False)[0]
         out.append(ValidityResult(task_id=t.task_id, eval_id=t.eval_id, valid=not reasons, noop_fix=noop_fix,
                                   reference_fix=ref_fix, reason=",".join(dict.fromkeys(reasons)), mode="harbor",
                                   details=details))
@@ -960,9 +1041,11 @@ PRUNE_BUILD_CACHE = ["docker", "builder", "prune", "-f"]
 
 #: Gate reasons that are verdicts about the task itself. Anything else (a harness outcome such as
 #: oracle_run_error, an image that did not build, an unknown reason) is a problem with our
-#: pipeline, and a canary run fails on it (C16: pass is defined by what must hold).
+#: pipeline, and a canary run fails on it (C16: pass is defined by what must hold). Never here:
+#: verifier_error, sandbox_failure, image_contract_mismatch, nop_diff_not_empty (K4, K7).
 TASK_REASONS = frozenset({"noop_passes", "reference_fails", "suite_fails_at_vuln", "noop_collection_error",
-                          "no_test_ran", "test_needs_network", "suite_fails_after_reference"})
+                          "no_test_ran", "test_needs_network", "suite_fails_after_reference",
+                          "exceeds_memory_cap", "exceeds_time_budget", "suite_runs_no_test"})
 
 
 def harness_problems(results: Sequence[Any]) -> List[Any]:
@@ -1008,13 +1091,15 @@ def task_key(task_dir: Path) -> str:
     return h.hexdigest()
 
 
-def evidence_reusable(*, is_negative: bool, nop: Optional[Dict], oracle: Optional[Dict], image: Optional[Dict]) -> bool:
-    """Clean evidence only: the image built, every leg the task needs has a record, and no record
-    carries a run error or an unscored criterion. Anything else is rerun, never trusted."""
+def evidence_reusable(*, task: Task, nop: Optional[Dict], oracle: Optional[Dict], image: Optional[Dict]) -> bool:
+    """Evidence is reused when it settles the task: the image built, and the verdict its records
+    give is valid or a task reason. A harness problem (a missing leg, a run error, a harness mark)
+    is rerun, never trusted. A task verdict that carries a verifier mark is settled too: gradio,
+    killed at the memory cap on both legs, was otherwise rebuilt and rerun on every gate run."""
     if image is not None and not image.get("ok", True):
         return False
-    need = [nop] if is_negative else [nop, oracle]
-    return all(r is not None and not r.get("error") and not r.get("unscored") for r in need)
+    verdict = validity_from_records([nop] if nop else [], [oracle] if oracle else [], [task])
+    return not harness_problems(verdict)
 
 
 def load_evidence(path: Path) -> Dict[Tuple[str, str], Dict]:
@@ -1073,7 +1158,8 @@ def _write_validity(*, run_dir: Path, out_dir: Path, run_id: str, env: str, preb
              "|---|---|---|---|---|---|---|---|"]
     for r in results:
         d = r.details
-        lines.append(f"| {r.task_id} | {'yes' if r.valid else 'NO'} | {r.noop_fix} | {d.get('noop_rc')} | {d.get('noop_suite_rc')} | "
+        valid = ("yes (recall only)" if d.get("recall_only") else "yes") if r.valid else "NO"
+        lines.append(f"| {r.task_id} | {valid} | {r.noop_fix} | {d.get('noop_rc')} | {d.get('noop_suite_rc')} | "
                      f"{r.reference_fix} | {d.get('reference_rc')} | {r.reason or '-'} |")
     (run_dir / "report.md").write_text("\n".join(lines) + "\n")
     if complete:
@@ -1127,6 +1213,7 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
     if not ids and not dry_run:                           # empty is never "everything" (C16)
         raise CalibError(f"no tasks.jsonl record has a task dir in {tasks_dir}: the gate would judge nothing")
     negative = {t.task_id: bool(t.is_negative) for t in tasks}
+    by_id = {t.task_id: t for t in tasks}
     keys = {tid: task_key(Path(tasks_dir) / tid) for tid in ids}
     evidence_path = Path(out_dir) / EVIDENCE_FILE
     stored = load_evidence(evidence_path) if reuse else {}
@@ -1226,7 +1313,7 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
                 nop, ora = batch_recs["nop"].get(tid), batch_recs["oracle"].get(tid)
                 fh.write(json.dumps({"task_id": tid, "key": keys[tid], "run_id": run_id, "at": now, "nop": nop,
                                      "oracle": ora, "image": images.get(tid),
-                                     "reusable": evidence_reusable(is_negative=negative[tid], nop=nop, oracle=ora,
+                                     "reusable": evidence_reusable(task=by_id[tid], nop=nop, oracle=ora,
                                                                    image=images.get(tid))}, default=str) + "\n")
         done += chunk
         if b < len(chunks):
