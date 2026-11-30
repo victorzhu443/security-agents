@@ -869,13 +869,14 @@ def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_dige
     lines += [f"RUN {step}" for step in shared]
     lines += [
         "# The project at its pinned commit (network at BUILD time only; the task runs with none).",
-        # One commit, not the history: the history is deleted below, and a full clone of a large
-        # project took minutes. A server that refuses the single-commit fetch gets the full clone.
-        f"RUN (git init -q {wd} && cd {wd} && git remote add origin {qurl} "
-        f"&& git fetch --quiet --depth 1 origin {sha} && git checkout --quiet --detach FETCH_HEAD) "
-        f"|| (rm -rf {wd} && git clone --quiet {qurl} {wd} && cd {wd} "
+        # History and tags without file contents (a blob-less partial clone): a full clone of a
+        # large project took minutes and its history is deleted below. Not a one-commit fetch:
+        # that has no tags, and a project versioned from git tags (setuptools_scm, hatch-vcs)
+        # would install under a wrong version. A server without partial clone gets the full one.
+        f"RUN (git clone --quiet --filter=blob:none --no-checkout {qurl} {wd} "
+        f"|| (rm -rf {wd} && git clone --quiet --no-checkout {qurl} {wd})) && cd {wd} "
         f"&& (git cat-file -e {sha}^{{commit}} 2>/dev/null || git fetch --quiet origin {sha}) "
-        f"&& git checkout --quiet --detach {sha})",
+        f"&& git checkout --quiet --detach {sha}",
         f"WORKDIR {wd}",
     ]
     lines += [f"RUN {step}" for step in project]
@@ -1160,7 +1161,7 @@ def clone_candidate(url: str, commit: str, dest: Path, *, name: str, fresh: bool
     `dest` and clones again via `repos.clone_at`."""
     dest = Path(dest)
     want = commit or "HEAD"
-    if dest.exists() and not fresh:
+    if (dest / ".git").exists() and not fresh:            # its own repository, not an enclosing one's
         origin = _git(dest, "config", "--get", "remote.origin.url", check=False)
         if origin.returncode == 0 and origin.stdout.strip() == url:
             have = _git(dest, "rev-parse", "--verify", "--quiet", f"{want}^{{commit}}", check=False)

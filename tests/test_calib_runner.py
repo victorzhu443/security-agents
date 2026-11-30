@@ -1164,6 +1164,16 @@ def test_rejudge_recomputes_verdicts_from_saved_jobs(tmp_path: Path, capsys):
     assert next(r for r in doc["results"] if r["task_id"] == "P4-t1")["reason"] == "reference_fails" and doc["complete"]
     with pytest.raises(R.CalibError, match="nothing to re-judge"):
         R.run_rejudge(tmp_path / "empty", tasks_path=jl, log=None)
+    # a later run that reused three tasks and ran one: re-judging it keeps all four (the reused
+    # tasks' records are in the evidence file, not under this run's jobs)
+    (tasks_dir / "P4-t2" / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nRUN echo changed\n")
+    fake, calls = _harbor027(_good)
+    second = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake)
+    assert _named(calls) == [("nop", ["P4-t2"]), ("oracle", ["P4-t2"])]
+    again = R.run_rejudge(Path(second["run_dir"]), tasks_path=jl, log=None)
+    doc2 = json.loads((Path(second["run_dir"]) / "validity.json").read_text())
+    assert len(doc2["results"]) == 4 and sorted(again["valid"]) == sorted(second["valid"])
+    assert {r["details"].get("reused_from") for r in doc2["results"]} == {res["run_id"], None}
 
 
 def test_build_cache_is_cleared_only_above_the_limit(tmp_path: Path):

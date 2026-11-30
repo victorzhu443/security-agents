@@ -1198,8 +1198,11 @@ def test_dockerfile_shares_tool_layers_and_fetches_one_commit():
     assert f"RUN {build.UV_BOOTSTRAP}" in la[:fetch] and f"RUN {rk}" in la[:fetch]
     after = "\n".join(la[fetch:])
     assert "nodejs" in after and "-e '.[test]'" in after and "rewardkit" not in after
-    assert f"git fetch --quiet --depth 1 origin {'a' * 40} && git checkout --quiet --detach FETCH_HEAD" in after
-    assert "|| (rm -rf /app && git clone --quiet https://example.invalid/a.git /app" in after   # the fallback
+    # history and tags, no blobs: a one-commit fetch has no tags, and a project versioned from git
+    # tags (setuptools_scm, hatch-vcs) would install under a wrong version
+    assert "git clone --quiet --filter=blob:none --no-checkout https://example.invalid/a.git /app" in after
+    assert "--depth" not in a and f"git checkout --quiet --detach {'a' * 40}" in after
+    assert "|| (rm -rf /app && git clone --quiet --no-checkout https://example.invalid/a.git /app)" in after   # the fallback
     assert la.index("WORKDIR /app") > fetch and la[-2].startswith("RUN rm -rf .git && git init -q")
     assert "b" * 40 not in a and "--mount" not in a                       # portable; names only its own commit
 
@@ -1220,3 +1223,10 @@ def test_clone_candidate_reuses_a_clone_of_the_same_url(tmp_path, fx):
     sp.run(["git", "clone", "-q", "--bare", url, str(other)], check=True)
     build.clone_candidate(str(other), fx["vuln"], dest, name="P4-x")       # another URL: not this clone
     assert not (dest / ".git" / "kept").exists()
+    # a plain directory inside another repository is not a clone: git would answer with the
+    # enclosing repository's origin
+    plain = tmp_path / "work" / "P4-y"
+    plain.mkdir()
+    (plain / "junk").write_text("x")
+    build.clone_candidate(url, fx["vuln"], plain, name="P4-y")
+    assert (plain / ".git").exists() and not (plain / "junk").exists()

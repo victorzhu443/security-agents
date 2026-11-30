@@ -1167,12 +1167,32 @@ def run_rejudge(run_dir: Path, *, tasks_path: Path = TASKS_JSONL, out_dir: Optio
             recs[leg] += parse_job(jd)
     prior = json.loads((run_dir / "validity.json").read_text()) if (run_dir / "validity.json").is_file() else {}
     kept = {r["task_id"]: r for r in prior.get("results", []) if r.get("reason") in ("image_build_failed", "no_task_dir")}
+    # a task the run reused has no job dir here: its records are the evidence line of the run it
+    # was reused from, so it is re-judged from that line (dropping it would shrink the run)
+    reused_from = {r["task_id"]: (r.get("details") or {}).get("reused_from") for r in prior.get("results", [])
+                   if (r.get("details") or {}).get("reused_from")}
+    evidence = Path(out_dir) / EVIDENCE_FILE if out_dir else run_dir.parent / EVIDENCE_FILE
+    if reused_from and evidence.is_file():
+        for line in evidence.read_text().splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if reused_from.get(row.get("task_id")) == row.get("run_id") and row.get("nop"):
+                recs["nop"].append(row["nop"])
+                if row.get("oracle"):
+                    recs["oracle"].append(row["oracle"])
+    missing = sorted(set(reused_from) - {r["task_id"] for r in recs["nop"]})
+    if missing:
+        raise CalibError(f"reused tasks with no evidence line in {evidence}: {missing}")
     seen = {r["task_id"] for leg in recs.values() for r in leg} | set(kept)
     results = validity_from_records(recs["nop"], recs["oracle"], [t for t in _load_tasks(tasks_path) if t.task_id in seen])
     for r in results:
         if r.task_id in kept:
             r.valid, r.reason, r.noop_fix, r.reference_fix = False, kept[r.task_id]["reason"], None, None
             r.details.update(kept[r.task_id].get("details") or {})
+        if r.task_id in reused_from:
+            r.details["reused_from"] = reused_from[r.task_id]
     doc = _write_validity(run_dir=run_dir, out_dir=Path(out_dir) if out_dir else run_dir.parent,
                           run_id=str(prior.get("run_id") or run_dir.name), env=str(prior.get("backend") or "docker"),
                           prebuilt=bool(prior.get("prebuilt")), images=prior.get("images") or {}, results=results,
