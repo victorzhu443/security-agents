@@ -1026,8 +1026,9 @@ def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_dige
     python:<minor>-slim@sha256:<digest>`), git and a C toolchain via apt (APT_LINE; the
     archive.debian.org sources fix only if the image's own sources fail), the project cloned at `cand["vuln_commit"]` from
     `cand["repo_url"]` at BUILD time into /app, the install lines, then a fresh single-commit
-    history so no upstream object (and so no later fix) exists in the tree. Mentions the
-    vulnerable commit only — never the fix commit."""
+    history so no upstream object (and so no later fix) exists in the tree, and a copy of that
+    history outside /app for the verifier (K4). Mentions the vulnerable commit only — never the
+    fix commit."""
     url, sha = cand["repo_url"], cand["vuln_commit"]
     if not sha:
         raise ValueError("dockerfile needs cand['vuln_commit']")
@@ -1069,6 +1070,12 @@ def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_dige
         "# reveal anything after this commit, and the verifier's `git diff` is exactly the agent's edits.",
         "RUN rm -rf .git && git init -q && git add -A "
         "&& git -c user.name=harness -c user.email=harness@local commit -qm task",
+        # K4: the verifier's base. It is a fresh container of this image and only /app and
+        # /logs/artifacts cross from the agent, so /app/.git there is whatever the agent staged,
+        # committed or configured; this copy is not. The contract file names the image layout
+        # test.sh expects (an older image is a harness error, never a score).
+        f"RUN mkdir -p {PurePosixPath(calib.BASE_GIT_DIR).parent} && cp -a {wd}/.git {calib.BASE_GIT_DIR} "
+        f"&& echo {calib.IMAGE_CONTRACT_VERSION} > {calib.IMAGE_CONTRACT_FILE}",
         f"RUN mkdir -p {calib.LOGS_ARTIFACTS} {calib.LOGS_VERIFIER} {calib.LOGS_AGENT}",
     ]
     return "\n".join(lines) + "\n"
@@ -1168,7 +1175,8 @@ def task_toml(task: Task, *, record: Optional[Dict[str, Any]] = None) -> str:
         "[verifier]",
         'environment_mode = "separate"',
         'network_mode = "no-network"',
-        "timeout_sec = 1200",
+        # K8: fix test, suite and oracles run one after the other, each under its own budget
+        f"timeout_sec = {calib.VERIFIER_TIMEOUT_S}",
     ]
     text = "\n".join(out) + "\n"
     tomllib.loads(text)        # never emit something Harbor cannot parse

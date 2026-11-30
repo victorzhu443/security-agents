@@ -414,7 +414,9 @@ def test_task_toml_round_trips_with_every_contract_field(built, fx):
     assert data["environment"] == {"network_mode": "no-network", "workdir": "/app", "cpus": 2, "memory_mb": build.TASK_MEMORY_MB,
                                    "build_timeout_sec": 1800}
     assert data["agent"] == {"network_mode": "no-network", "timeout_sec": 1800}
-    assert data["verifier"] == {"environment_mode": "separate", "network_mode": "no-network", "timeout_sec": 1200}
+    # K8: the verifier runs fix test, suite and oracles one after the other; 1200 s did not cover their budgets
+    assert data["verifier"] == {"environment_mode": "separate", "network_mode": "no-network",
+                                "timeout_sec": calib.VERIFIER_TIMEOUT_S} and calib.VERIFIER_TIMEOUT_S == 1800
     # the serializer survives awkward strings and nested values
     odd = Task(**{**t.to_record(), "description": 'quote " backslash \\ unicode é', "contamination": {"claude-x": "pre"}})
     back = tomllib.loads(build.task_toml(odd))
@@ -1224,7 +1226,7 @@ def test_dockerfile_shares_tool_layers_and_fetches_one_commit():
     assert "git clone --quiet --filter=blob:none --no-checkout https://example.invalid/a.git /app" in after
     assert "--depth" not in a and f"git checkout --quiet --detach {'a' * 40}" in after
     assert "|| (rm -rf /app && git clone --quiet --no-checkout https://example.invalid/a.git /app)" in after   # the fallback
-    assert la.index("WORKDIR /app") > fetch and la[-2].startswith("RUN rm -rf .git && git init -q")
+    assert la.index("WORKDIR /app") > fetch and la[-3].startswith("RUN rm -rf .git && git init -q")
     assert "b" * 40 not in a and "--mount" not in a                       # portable; names only its own commit
 
 
@@ -1633,3 +1635,19 @@ def test_test_infrastructure_is_never_in_scope(tmp_path):
     for path in ("pkg/pytest.py", "sub/pytest.ini", "sub/tox.ini", "pkg/sitecustomize.py", "tests/test_conftest.py", "pytest_plugin.py"):
         assert not scope.is_test_infra(path), path
     assert set(calib.TEST_INFRA_BASENAMES) == {"conftest.py"} and "pytest.ini" in calib.TEST_INFRA_ROOT_NAMES
+
+
+def test_image_keeps_its_base_outside_the_agents_tree(built, tmp_path):
+    """K4 (V1, V2): the verifier compared the tree with /app/.git, which is the agent's to stage,
+    commit and configure. The image keeps a copy of the fresh history where only the image has
+    it, and says which contract it was built for."""
+    line = "RUN mkdir -p /opt/calib && cp -a /app/.git /opt/calib/base.git && echo 2 > /opt/calib/contract"
+    assert (calib.BASE_GIT_DIR, calib.IMAGE_CONTRACT_FILE, calib.IMAGE_CONTRACT_VERSION) == ("/opt/calib/base.git", "/opt/calib/contract", "2")
+    neg = negatives.build_negative(built["task"], kind="fixed", work=tmp_path / "work", tasks_dir=tmp_path / "tasks",
+                                   canary=CANARY, repos_file=tmp_path / "repos.yaml")
+    for d in (built["dir"], tmp_path / "tasks" / neg.task_id):
+        lines = (d / "environment" / "Dockerfile").read_text().splitlines()
+        history = next(i for i, ln in enumerate(lines) if ln.startswith("RUN rm -rf .git && git init -q"))
+        assert lines[history + 1] == line                       # right after the fresh single-commit history
+        assert lines[history + 2].startswith("RUN mkdir -p /logs/") and len(lines) == history + 3
+
