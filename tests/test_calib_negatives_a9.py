@@ -105,3 +105,91 @@ def test_class_advisories_are_matched_by_project_key(tmp_path):
     cands = [json.loads(l) for l in calib.CANDIDATES_FILE.read_text().splitlines() if l.strip()]
     got = find("heartexlabs/label-studio", "https://github.com/heartexlabs/label-studio", cands)
     assert got == ["GHSA-pc6f-259w-w3j6", "GHSA-p59w-9gqw-wj8r", "GHSA-m238-fmcw-wh58"]
+
+
+# --------------------------------------------------------------------- B3: a fixed twin must be fixed
+
+UPLOADER = "from .io import url_is_local\nimport urllib.request\n\n\ndef load(u):\n    if url_is_local(u){extra}:\n        raise ValueError(u)\n    return urllib.request.urlopen(u)\n"
+IO_V1 = "def url_is_local(u):\n    return u.startswith('http://127.')\n"
+IO_V2 = "def url_is_local(u):\n    return True  # every reserved range\n"
+
+
+def _helper_repo(root: Path) -> dict:
+    """An uploader that calls a helper. fix1 hardens the uploader (the positive's fix, where the
+    twin sits); fix2, later, repairs the helper the uploader calls (label-studio's shape)."""
+    repo = _repo(root)
+    c0 = _commit(repo, {"app/__init__.py": "", "app/io.py": IO_V1, "app/uploader.py": UPLOADER.format(extra=""),
+                        "tests/test_up.py": TEST_OK, "tests/test_more.py": TEST_OK}, "initial")
+    fix1 = _commit(repo, {"app/uploader.py": UPLOADER.format(extra=" or u.startswith('file:')"), "tests/test_up.py": TEST_OK2},
+                   "refuse local files (#5)")
+    fix2 = _commit(repo, {"app/io.py": IO_V2, "tests/test_more.py": TEST_OK2}, "url_is_local missed most reserved ranges (#8)")
+    return {"repo": repo, "c0": c0, "fix1": fix1, "fix2": fix2}
+
+
+def test_a_twin_needs_every_other_class_advisory_of_its_project_fixed_at_its_commit(tmp_path):
+    """B3: a later advisory counted only when its fix touched the twin's own files, only
+    `fix_commit` was read, and an advisory with no fix commit, or one the clone lacked, was
+    assumed fixed (6 of 20 recorded twins went through that branch). label-studio's 2022 twin
+    kept the hole its 2024 advisory fixed in a helper the twin's file calls."""
+    h = _helper_repo(tmp_path)
+    repo, fix1, fix2 = h["repo"], h["fix1"], h["fix2"]
+    unfixed = lambda at, *advs: negatives.unfixed_class_advisories(repo, at, list(advs), skip_id="GHSA-self")   # noqa: E731
+    helper = {"ghsa_id": "GHSA-helper", "fix_commit": fix2, "disclosure_date": "2030-01-01"}
+    assert unfixed(fix1, helper) == ["GHSA-helper"]                     # another file, the same hole
+    assert unfixed(fix2, helper) == []                                  # fixed at (or before) the twin's commit
+    assert unfixed(fix1, {"ghsa_id": "GHSA-self", "fix_commit": fix2}) == []            # the twin's own advisory
+    assert unfixed(fix2, {"ghsa_id": "GHSA-before", "fix_commit": fix1}) == []
+    # "no fix commit known" and "fix commit not in the repository" are not "fixed", whatever the dates
+    assert unfixed(fix2, {"ghsa_id": "GHSA-nofix", "fix_commit": "", "disclosure_date": "2020-01-01"}) == ["GHSA-nofix"]
+    assert unfixed(fix2, {"ghsa_id": "GHSA-gone", "fix_commit": "f" * 40, "disclosure_date": "2020-01-01"}) == ["GHSA-gone"]
+    # the fix is read from fix_refs too: a commit URL, a pull request, several commits
+    by_url = {"ghsa_id": "GHSA-byurl", "fix_commit": "", "fix_refs": [f"{URL}/commit/{fix2}"]}
+    by_pull = {"ghsa_id": "GHSA-bypull", "fix_commit": "", "fix_refs": [f"{URL}/pull/8"]}
+    both = {"ghsa_id": "GHSA-both", "fix_commit": fix1, "fix_refs": [f"{URL}/commit/{fix1}", f"{URL}/commit/{fix2}"]}
+    part_gone = {"ghsa_id": "GHSA-partgone", "fix_commit": "", "fix_refs": [f"{URL}/commit/{fix1}", f"{URL}/commit/{'e' * 40}"]}
+    assert unfixed(fix1, by_url, by_pull, both) == ["GHSA-both", "GHSA-bypull", "GHSA-byurl"]
+    assert unfixed(fix2, by_url, by_pull, both) == [] and unfixed(fix2, part_gone) == ["GHSA-partgone"]
+    # the twin itself
+    pos = _positive(tmp_path, repo, fix_commit=fix1)
+    assert pos.fix_files == ["app/uploader.py"]
+    with pytest.raises(negatives.NegativeExcluded) as e:
+        negatives.build_negative(pos, kind="fixed", class_advisories=[{"ghsa_id": pos.advisory_id, "fix_commit": fix1}, helper],
+                                 **_kw(tmp_path, tasks_dir=tmp_path / "t"))
+    assert e.value.reason == "later_class_advisory" and e.value.note == "GHSA-helper" and not (tmp_path / "t").exists()
+    assert "later_class_advisory" in negatives.NEGATIVE_EXCLUSION_REASONS and "later_class_advisory" in calib.EXCLUSION_REASONS
+    assert "later_advisory_same_files" not in negatives.NEGATIVE_EXCLUSION_REASONS
+
+
+def test_the_twin_is_the_newest_class_fix_of_the_project_by_commit_order(tmp_path):
+    """B3: twins were tried newest DISCLOSURE first. flyto-core's twin sat at a July commit for an
+    advisory disclosed in November; the project's other fix, committed later, was not in it."""
+    h = _helper_repo(tmp_path)
+    repo, fix1, fix2 = h["repo"], h["fix1"], h["fix2"]
+    # the earlier commit is the later disclosure
+    early = _positive(tmp_path, repo, ghsa_id="GHSA-earl-earl-earl", fix_commit=fix1, disclosure_date="2025-11-01")
+    late = _positive(tmp_path, repo, ghsa_id="GHSA-late-late-late", fix_commit=fix2, disclosure_date="2025-07-01")
+    advisories = [{"ghsa_id": t.advisory_id, "project": t.project, "repo_url": t.repo_url, "fix_commit": t.fix_commit}
+                  for t in (early, late)]
+    res = negatives.build_twins([early, late], advisories, log=None, **_kw(tmp_path))
+    assert res["built"] == ["P4-neg-example-pkg-fixed"]
+    twin = res["tasks"][0]
+    assert twin.commit == fix2 and twin.advisory_id == "GHSA-late-late-late"
+    assert [(x["entry"], x["reason"]) for x in res["excluded"]] == [("GHSA-earl-earl-earl", "duplicate_project")]
+    # a third class advisory of the project, not a built positive and not fixed at that commit: no twin at all
+    open_one = {"ghsa_id": "GHSA-open-open-open", "project": "Example/Pkg", "repo_url": "", "fix_commit": ""}
+    res = negatives.build_twins([early, late], advisories + [open_one], log=None, **_kw(tmp_path, tasks_dir=tmp_path / "t2"))
+    assert res["built"] == [] and {x["reason"] for x in res["excluded"]} == {"later_class_advisory"}
+
+
+def test_one_repository_under_two_names_gets_one_twin(tmp_path):
+    """K9: the two label-studio positives carry heartexlabs/ and HumanSignal/, so each name got
+    its own twin, and the older one never met the later advisories."""
+    h = _helper_repo(tmp_path)
+    repo, fix1, fix2 = h["repo"], h["fix1"], h["fix2"]
+    old = _positive(tmp_path, repo, ghsa_id="GHSA-oldd-oldd-oldd", project="OldOrg/pkg", fix_commit=fix1, disclosure_date="2022-10-04")
+    new = _positive(tmp_path, repo, ghsa_id="GHSA-neww-neww-neww", project="NewOrg/pkg", fix_commit=fix2, disclosure_date="2024-01-31")
+    advisories = [{"ghsa_id": t.advisory_id, "project": t.project, "fix_commit": t.fix_commit} for t in (old, new)]
+    res = negatives.build_twins([old, new], advisories, aliases={"oldorg/pkg": "neworg/pkg"}, log=None, **_kw(tmp_path))
+    assert res["built"] == ["P4-neg-neworg-pkg-fixed"] and res["tasks"][0].commit == fix2
+    assert res["tasks"][0].project == "NewOrg/pkg"                      # the name the project has now
+    assert [(x["entry"], x["reason"]) for x in res["excluded"]] == [("GHSA-oldd-oldd-oldd", "duplicate_project")]

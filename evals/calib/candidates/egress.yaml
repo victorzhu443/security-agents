@@ -64,9 +64,10 @@ negatives:
     - {project: requests/toolbelt, repo_url: https://github.com/requests/toolbelt, commit: b7d1a1fcdda9ebcd9afe5011690ab860fce780c2, tag: 1.0.0, verify_no_cwe_918: true}
   # ---------------------------------------------------------------------------------------------
   # Fixed twins (2026-11-28, Victor): one per project with a built positive, built by
-  # `calib-negatives` from tasks.jsonl (newest fix first), not from the `paired` list above, which
-  # stays as the co-selection record. A twin is excluded when a later class advisory's fix touches
-  # its fix_files (later_advisory_same_files).
+  # `calib-negatives` from tasks.jsonl, not from the `paired` list above, which stays as the
+  # co-selection record. Since 2026-11-30 a twin sits at the project's newest class fix by commit
+  # order, and is excluded when any other class advisory of the project (by project key, see
+  # `aliases`) is not verifiably fixed at that commit (later_class_advisory).
   # Clean projects added 2026-11-28 (proposed by the negatives builder, accepted by Victor):
   # Well-known pure-Python libraries with an HTTP client in non-test code, < 3000 Python files, no
   # ML/GPU dependency, a pytest suite in the repo; pinned to the latest release tag. No CWE-918
