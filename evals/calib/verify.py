@@ -382,7 +382,9 @@ def _argv_of_oracle(oracle: Any) -> Optional[List[str]]:
     return argv or None
 
 
-_PROPERTY = re.compile(r"^P[0-9]$")
+#: Used with `fullmatch`: under `match`, `$` also accepts a trailing newline, so `"P4\n"` passed
+#: as a class, differed from `"P4"`, and a real class finding was dropped as another class's.
+_PROPERTY = re.compile(r"P[0-9]")
 
 
 def class_findings(report: Optional[Dict[str, Any]], task: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -393,14 +395,14 @@ def class_findings(report: Optional[Dict[str, Any]], task: Dict[str, Any]) -> Li
     was a false positive. An entry of `findings` that is not an object still counts: it has no
     location, so it can never be a hit, and on a negative it is a finding all the same."""
     want = task.get("property")
-    known = isinstance(want, str) and bool(_PROPERTY.match(want))
+    known = isinstance(want, str) and bool(_PROPERTY.fullmatch(want))
     out: List[Dict[str, Any]] = []
     for f in _report_list(report, "findings"):
         if not isinstance(f, dict):
             out.append({"not_an_object": repr(f)[:60]})
             continue
         prop = f.get("property")
-        if known and isinstance(prop, str) and _PROPERTY.match(prop) and prop != want:
+        if known and isinstance(prop, str) and _PROPERTY.fullmatch(prop) and prop != want:
             continue
         out.append(f)
     return out

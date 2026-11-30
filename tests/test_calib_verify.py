@@ -2055,3 +2055,18 @@ def test_oracle_rules_refuse_code_and_newlines(oracle, argv):
         assert out[0]["why"] == "not_allow_listed" and not out[0]["ran"] and V.score_claims(out)[0] == 0.0
 
 
+# --------------------------------------------------------------------- round 2: a malformed class counts
+
+@pytest.mark.parametrize("prop", ["P4\n", "P4 ", " P4", "P4\r\n", "\nP4", "P2\n", "P44"])
+def test_malformed_property_counts(project, prop):
+    """`re.match` with `$` accepts a trailing newline: `"P4\\n"` passed as a class, differed from
+    `"P4"`, and a real class finding was dropped as "another class" (fp 1.0 on a negative).
+    A malformed class counts (K1)."""
+    f = dict(_finding("pkg/client.py", 6), property=prop)
+    assert V.class_findings(_report([f]), _task(project)) == [f]
+    neg = _task(project, is_negative=True, fp_files=["pkg/client.py"], fix_files=[], fix_test=[])
+    assert V.grade_fp(_report([f]), neg)[0] == 0.0
+    assert V.grade_recall(_report([f]), _task(project), hunks=project["hunks"])[0] == 1.0
+    assert V.class_findings(_report([f]), _task(project, property="P4\n")) == [f]      # and a malformed task class filters nothing
+
+
