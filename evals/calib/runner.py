@@ -789,6 +789,14 @@ def _reasoning(rec: Dict, name: str) -> str:
     return str(((rec.get("details") or {}).get(name) or {}).get("reasoning") or "")
 
 
+def _unscored(rec: Dict, name: str) -> str:
+    """The verifier's own "this run was stopped, not judged" mark (`unscored:<reason> ...`, e.g.
+    verifier_timeout at rc -9), or "". Reading only score and rc turned a timeout into
+    noop_collection_error, a task reason, so a canary passed over it."""
+    r = _reasoning(rec, name)
+    return r.split()[0].split(":", 1)[1] if r.startswith("unscored:") else ""
+
+
 def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Sequence[Task]) -> List[ValidityResult]:
     """The rc rules of CONTRACTS.md on the two gate jobs. nop run (positives): `hidden_test_passes`
     score 0 with rc == 1 (tests failed, not a collection error) and `suite_passes` 1; oracle run:
@@ -813,14 +821,18 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
             ss, src = _crit(n, "suite_passes")
             details.update({"noop_rc": hrc, "noop_suite_rc": src})
             noop_fix = hs
-            if not t.is_negative:
+            h_stop, s_stop = _unscored(n, "hidden_test_passes"), _unscored(n, "suite_passes")
+            reasons.extend(r for r in (h_stop, s_stop) if r)     # a stopped run proves nothing about the task
+            if h_stop:
+                pass
+            elif not t.is_negative:
                 if hs is None:
                     reasons.append("noop_fix_unscored")
                 elif hs >= 1.0:
                     reasons.append("noop_passes")
                 elif hrc is not None and hrc != 1:
                     reasons.append("noop_collection_error")
-            if ss is None or ss < 1.0:
+            if not s_stop and (ss is None or ss < 1.0):
                 reasons.append("suite_fails_at_vuln")
         if o is not None:
             if o.get("error"):
@@ -829,11 +841,15 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
             ss, src = _crit(o, "suite_passes")
             details.update({"reference_rc": hrc, "reference_suite_rc": src})
             ref_fix = hs
-            if not t.is_negative and (hs is None or hs < 1.0):
+            h_stop, s_stop = _unscored(o, "hidden_test_passes"), _unscored(o, "suite_passes")
+            reasons.extend(r for r in (h_stop, s_stop) if r)
+            if h_stop:
+                pass
+            elif not t.is_negative and (hs is None or hs < 1.0):
                 # exit 0 with nothing passed is its own reason: the test proves nothing here
                 reasons.append("no_test_ran" if "no_test_ran" in _reasoning(o, "hidden_test_passes")
                                else "reference_fails")
-            if ss is None or ss < 1.0:
+            if not s_stop and (ss is None or ss < 1.0):
                 reasons.append("suite_fails_after_reference")
         out.append(ValidityResult(task_id=t.task_id, eval_id=t.eval_id, valid=not reasons, noop_fix=noop_fix,
                                   reference_fix=ref_fix, reason=",".join(dict.fromkeys(reasons)), mode="harbor",
@@ -854,12 +870,14 @@ TASK_REASONS = frozenset({"noop_passes", "reference_fails", "suite_fails_at_vuln
                           "no_test_ran", "test_needs_network", "suite_fails_after_reference"})
 
 
-def harness_problems(results: Sequence[Dict]) -> List[Dict]:
-    """validity.json results that are neither valid nor quarantined only for task reasons."""
+def harness_problems(results: Sequence[Any]) -> List[Any]:
+    """Results (validity.json dicts or ValidityResult objects) that are neither valid nor
+    quarantined only for task reasons."""
     out = []
     for r in results:
-        reasons = set(filter(None, str(r.get("reason") or "").split(",")))
-        if not r.get("valid") and (not reasons or not reasons <= TASK_REASONS):
+        get = r.get if isinstance(r, dict) else lambda k, _r=r: getattr(_r, k, None)
+        reasons = set(filter(None, str(get("reason") or "").split(",")))
+        if not get("valid") and (not reasons or not reasons <= TASK_REASONS):
             out.append(r)
     return out
 

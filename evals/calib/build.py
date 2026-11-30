@@ -171,6 +171,11 @@ def resolve_commits(repo: Path, fix_ref: str) -> Tuple[str, str]:
     return p.stdout.strip(), fix
 
 
+#: Memory cap of a task container. At 2048 gradio's own fix test (test/test_components.py) was
+#: killed by the cgroup in both gate legs (VM dmesg: "Memory cgroup out of memory", rc -9).
+TASK_MEMORY_MB = 4096
+
+
 class FixUnmerged(ValueError):
     """No listed fix commit is on the default branch (an unmerged PR, or backports only)."""
 
@@ -925,7 +930,7 @@ def task_toml(task: Task, *, record: Optional[Dict[str, Any]] = None) -> str:
         'network_mode = "no-network"',
         f"workdir = {_toml_value(calib.WORKDIR)}",
         "cpus = 2",
-        "memory_mb = 2048",
+        f"memory_mb = {TASK_MEMORY_MB}",
         "build_timeout_sec = 1800",
         "",
         "[agent]",

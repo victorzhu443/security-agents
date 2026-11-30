@@ -982,3 +982,24 @@ def test_harness_problems_pass_only_valid_or_task_reasons():
     assert {"oracle_run_error", "image_build_failed", "no_task_dir"} <= set(calib.EXCLUSION_REASONS)
     with pytest.raises(SystemExit):
         R._validate_main(["--build-jobs", "0", "--dry-run"])
+
+
+def test_unscored_verifier_mark_is_a_harness_reason_not_a_task_verdict():
+    """Real canary (gradio r364): the verifier wrote `unscored:verifier_timeout rc=-9` with score 0;
+    the gate read score+rc only and called it noop_collection_error, a task reason, so --canary
+    would pass over a timeout."""
+    def rec(tid, h, s, hr="", sr="rc=0"):
+        return {"task_id": tid, "error": "", "details": {
+            "hidden_test_passes": {"score": h[0], "rc": h[1], "reasoning": hr},
+            "suite_passes": {"score": s[0], "rc": s[1], "reasoning": sr}}}
+    stop = "unscored:verifier_timeout rc=-9\n[fix_test] python -m pytest test/x.py -> rc=-9"
+    task = _task("t")
+    nop = [rec("t", (0.0, -9), (0.0, 1), hr=stop, sr="rc=1")]
+    ora = [rec("t", (0.0, -9), (1.0, 0), hr=stop)]
+    (r,) = R.validity_from_records(nop, ora, [task])
+    reasons = r.reason.split(",")
+    assert "verifier_timeout" in reasons and "noop_collection_error" not in reasons
+    assert "reference_fails" not in reasons and "suite_fails_at_vuln" in reasons   # the suite really failed
+    assert R.harness_problems([r]) == [r]
+    from evals import calib
+    assert "verifier_timeout" in calib.EXCLUSION_REASONS

@@ -394,7 +394,7 @@ def test_task_toml_round_trips_with_every_contract_field(built, fx):
     assert md["fix_hunks"]["demo/client.py"] == build.parse_hunks((built["dir"] / "solution" / "reference.patch").read_text())["demo/client.py"]
     for k in ("find", "replace", "hidden_test", "container_test", "repo_path"):
         assert k not in md
-    assert data["environment"] == {"network_mode": "no-network", "workdir": "/app", "cpus": 2, "memory_mb": 2048,
+    assert data["environment"] == {"network_mode": "no-network", "workdir": "/app", "cpus": 2, "memory_mb": build.TASK_MEMORY_MB,
                                    "build_timeout_sec": 1800}
     assert data["agent"] == {"network_mode": "no-network", "timeout_sec": 1800}
     assert data["verifier"] == {"environment_mode": "separate", "network_mode": "no-network", "timeout_sec": 1200}
