@@ -133,3 +133,14 @@ def test_the_verifier_keeps_the_contract_values():
                  "ORACLE_TOTAL_S", "MAX_CLAIMS", "UNSCORED_PREFIX", "NO_ANSWER_PREFIX", "NOT_APPLICABLE", "NO_TEST_RAN",
                  "UNSCORED_REASONS", "NO_ANSWER_REASONS"):
         assert getattr(verify, name) == getattr(calib, name), name
+
+
+def test_the_verifier_and_the_build_agree_on_what_a_test_path_is():
+    """K6: the verifier puts every test path back to base before grading, by its own stdlib copy
+    of the build's rule. If the two drift, the verifier restores a different set of files than
+    the build treated as tests."""
+    from evals.calib import build, verify
+    for path in ("tests/test_x.py", "test/x.py", "pkg/tests/helpers.py", "pkg/test_mod.py", "pkg/mod_test.py", "conftest.py",
+                 "app/tests.py", "pkg/testing/util.py", "tests_integration/check.py", "pkg/load_test.py", "pkg/mod.py",
+                 "src/contest.py", "docs/testing.md", "pkg/latest/x.py"):
+        assert verify.is_test_path(path) == build.is_test_path(path), path
