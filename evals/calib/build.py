@@ -50,6 +50,7 @@ from __future__ import annotations
 import configparser
 import dataclasses
 import datetime as dt
+import base64
 import json
 import os
 import re
@@ -1060,6 +1061,36 @@ APT_LINE = ("(apt-get update || { " + ARCHIVE_APT_FIX + "; apt-get update; }) "
             "&& rm -rf /var/lib/apt/lists/*")
 
 
+#: Run in the image, at the end of the build, with the NUL-separated untracked paths of /app on
+#: stdin: writes the K4b manifest to stdout. Stdlib only, any Python 3.
+UNTRACKED_MANIFEST_SCRIPT = """\
+import hashlib, json, os, sys
+files = {}
+for raw in sys.stdin.buffer.read().split(b"\\0"):
+    if not raw:
+        continue
+    name = raw.decode("utf-8", "surrogateescape")
+    try:
+        if os.path.islink(name):
+            files[name] = "link:" + os.readlink(name)
+        elif os.path.isfile(name):
+            h = hashlib.sha256()
+            with open(name, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            files[name] = "sha256:" + h.hexdigest()
+        else:
+            files[name] = "other"
+    except OSError:
+        files[name] = "other"
+json.dump({"version": 1, "files": files}, sys.stdout)
+"""
+
+
+def _untracked_manifest_b64() -> str:
+    return base64.b64encode(UNTRACKED_MANIFEST_SCRIPT.encode()).decode()
+
+
 #: The uv bootstrap line of every recipe.
 UV_BOOTSTRAP = "pip install --no-cache-dir uv"
 
@@ -1127,6 +1158,13 @@ def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_dige
         # test.sh expects (an older image is a harness error, never a score).
         f"RUN mkdir -p {PurePosixPath(calib.BASE_GIT_DIR).parent} && cp -a {wd}/.git {calib.BASE_GIT_DIR} "
         f"&& echo {calib.IMAGE_CONTRACT_VERSION} > {calib.IMAGE_CONTRACT_FILE}",
+        # K4b: what the image build itself left untracked in the tree (an editable install's
+        # .pdm-build/, node_modules/, compiled files). The commit above skipped these, so the
+        # verifier cannot tell them from files an agent created unless the image says which
+        # were there. (base64 keeps the script on one portable RUN line; its source is
+        # build.UNTRACKED_MANIFEST_SCRIPT.)
+        f"RUN cd {wd} && git ls-files --others -z | python -c "
+        f"\"import base64;exec(base64.b64decode('{_untracked_manifest_b64()}'))\" > {calib.UNTRACKED_MANIFEST}",
         f"RUN mkdir -p {calib.LOGS_ARTIFACTS} {calib.LOGS_VERIFIER} {calib.LOGS_AGENT}",
     ]
     return "\n".join(lines) + "\n"

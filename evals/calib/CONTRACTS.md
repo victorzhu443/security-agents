@@ -914,6 +914,43 @@ hidden test can't run without the reference fix's own files). A hidden test that
 on the untouched tree is `no_test_ran`, never recall-only. (`noop_collection_error` remains for
 a collection error the reference fix does not cure.)
 
+### K4b. The image says what it left untracked; K4c. a link the transfer rewrote is not an edit (2026-11-30)
+
+The first full gate pass ran the "an untouched tree shows no edits" assertion over 61 real
+tasks and it failed on three. Nobody had edited anything.
+
+- **fastapi (clean control):** the diff held `.pdm-build/.gitignore` and
+  `.pdm-build/_editable_impl_fastapi.pth`. The editable install creates `.pdm-build/` during
+  the image build, with its own `.gitignore` containing `*`, so the base commit never tracked
+  it. The verifier reads ignore rules from the base commit only (correctly: the agent's rules
+  must not hide files), so it took the directory for the agent's.
+- **label-studio (two tasks):** a tracked symlink whose target ends in a slash
+  (`.../static/templates/`) came back from Harbor's copy between containers with the slash
+  gone, and read as a modified link.
+
+No rule about ignore files can settle the first case: only the image knows what its own build
+left behind. So the image says so.
+
+- **K4b, image (W-Build).** After the base commit and the copy of the git dir, the Dockerfile
+  writes `UNTRACKED_MANIFEST` (`/opt/calib/untracked.json`): every path under `/app` that the
+  base commit does not track, ignored or not, with `sha256:<hex>` for a file, `link:<target>`
+  for a symlink, `other` for anything else. `IMAGE_CONTRACT_VERSION` becomes `3` in the commit that merges the
+  verifier's side, so an image without the manifest is never graded as if it had one.
+- **K4b, verifier (W-Verify).** For an untracked path: if the manifest has it and it still
+  matches, it is the image's: never in the diff, never restored, never removed, whatever any
+  ignore rule says. If the manifest has it and it changed or is gone, the agent touched it: it
+  is recorded as touched (`untracked_changed`), and before the tests run it is put back when
+  the manifest alone allows (a removed file cannot be recreated from a hash: record it and
+  leave it). If the manifest does not have it, it is the agent's new file: in the diff, and
+  subject to the test-path and infrastructure rules, even inside a directory the base ignores.
+  This replaces "left alone because the base's rules ignore it" for untracked paths. Untracked
+  bytecode keeps its own rule (removed before any test runs). A missing or unreadable manifest
+  is `image_contract_mismatch`.
+- **K4c, verifier (W-Verify).** A tracked symlink whose current target equals the base target
+  after trailing slashes are stripped from both is put back to the base target and is not an
+  edit (`links_normalized` in `prestep.json`). Any other change to a link's target is an edit.
+- **Gate.** The nop-leg assertion stays as it is: an untouched tree must show an empty diff.
+
 ### K18. The suite is judged by regression (2026-11-30; supersedes K6's "a suite must pass")
 
 Real projects are never fully green offline in a rebuilt image. On the first full gate pass, 14
