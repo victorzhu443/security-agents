@@ -533,11 +533,21 @@ def _tests_dir_at(repo: Path, commit: str) -> str:
     return dirs[0] if dirs else "tests"
 
 
+#: A test directory's child that holds the offline tests when the project keeps its integration
+#: tests beside them (langchain: `tests/unit_tests` next to `tests/integration_tests`).
+_UNIT_TEST_DIRS = ("unit_tests", "unit")
+
+
 def fix_tests_dir(test_files: Sequence[str], subdir: str = "") -> str:
     """The test directory that holds the fix tests (K6): inside the sub-project `subdir` ("dir/",
     from `project_subdir`), the outermost test directory (`tests`, `test`, `testing`, `tests_*`)
     above a fix test module, else the module's own directory ("." for the repository root); when the modules
-    disagree, the one holding most of them. "" when there is no module."""
+    disagree, the one holding most of them. "" when there is no module.
+
+    When the fix test sits under that directory's `unit_tests` (or `unit`) child, the child is the
+    suite. Real canary (langchain): the suite was `libs/langchain/tests`, whose
+    `integration_tests/vectorstores/conftest.py` imports a package only the integration group
+    installs; pytest then reports one error for the whole directory and runs no test."""
     votes: Dict[str, int] = {}
     mods = fix_test_modules(test_files)
     for m in [m for m in mods if m.startswith(subdir)] or mods:
@@ -546,7 +556,15 @@ def fix_tests_dir(test_files: Sequence[str], subdir: str = "") -> str:
         i = next((k for k, seg in enumerate(parts) if _is_test_dir(seg)), len(parts) - 1)
         d = (base + "/".join(parts[: i + 1])).rstrip("/") or "."
         votes[d] = votes.get(d, 0) + 1
-    return min(votes, key=lambda d: (-votes[d], d)) if votes else ""
+    if not votes:
+        return ""
+    best = min(votes, key=lambda d: (-votes[d], d))
+    inside = [m for m in mods if best == "." or m.startswith(best + "/")]
+    for child in _UNIT_TEST_DIRS:                      # every fix test of that directory is under its offline child
+        narrowed = child if best == "." else f"{best}/{child}"
+        if inside and all(m.startswith(narrowed + "/") for m in inside):
+            return narrowed
+    return best
 
 
 def suite_has_tests(tree: Sequence[str], suite_dir: str, ignored: Sequence[str] = ()) -> bool:
@@ -956,7 +974,10 @@ def _req_step(pin: str, path: str) -> str:
     pin that is not on PyPI (label-studio's moto pre-release) cannot fail the image. Option lines
     (`-r`, `-e`, `--index-url`) are skipped in the fallback; each dropped requirement is logged."""
     q = shlex.quote(path)
-    return (f"({pin} -r {q} || sed -e 's/[[:space:]]#.*//' {q} | grep -vE '^[[:space:]]*(#|-|$)' "
+    # `git+git://`: GitHub stopped serving the unauthenticated git protocol in 2022 and uv refuses
+    # the scheme outright, so the whole file fails to parse (requests-toolbelt's betamax,
+    # graphite-web's whisper). The same repository answers over https.
+    return (f"({pin} -r {q} || sed -e 's/[[:space:]]#.*//' -e 's#git+git://#git+https://#' {q} | grep -vE '^[[:space:]]*(#|-|$)' "
             f"| while read -r r; do {pin} \"$r\" || echo \"calib: requirement $r from {path} failed to install\" >&2; done)")
 
 

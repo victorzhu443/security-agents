@@ -85,7 +85,7 @@ def test_a_fixed_twin_runs_the_suite_that_holds_its_positives_fix_tests(tmp_path
     fix = _commit(repo, {"libs/core/core/send.py": SEND_FIXED, "libs/core/tests/unit_tests/test_send.py": TEST_OK2}, "check the destination")
     pos = _positive(tmp_path, repo, fix_commit=fix)
     neg = negatives.build_negative(pos, kind="fixed", **_kw(tmp_path))
-    assert neg.container_test == pos.container_test == ["python", "-m", "pytest", "libs/core/tests", "-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
+    assert neg.container_test == pos.container_test == ["python", "-m", "pytest", "libs/core/tests/unit_tests", "-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
 
 
 # --------------------------------------------------------------------- K9: one repository, one project

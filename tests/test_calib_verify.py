@@ -2623,6 +2623,21 @@ def test_k18_no_test_passes_on_the_base(tmp_path):
     assert _suite(out)[1].splitlines()[0] == "rc=5 no_test_ran baseline=0" and out["suite"]["outcomes"] == {}
 
 
+def test_k18_a_suite_whose_conftest_cannot_be_imported_ran_no_test(tmp_path):
+    """Real canary (requests-toolbelt): `tests/__init__.py` imports a package the image lacks, so
+    pytest exits 4 while loading the conftest and writes no result file. That was scored
+    `unscored:verifier_error junit run=baseline: junit: no file`, a harness problem, where it is
+    a fact about the task: no test runs on the untouched tree."""
+    k = _k18(tmp_path, files={"tests/__init__.py": "import a_module_this_image_does_not_have\n", "tests/conftest.py": ""})
+    out = k["run"]()
+    score, why = _suite(out)
+    assert out["suite"]["rc"] == 4 and out["suite"]["state"] == "no_outcomes"
+    assert score == 0.0 and why.splitlines()[0] == "rc=5 no_test_ran baseline=0"
+    # exit 0 with no result file is still the verifier's problem, never a verdict
+    rec = dict(out["suite_base"], rc=0)
+    assert V.suite_result(dict(out, suite_base=rec, suite=rec))[1].startswith("unscored:verifier_error junit run=baseline")
+
+
 def test_k18_a_module_that_cannot_be_collected_is_just_not_in_the_baseline(tmp_path):
     """`ModuleNotFoundError: No module named 'moto'` in one test module of a real suite: its tests
     are in no outcome map, and the rest of the suite is judged."""

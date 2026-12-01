@@ -1409,6 +1409,7 @@ def suite_result(commands: Dict[str, Any]) -> Tuple[float, str]:
         unscored:verifier_timeout|verifier_killed rc=<n> run=baseline|graded     a suite run was stopped
         unscored:sandbox_failure rc=127 run=...          the suite could not be started
         unscored:verifier_error junit run=baseline: ...  the run exited and left no usable outcomes
+                                                         (a failed pytest that wrote no file at all is `no_test_ran`)
         unscored:verifier_error suite swap: ...          the tree could not be put at base or back
 
     A graded run that exits without outcomes after a baseline that had them is not unscored: the
@@ -1439,6 +1440,12 @@ def suite_result(commands: Dict[str, Any]) -> Tuple[float, str]:
         stopped = {"not_started": "sandbox_failure", "timed_out": "verifier_timeout", "killed": "verifier_killed"}.get(state)
         if stopped:
             return 0.0, unscored(stopped, rc) + f" run={label}" + lines(*shown)
+    if base.get("state") == "no_outcomes" and base.get("why") == "junit: no file" and base.get("rc") not in (0, None):
+        # pytest gave up before its session began (exit 4: a conftest that cannot be imported;
+        # real canary: `No module named 'betamax'` in tests/__init__.py) and so wrote no result
+        # file. Nothing ran on the untouched tree: that is a fact about the task, not a fault of
+        # the verifier. Exit 0 with no file stays an error: something then is not as it seems.
+        return 0.0, f"{REASON_RC_PREFIX}{PYTEST_NO_TESTS_RC} {NO_TEST_RAN} baseline=0" + lines(*shown)
     if base.get("state") != "completed":
         return 0.0, unscored("verifier_error") + f" junit run=baseline: {base.get('why')}" + lines(*shown)
     n = verdict.get("baseline") or 0
