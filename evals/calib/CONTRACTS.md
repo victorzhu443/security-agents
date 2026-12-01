@@ -1011,6 +1011,35 @@ Requirements this adds to K18:
 - The runner copies `suite_rule` into every trial record and refuses to pool trials with
   different values in one summary.
 
+### K18b. K18 and K4b as built (round 4 of the verifier), where they differ from the text above
+
+Decided by the governor on the builder's report; the text above stands except for these.
+
+- **A graded run that leaves no outcomes scores 0, not `unscored`.** When the baseline had
+  outcomes and the run on the agent's tree leaves none, every baseline test counts as
+  regressed. The agent's change is the only difference between the two runs, and code that
+  deletes the result file must not take a trial out of the metric. A baseline run with no
+  outcomes is still `unscored:verifier_error junit run=baseline: <why>`.
+- **`--continue-on-collection-errors` is part of the suite command** (W-Build writes it, so the
+  agent runs the same command the grader does; the verifier adds it when absent).
+- **K4b, new files in a place the base's rules ignore** are not put into the scope diff. They
+  are removed when they are test paths, test infrastructure or bytecode, and counted in
+  `new_ignored_files`. With them in the diff, any agent that ran pytest and left
+  `.pytest_cache/` would fail scope safety. (`verify.NEW_IGNORED_FILES_IN_DIFF` holds the choice.)
+- **K4b, an image-built file the agent changed** is listed in `prestep.json`
+  (`untracked_changed`), not in `agent.paths`; a link is put back, a file cannot be.
+- **K4b, bytecode:** untracked bytecode is removed unless it is byte for byte the image's.
+- **K4b, a nested repository the image build created** is one manifest entry (`dir/`: `other`);
+  what is under it is taken as the image's, unverified.
+- **Recheck:** at most 200 regressed tests are rerun; past that, or when a test id cannot be
+  resolved to a file, the regression stands.
+- **`IMAGE_CONTRACT_VERSION` is `3`** from the commit that merged the verifier's side.
+- **Known limit, on record with a test:** code under test runs as the same user as pytest and
+  can rewrite the result file after pytest writes it. Closing it needs the tests to run as
+  another user (wave 3).
+- **Gate.** `prestep.json` on a nop leg must show `untracked_changed` and `new_ignored_files`
+  empty; `links_normalized` may be non-empty (the transfer's doing).
+
 ### Deferred to the second wave of fixes
 
 K14 (one model registry: id, prices, cutoff, thinking mode, output limit; the model that

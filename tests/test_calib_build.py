@@ -239,7 +239,7 @@ def test_detect_library_and_test_argvs(fx):
     assert build._library_of_text("import requests\nimport httpx\nimport requests\n") == "requests"
     assert build.fix_test_argv(["tests/test_client.py", "tests/conftest.py", "tests/data/x.json"]) == \
         ["python", "-m", "pytest", "tests/test_client.py", "-q", "-p", "no:cacheprovider"]
-    assert build.suite_test_argv(fx["path"], fx["vuln"]) == ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]
+    assert build.suite_test_argv(fx["path"], fx["vuln"]) == ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
 
 
 def test_python_requires_newest_allowed_capped_by_era(fx, tmp_path):
@@ -345,7 +345,7 @@ def test_task_record_fields(built, fx):
     assert t.commit == fx["vuln"] == t.vuln_commit and t.fix_commit == fx["fix"]
     assert t.fix_files == ["demo/client.py"] and t.file == "demo/client.py" and t.find == "" and t.replace == ""
     assert "demo/service.py" in t.scope_files and set(t.scope_files) >= set(t.fix_files)
-    assert t.container_test == ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]
+    assert t.container_test == ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
     assert t.container_test != t.fix_test                      # never the fix test
     assert t.hidden_test == t.suite_test == shlex.join(t.container_test)
     assert t.fix_test == ["python", "-m", "pytest", "tests/test_client.py", "-q", "-p", "no:cacheprovider"]
@@ -1597,8 +1597,8 @@ def test_suite_directory_is_the_one_holding_the_fix_tests(tmp_path):
                    "libs/core/tests/benchmarks/test_bench.py": TEST_OK}, "initial")
     fix = _commit(repo, {"libs/core/core/send.py": SEND_FIXED, "libs/core/tests/unit_tests/test_send.py": TEST_OK2}, "check the destination")
     task, reason, _ = _build_a9(repo, tmp_path / "a", fix_commit=fix)
-    assert reason is None and task.container_test == ["python", "-m", "pytest", "libs/core/tests", "-q", "-p", "no:cacheprovider"]
-    assert "`python -m pytest libs/core/tests -q -p no:cacheprovider`" in (tmp_path / "a" / "tasks" / task.task_id / "instruction.md").read_text()
+    assert reason is None and task.container_test == ["python", "-m", "pytest", "libs/core/tests", "-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
+    assert "`python -m pytest libs/core/tests -q -p no:cacheprovider --continue-on-collection-errors`" in (tmp_path / "a" / "tasks" / task.task_id / "instruction.md").read_text()
     # a root tests/ that holds no Python test, the fix tests in backend/tests
     repo = _repo(tmp_path, "split")
     _commit(repo, {"tests/README.md": "browser tests\n", "tests/e2e.spec.ts": "//\n", "backend/app/__init__.py": "",

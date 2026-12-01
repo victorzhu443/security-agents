@@ -2113,3 +2113,29 @@ def test_a_build_that_ran_out_of_disk_is_retried_once_after_clearing_the_cache(t
     prunes = [i for i, c in enumerate(calls) if c == R.PRUNE_BUILD_CACHE]
     assert any(builds[0] < p < builds[-1] for p in prunes)                # the cache is cleared before the retry
     assert ("nop", ["P4-neg-n0", "P4-t0", "P4-t1"]) in _named(calls)       # t1 is gated, t2 is not
+
+
+def test_gate_reads_the_regression_rules_suite_lines():
+    """K18: the suite line is `rc=0 baseline=<n> regressed=0 flaky=<n>`, `rc=1 baseline=<n>
+    regressed=<k> ...`, or `rc=5 no_test_ran baseline=0`. First full gate pass: 35 of 61 tasks
+    carried `suite_fails_at_vuln` because one test already failed on the untouched tree; with the
+    regression rule the nop leg's suite passes whenever any test passes there."""
+    pos, neg = TASKS["P4-ghsa-aaaa"], TASKS["P4-neg-a-fixed"]
+    ok = "rc=0 baseline=156 regressed=0 flaky=0"
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1, suite_reason=ok)], [_rec(pos.task_id, 1.0, 0, suite_reason=ok)], [pos])
+    assert r.valid and r.reason == ""
+    (r,) = R.validity_from_records([_rec(neg.task_id, 1.0, 0, hidden_reason="not-applicable", suite_reason=ok)], [], [neg])
+    assert r.valid
+    # the reference fix breaks a test that passed before it: the task's doing
+    broke = "rc=1 baseline=156 regressed=2\ntests.test_a::test_x\ntests.test_a::test_y"
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1, suite_reason=ok)],
+                                   [_rec(pos.task_id, 1.0, 0, suite=0.0, suite_reason=broke)], [pos])
+    assert not r.valid and r.reason == "suite_fails_after_reference" and R.harness_problems([r]) == []
+    # nothing passes on the untouched tree: nothing to regress from
+    (r,) = R.validity_from_records([_rec(neg.task_id, 1.0, 0, suite=0.0, hidden_reason="not-applicable",
+                                         suite_reason="rc=5 no_test_ran baseline=0")], [], [neg])
+    assert not r.valid and r.reason == "suite_runs_no_test" and R.harness_problems([r]) == []
+    # a baseline run with no readable outcomes is the harness's, never a verdict on the task
+    (r,) = R.validity_from_records([_rec(neg.task_id, 1.0, 0, suite=0.0, hidden_reason="not-applicable",
+                                         suite_reason="unscored:verifier_error junit run=baseline: no file")], [], [neg])
+    assert not r.valid and R.harness_problems([r]) == [r]

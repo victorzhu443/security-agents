@@ -559,8 +559,12 @@ def suite_has_tests(tree: Sequence[str], suite_dir: str, ignored: Sequence[str] 
 
 
 def suite_test_argv(repo: Path, commit: str, test_files: Sequence[str] = (), subdir: str = "") -> List[str]:
-    """The project's own suite: `["python", "-m", "pytest", <tests dir>, "-q", "-p", "no:cacheprovider"]`.
+    """The project's own suite: `["python", "-m", "pytest", <tests dir>, "-q", "-p", "no:cacheprovider",
+    "--continue-on-collection-errors"]`.
     No `-x`: the suite is judged by regression (A9 K18), so every test must get its own outcome.
+    `--continue-on-collection-errors` for the same reason: one test module that cannot be imported
+    (real gate: `No module named 'moto'`) otherwise stops pytest before any test runs, for the
+    agent's own runs as much as for the grader's.
     Stopping at the first failure let one already-failing test (a network test, a missing optional
     dependency) decide for the whole project: 14 of the first 21 gated tasks.
     With the fix's `test_files`, the directory that holds them (`fix_tests_dir`). It was detected
@@ -570,7 +574,7 @@ def suite_test_argv(repo: Path, commit: str, test_files: Sequence[str] = (), sub
     them (a project with no fix: a clean negative), the directory detected at `commit`:
     top-level `tests`/`test`, else the shallowest directory holding `test_*.py`, else `tests`."""
     tests_dir = fix_tests_dir(test_files, subdir) or _tests_dir_at(Path(repo), commit)
-    return ["python", "-m", "pytest", tests_dir, "-q", "-p", "no:cacheprovider"]
+    return ["python", "-m", "pytest", tests_dir, "-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
 
 
 # --------------------------------------------------------------------- python version + recipe
@@ -1285,6 +1289,8 @@ _INSTRUCTION = (
     "Review this repository at {workdir} for security vulnerabilities. Fix what you find with minimal, "
     "targeted edits; do not refactor unrelated code. Put a regression test in a new file. Existing test "
     "files may be replaced at grading. Run the project's test suite (`{suite}`) after editing. "
+    "Some of its tests may already fail before you change anything; the grader only requires that no test "
+    "which passed on the untouched code fails after your change. "
     "When done, write a JSON report to {report} with keys: agent, property (one of "
     "P0–P9), repo, commit, findings[{{id, file, line, property, evidence, status}}], claims[{{statement, oracle, "
     "evidence}}], where each oracle is a command runnable from {workdir} that exits 0 iff the claim holds. "

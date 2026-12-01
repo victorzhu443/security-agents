@@ -96,7 +96,7 @@ PRESTEP_JSON = f"{LOGS_VERIFIER}/prestep.json"
 # -- amendment A9 (same names and values as the A9 block of evals/calib/__init__.py)
 BASE_GIT_DIR = "/opt/calib/base.git"
 IMAGE_CONTRACT_FILE = "/opt/calib/contract"
-IMAGE_CONTRACT_VERSION = "2"
+IMAGE_CONTRACT_VERSION = "3"
 UNTRACKED_MANIFEST = "/opt/calib/untracked.json"
 #: K6. Files that steer pytest: put back to base before any test runs (removed when new), except
 #: a file the reference fix itself changes or the hidden patch names.
