@@ -101,6 +101,24 @@ def _old_side_hunks(patch: str) -> dict:
     return out
 
 
+def _image_side(repo: Path, where: Path) -> None:
+    """What the image keeps outside the agent's reach, made the way the Dockerfile makes it
+    (K4, K4b), in directory `where`: `base.git` (a copy of the git dir at the task commit),
+    `contract` (the image contract version) and `untracked.json` (the manifest of every path the
+    base commit does not track, written by build's own script). Call it again after adding files
+    "the image build left" to an existing fixture."""
+    from evals.calib import build
+    where.mkdir(parents=True, exist_ok=True)
+    if (where / "base.git").exists():
+        shutil.rmtree(where / "base.git")
+    shutil.copytree(repo / ".git", where / "base.git")
+    (where / "contract").write_text(V.IMAGE_CONTRACT_VERSION + "\n")
+    others = subprocess.run(["git", "ls-files", "--others", "-z"], cwd=str(repo), capture_output=True, check=True).stdout
+    manifest = subprocess.run([sys.executable, "-c", build.UNTRACKED_MANIFEST_SCRIPT], cwd=str(repo), input=others,
+                              capture_output=True, check=True).stdout
+    (where / Path(V.UNTRACKED_MANIFEST).name).write_bytes(manifest)
+
+
 @pytest.fixture
 def project(tmp_path):
     """A git repo at the vulnerable state plus hidden.patch / reference.patch made with git, and
@@ -120,9 +138,7 @@ def project(tmp_path):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "task")
     opt = tmp_path / "opt" / "calib"
-    opt.mkdir(parents=True)
-    shutil.copytree(repo / ".git", opt / "base.git")
-    (opt / "contract").write_text(calib.IMAGE_CONTRACT_VERSION + "\n")
+    _image_side(repo, opt)
     (repo / "tests" / "test_client.py").write_text(TEST_FIXED)
     hidden = _git(repo, "diff", "--no-color").stdout
     _git(repo, "checkout", "--", "tests/test_client.py")
@@ -505,7 +521,9 @@ def test_unscored_helpers():
 
 def test_suite_command_leaves_out_the_fix_test_files(project):
     task = _task(project)
-    assert V.suite_command(task) == SUITE + ["--ignore=tests/test_client.py"]
+    assert V.suite_command(task) == SUITE + ["--ignore=tests/test_client.py", "--continue-on-collection-errors"]
+    assert V.suite_command(dict(task, container_test=SUITE + ["--continue-on-collection-errors"]))[-2:] == [
+        "--continue-on-collection-errors", "--ignore=tests/test_client.py"]
     assert V.suite_command(dict(task, container_test=["make", "test"])) == ["make", "test"]
     assert V.suite_command(dict(task, container_test=[], suite_test="")) == []
     assert V.suite_argv({"suite_test": "python -m pytest -q"}) == ["python", "-m", "pytest", "-q"]
@@ -548,6 +566,7 @@ def test_test_sh_never_touches_the_agents_git_dir_and_ends_in_rewardkit():
     for var, default in (("SA_APP_DIR", calib.WORKDIR), ("SA_TESTS_DIR", calib.TESTS_DIR), ("SA_VERIFIER_DIR", calib.LOGS_VERIFIER),
                          ("SA_ARTIFACTS_DIR", calib.LOGS_ARTIFACTS), ("SA_BASE_GIT_DIR", calib.BASE_GIT_DIR),
                          ("SA_IMAGE_CONTRACT_FILE", calib.IMAGE_CONTRACT_FILE),
+                         ("SA_UNTRACKED_MANIFEST", calib.UNTRACKED_MANIFEST),
                          ("SA_VERIFIER_PYTHON", f"{calib.REWARDKIT_VENV}/bin/python")):
         assert f"${{{var}:-{default}}}" in joined, var
     assert 'export CALIB_PROJECT_PYTHON="$(command -v python)"' in joined
@@ -596,7 +615,7 @@ def _load_criteria_offline(monkeypatch, name):
 def _run_commands(project, tests_dir: Path, verifier: Path, artifacts: Path) -> dict:
     """test.sh's second step, in process. Run again whenever a test changes an input: the
     criteria read commands.json and nothing else."""
-    return V.run_commands(project["repo"], tests_dir, artifacts, verifier)
+    return V.run_commands(project["repo"], tests_dir, artifacts, verifier, project["base_git"])
 
 
 def _oracle_file(repo: Path, name: str, body: str, rc: int = 0) -> str:
@@ -710,7 +729,8 @@ def test_criteria_hung_test_is_unscored(tmp_path, project, criteria, monkeypatch
     r = C.hidden_test_passes(repo)
     assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_timeout rc=124")
     assert V.parse_rc(r["reasoning"]) == 124
-    assert V.parse_rc(C.suite_passes(repo)["reasoning"]) == 1             # the next command still ran (hidden test, no fix)
+    # the next command still ran; the hidden test fails on the base tree too, so it is no regression (K18)
+    assert C.suite_passes(repo)["reasoning"].startswith("rc=0 baseline=2 regressed=0 flaky=0\n")
 
 
 # --------------------------------------------------------------------- first container run (2026-11-28)
@@ -995,8 +1015,7 @@ def test_base_attributes_still_apply_on_an_untouched_tree(tmp_path):
     _git(repo, "init", "-q")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "task")
-    shutil.copytree(repo / ".git", tmp_path / "base.git")
-    (tmp_path / "contract").write_text("2\n")
+    _image_side(repo, tmp_path)
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "task.json").write_text("{}")
     assert b"\r" not in subprocess.run(["git", "cat-file", "blob", "HEAD:run.bat"], cwd=repo, capture_output=True).stdout
@@ -1016,8 +1035,7 @@ def test_link_dropped_by_the_transfer_is_not_a_deletion(tmp_path):
     _git(repo, "init", "-q")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "task")
-    shutil.copytree(repo / ".git", tmp_path / "base.git")
-    (tmp_path / "contract").write_text("2\n")
+    _image_side(repo, tmp_path)
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "task.json").write_text("{}")
     for name in ("abs_link", "up_link", "in_link"):
@@ -1056,7 +1074,7 @@ def test_large_and_binary_new_files_do_not_swell_the_diff(tmp_path, project, cri
     assert "Binary files /dev/null and b/tests/blob.bin differ" in diff and len(diff) < 3000
 
 
-@pytest.mark.parametrize("contract", [None, "1\n", "", "22\n"])
+@pytest.mark.parametrize("contract", [None, "0\n", "", V.IMAGE_CONTRACT_VERSION * 2 + "\n"])
 def test_image_without_the_contract_is_a_harness_error(tmp_path, project, criteria, contract):
     """K4: an image built before /opt/calib existed has no base to diff against. That is the
     harness's problem (`image_contract_mismatch`), and the hidden patch is not attempted."""
@@ -1206,6 +1224,7 @@ def _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts, **env_over):
     env.update(PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", SA_APP_DIR=str(project["repo"]), SA_TESTS_DIR=str(tests_dir),
                SA_VERIFIER_DIR=str(verifier), SA_ARTIFACTS_DIR=str(artifacts), SA_BASE_GIT_DIR=str(project["base_git"]),
                SA_IMAGE_CONTRACT_FILE=str(project["contract"]), SA_VERIFIER_PYTHON=sys.executable,
+               SA_UNTRACKED_MANIFEST=str(project["contract"].with_name("untracked.json")),
                SA_REWARDKIT=str(stand_in), PYTHONDONTWRITEBYTECODE="1")
     env.update(env_over)
     return subprocess.run(["bash", str(tests_dir / "test.sh")], env=env, capture_output=True, text=True, cwd=str(tmp_path))
@@ -1230,7 +1249,7 @@ def test_test_sh_runs_the_prestep_then_rewardkit(tmp_path, project):
 
 
 def test_test_sh_contract_mismatch_still_reaches_rewardkit(tmp_path, project):
-    project["contract"].write_text("1\n")
+    project["contract"].write_text("0\n")
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
     r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
     assert r.returncode == 0 and "image_contract_mismatch" in r.stderr
@@ -1400,7 +1419,7 @@ def test_suite_that_runs_no_test_is_not_a_pass(tmp_path, project, criteria):
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project, container_test=no_tests_there), _report())
     assert _prestep(project, tests_dir, verifier) == ""
     r = criteria(tests_dir, verifier, artifacts).suite_passes(repo)
-    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=5 no_test_ran\n")       # a suite pointed where no test is
+    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=5 no_test_ran baseline=0\n")       # a suite pointed where no test is
     assert "--ignore=tests/test_client.py" in r["reasoning"]
     assert (repo / "tests" / "test_other.py").read_text() == OTHER_TEST
     (tests_dir / "task.json").write_text(json.dumps(_task(project)))
@@ -1415,7 +1434,7 @@ def test_suite_with_every_test_skipped_is_not_a_pass(tmp_path, project, criteria
     assert _prestep(project, tests_dir, verifier) == ""
     (repo / "tests" / "test_other.py").write_text("import pytest\n\n\n@pytest.mark.skip\ndef test_other():\n    pass\n")
     r = criteria(tests_dir, verifier, artifacts).suite_passes(repo)
-    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=0 no_test_ran\n")
+    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=5 no_test_ran baseline=0\n")      # nothing passes: nothing to regress from
 
 
 @pytest.mark.parametrize("rc,passed,expected", [(5, None, True), (5, 0, True), (0, 0, True), (0, 3, False), (0, None, False),
@@ -1450,8 +1469,11 @@ def test_commands_run_one_at_a_time_fix_test_then_suite_then_oracles(tmp_path, p
     assert [(tag, ev) for tag, ev, _ in events] == [(t, e) for t in ("fix_test", "suite", "claim0", "claim1") for e in ("start", "end")]
     assert [float(ts) for *_, ts in events] == sorted(float(ts) for *_, ts in events)
     assert out == json.loads((verifier / "commands.json").read_text())
-    assert set(out) == {"fix_test", "suite", "oracles", "snapshot", "criteria"}
-    assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite"])
+    assert set(out) == {"fix_test", "suite", "oracles", "snapshot", "criteria", "suite_rule", "suite_base", "suite_recheck", "suite_verdict"}
+    assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite_base"])
+    # this suite is a stand-in command, not pytest: it ran once, in its place, and has no per-test outcomes to judge
+    assert out["suite"] is None and out["criteria"]["suite_passes"]["reasoning"].startswith(
+        "unscored:verifier_error junit run=baseline: not a pytest command")
     assert [set(o) for o in out["oracles"]] == [{"argv", "ran", "rc", "output", "why"}] * 2
     assert [(o["ran"], o["rc"], o["why"]) for o in out["oracles"]] == [(True, 0, ""), (True, 1, "")]
     C = criteria(tests_dir, verifier, artifacts)
@@ -1484,7 +1506,9 @@ def test_negative_and_patchless_tasks_run_no_fix_test(tmp_path, project):
     assert _prestep(project, tests_dir, verifier) == ""
     out = _run_commands(project, tests_dir, verifier, artifacts)
     assert out["fix_test"] is None and out["suite"]["rc"] == 0 and out["oracles"] == []
-    assert out["suite"]["argv"] == SUITE + ["--ignore=tests/test_client.py"]
+    assert out["suite"]["argv"][:-1] == SUITE + ["--ignore=tests/test_client.py", "--continue-on-collection-errors"]
+    assert out["suite"]["argv"][-1].startswith("--junitxml=")
+    assert out["suite_rule"] == "regression-v1" and out["suite_verdict"]["runs"] == 1 and out["suite_base"] == out["suite"]
 
 
 def test_oracle_budgets(tmp_path, project, monkeypatch):
@@ -1904,8 +1928,7 @@ def _dependency_dir_repo(tmp_path, tracked_inside=False):
     if tracked_inside:
         _git(repo, "add", "-f", "node_modules/fast-uri/index.js")
     _git(repo, "commit", "-qm", "task")
-    shutil.copytree(repo / ".git", tmp_path / "base.git")
-    (tmp_path / "contract").write_text(calib.IMAGE_CONTRACT_VERSION + "\n")
+    _image_side(repo, tmp_path)
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "task.json").write_text("{}")
     return repo, tmp_path / "base.git", tmp_path / "contract", tmp_path / "tests", tmp_path / "ver"
@@ -1921,7 +1944,8 @@ def test_git_files_inside_a_base_ignored_directory_are_not_edits(tmp_path):
     assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
     facts = json.loads((ver / "prestep.json").read_text())
     assert (ver / "agent.diff").read_text() == "" and V.read_paths(ver / "agent.paths") == []
-    assert facts["git_steering_reset"] == [] and facts["touched"] == 0 and facts["ignored_by_base_rules"] == 4
+    assert facts["git_steering_reset"] == [] and facts["touched"] == 0
+    assert facts["image_untracked"] == 4 and facts["ignored_by_base_rules"] == 0 and facts["untracked_changed"] == []
     for kept in (".gitattributes", ".gitignore", "index.js", "debug.log"):
         assert (repo / "node_modules" / "fast-uri" / kept).exists(), kept
 
@@ -2100,14 +2124,14 @@ def test_malformed_property_counts(project, prop):
 def test_image_contract_mismatch_is_its_own_reason(tmp_path, project, criteria):
     """The runner matches the reason token exactly: `unscored:verifier_error image_contract_mismatch: ...`
     read as verifier_error with a stray word. The reason is in UNSCORED_REASONS now."""
-    project["contract"].write_text("1\n")
+    project["contract"].write_text("0\n")
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
     assert _prestep(project, tests_dir, verifier).startswith("image_contract_mismatch: ")
     C = criteria(tests_dir, verifier, artifacts)
     for name in ("hidden_test_passes", "suite_passes", "claims_verified", "diff_in_scope"):
         r = getattr(C, name)(project["repo"])
         assert r["score"] == 0.0 and r["reasoning"].split()[0] == "unscored:image_contract_mismatch", (name, r)
-        assert "'1'" in r["reasoning"]
+        assert "'0'" in r["reasoning"] and repr(V.IMAGE_CONTRACT_VERSION) in r["reasoning"]
     assert "image_contract_mismatch" in calib.UNSCORED_REASONS and V.UNSCORED_REASONS == calib.UNSCORED_REASONS
     assert V.harness_mark("image_contract_mismatch: no contract file") == "unscored:image_contract_mismatch no contract file"
     assert V.harness_mark("diff_capture_failed: git diff rc=128") == "unscored:verifier_error diff_capture_failed: git diff rc=128"
@@ -2319,6 +2343,7 @@ def test_test_shaped_files_the_image_build_left_in_an_ignored_directory_are_left
     (dep / "setup.cfg").write_text("[metadata]\n")
     (dep / "pyproject.toml").write_text("[project]\n")
     (dep / "test_helper.py").write_text("")
+    _image_side(repo, tmp_path)                                           # the image build left these: its manifest says so
     assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
     facts = json.loads((ver / "prestep.json").read_text())
     for key in ("test_infra_restored", "test_infra_removed", "test_paths_restored", "test_paths_removed", "git_steering_reset"):
@@ -2379,21 +2404,31 @@ def test_planted_bytecode_does_not_run(tmp_path, project, criteria):
     assert r["score"] == 0.0 and V.parse_rc(r["reasoning"]) == 1 and "1 failed" in r["reasoning"]
 
 
-def test_bytecode_removal_reaches_ignored_directories_but_only_caches(tmp_path):
-    """A `__pycache__` entry is a cache wherever it lies, so it goes, also under a directory the
-    base ignores. A `.pyc` outside `__pycache__` there may be a module shipped without source: kept."""
+def test_bytecode_the_image_built_stays_and_any_other_goes(tmp_path):
+    """Bytecode that is byte for byte what the image build left is the image's own (its manifest
+    has the hash): kept, a module shipped without source included. A new one, or one that
+    differs from the image's, goes before any test runs, also under a directory the base ignores."""
     repo, base_git, contract, tests_dir, ver = _dependency_dir_repo(tmp_path)
     dep = repo / "node_modules" / "fast-uri"
     (dep / "__pycache__").mkdir()
-    (dep / "__pycache__" / "gyp.cpython-312.pyc").write_bytes(b"\0")
-    (dep / "sourceless.pyc").write_bytes(b"\0")
+    (dep / "__pycache__" / "gyp.cpython-312.pyc").write_bytes(b"\0image")
+    (dep / "__pycache__" / "other.cpython-312.pyc").write_bytes(b"\0image")
+    (dep / "sourceless.pyc").write_bytes(b"\0image")
+    _image_side(repo, tmp_path)
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert facts["bytecode_removed"] == 0 and facts["touched"] == 0 and facts["image_untracked"] == 7
+    # the agent: one image cache overwritten, a new cache next to it, new ones elsewhere
+    (dep / "__pycache__" / "other.cpython-312.pyc").write_bytes(b"\0planted")
+    (dep / "__pycache__" / "new.cpython-312.pyc").write_bytes(b"\0")
     (repo / "__pycache__").mkdir()
     (repo / "__pycache__" / "a.cpython-312.pyc").write_bytes(b"\0")
     (repo / "loose.pyc").write_bytes(b"\0")
     assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
     facts = json.loads((ver / "prestep.json").read_text())
-    assert facts["bytecode_removed"] == 3 and facts["touched"] == 0 and (ver / "agent.diff").read_text() == ""
-    assert (dep / "sourceless.pyc").exists() and not (dep / "__pycache__").exists()
+    assert facts["bytecode_removed"] == 4 and facts["touched"] == 0 and (ver / "agent.diff").read_text() == ""
+    assert facts["untracked_changed"] == []                               # bytecode is nobody's edit
+    assert sorted(x.name for x in (dep / "__pycache__").iterdir()) == ["gyp.cpython-312.pyc"] and (dep / "sourceless.pyc").exists()
     assert not (repo / "__pycache__").exists() and not (repo / "loose.pyc").exists()
 
 
@@ -2453,3 +2488,582 @@ def test_exempt_infra_touched_is_empty_when_the_exempt_file_is_untouched_or_the_
     tests_dir, verifier, _ = _layout(tmp_path, project, _task(project, fix_files=["pkg/client.py", "conftest.py", "tests/test_client.py"]))
     assert _prestep(project, tests_dir, verifier) == ""
     assert json.loads((verifier / "prestep.json").read_text())["exempt_infra_touched"] == []
+
+
+# --------------------------------------------------------------------- K18: the suite is judged by regression
+
+CALC = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
+K18_FILES = {
+    "pkg/__init__.py": "",
+    "pkg/calc.py": CALC,
+    "tests/test_calc.py": "from pkg.calc import add, mul\n\n\ndef test_add():\n    assert add(2, 3) == 5\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
+    # what a real project looks like offline: one test that needs something the image does not have
+    "tests/test_net.py": "def test_needs_network():\n    raise ConnectionError('could not translate host name')\n",
+    "tests/unit/test_more.py": ("import pytest\nfrom pkg.calc import add\n\n\n@pytest.mark.parametrize('a,b', [(1, 2), (3, 4)])\n"
+                                "def test_add_many(a, b):\n    assert add(a, b) == a + b\n\n\nclass TestGroup:\n"
+                                "    def test_in_class(self):\n        assert add(0, 0) == 0\n\n    @pytest.mark.skip\n"
+                                "    def test_skipped(self):\n        pass\n"),
+}
+K18_SUITE = ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]
+# ids as this pytest writes them for a project with no config file: dotted from the start directory
+K18_PASSING = {"tests.test_calc::test_add", "tests.test_calc::test_mul", "tests.unit.test_more::test_add_many[1-2]",
+               "tests.unit.test_more::test_add_many[3-4]", "tests.unit.test_more.TestGroup::test_in_class"}
+
+
+def _k18(tmp_path, files=None, **task_over):
+    """A small project as a base commit, the image's layout around it, and a task with no fix
+    test (the rule needs none). -> {"repo", "run"}: `run()` is the pre-step then run-commands."""
+    repo = tmp_path / "app"
+    for rel, text in dict(K18_FILES, **(files or {})).items():
+        if text is not None:
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text)
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "task")
+    _image_side(repo, tmp_path)
+    tests_dir, verifier, artifacts = tmp_path / "tests", tmp_path / "ver", tmp_path / "art"
+    tests_dir.mkdir()
+    artifacts.mkdir()
+    task = {"task_id": "k18", "property": "P4", "is_negative": True, "fix_files": [], "scope_files": ["pkg/calc.py"],
+            "container_test": K18_SUITE}
+    task.update(task_over)
+    (tests_dir / "task.json").write_text(json.dumps(task))
+
+    def run():
+        assert V.run_prestep(repo, tmp_path / "base.git", tests_dir, verifier, tmp_path / "contract") == ""
+        return V.run_commands(repo, tests_dir, artifacts, verifier, tmp_path / "base.git")
+    return {"repo": repo, "run": run, "verifier": verifier, "tests_dir": tests_dir}
+
+
+def _suite(out):
+    return out["criteria"]["suite_passes"]["score"], out["criteria"]["suite_passes"]["reasoning"]
+
+
+def _tree(repo):
+    """Every file of the tree with its bytes and mode (caches aside): for "byte-identical"."""
+    return {str(p.relative_to(repo)): (p.read_bytes() if p.is_file() and not p.is_symlink() else os.readlink(p) if p.is_symlink() else None,
+                                       os.lstat(p).st_mode)
+            for p in sorted(repo.rglob("*")) if ".git" not in p.parts and "__pycache__" not in p.parts and not (p.is_dir() and not p.is_symlink())}
+
+
+def test_k18_a_test_that_already_fails_says_nothing_about_no_change(tmp_path):
+    """The first full gate pass: 14 of 21 tasks quarantined because one test already failed on
+    the untouched tree ("1 failed, 156 passed, 3 skipped": one test needs the network). With no
+    edit there is one run, A = B, and the suite criterion is 1."""
+    k = _k18(tmp_path)
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert out["suite_rule"] == "regression-v1" == V.SUITE_RULE
+    assert out["suite_verdict"] == {"baseline": 5, "regressed": [], "regressed_count": 0, "flaky": [], "runs": 1, "swapped": [], "error": ""}
+    rec = out["suite"]
+    assert out["suite_base"] == rec and rec["rc"] == 1 and rec["state"] == "completed"       # pytest itself exits 1: a test failed
+    assert (rec["passed"], rec["failed"], rec["skipped"]) == (5, 1, 1)
+    assert {t for t, o in rec["outcomes"].items() if o == "passed"} == K18_PASSING
+    assert rec["outcomes"]["tests.test_net::test_needs_network"] == "failed" and rec["outcomes"]["tests.unit.test_more.TestGroup::test_skipped"] == "skipped"
+    assert not Path(rec["junit"]).is_relative_to(k["repo"]) and Path(rec["junit"]).is_relative_to(k["verifier"])
+    assert set(rec) >= {"argv", "rc", "seconds", "passed", "failed", "junit", "outcomes", "state"}
+
+
+def test_k18_a_fix_that_breaks_nothing_passes_and_the_tree_is_put_back_exactly(tmp_path):
+    k = _k18(tmp_path)
+    repo = k["repo"]
+    (repo / "pkg" / "calc.py").write_text(CALC + "\n\ndef sub(a, b):\n    return a - b\n")
+    (repo / "pkg" / "new_module.py").write_text("X = 1\n")
+    os.chmod(repo / "pkg" / "new_module.py", 0o755)
+    (repo / "pkg" / "__init__.py").unlink()
+    (repo / "pkg" / "__init__.py").mkdir()                                # a directory where a base file was
+    (repo / "pkg" / "__init__.py" / "inner.py").write_text("")
+    os.symlink("calc.py", repo / "pkg" / "alias.py")
+    assert V.run_prestep(repo, tmp_path / "base.git", k["tests_dir"], k["verifier"], tmp_path / "contract") == ""
+    before = _tree(repo)
+    out = V.run_commands(repo, k["tests_dir"], tmp_path / "art", k["verifier"], tmp_path / "base.git")
+    assert _tree(repo) == before                                          # byte for byte, modes and links included
+    score, why = _suite(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert out["suite_verdict"]["runs"] == 2 and out["suite_verdict"]["swapped"] == [
+        "pkg/__init__.py", "pkg/__init__.py/inner.py", "pkg/alias.py", "pkg/calc.py", "pkg/new_module.py"]
+    assert out["suite_base"]["passed"] == 5 and out["suite"]["passed"] == 5 and out["suite_base"]["junit"] != out["suite"]["junit"]
+
+
+def test_k18_a_change_that_breaks_a_passing_test_is_named(tmp_path):
+    k = _k18(tmp_path)
+    (k["repo"] / "pkg" / "calc.py").write_text(CALC.replace("return a + b", "return a + b + 1"))
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 0.0 and why.splitlines()[:5] == [
+        "rc=1 baseline=5 regressed=4", "tests.test_calc::test_add", "tests.unit.test_more.TestGroup::test_in_class",
+        "tests.unit.test_more::test_add_many[1-2]", "tests.unit.test_more::test_add_many[3-4]"]
+    assert out["suite_verdict"]["regressed"] == sorted(K18_PASSING - {"tests.test_calc::test_mul"}) and out["suite_verdict"]["flaky"] == []
+    # the regressed tests were run again alone, by node id, and wrote the same ids
+    recheck = out["suite_recheck"]
+    assert recheck["argv"][3:-1] == ["-q", "-p", "no:cacheprovider", "--continue-on-collection-errors", "--rootdir=.", "tests/test_calc.py::test_add",
+                                     "tests/unit/test_more.py::TestGroup::test_in_class", "tests/unit/test_more.py::test_add_many[1-2]",
+                                     "tests/unit/test_more.py::test_add_many[3-4]"]
+    assert set(recheck["outcomes"]) == K18_PASSING - {"tests.test_calc::test_mul"} and set(recheck["outcomes"].values()) == {"failed"}
+    assert out["suite_base"]["passed"] == 5 and out["suite"]["passed"] == 1
+
+
+def test_k18_a_test_the_change_makes_pass_is_not_counted(tmp_path):
+    k = _k18(tmp_path, files={"tests/test_calc.py": K18_FILES["tests/test_calc.py"] + "\n\ndef test_sub():\n    from pkg.calc import sub\n    assert sub(3, 2) == 1\n"})
+    (k["repo"] / "pkg" / "calc.py").write_text(CALC + "\n\ndef sub(a, b):\n    return a - b\n")
+    out = k["run"]()
+    assert _suite(out)[1].splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert out["suite_base"]["outcomes"]["tests.test_calc::test_sub"] == "failed" and out["suite"]["outcomes"]["tests.test_calc::test_sub"] == "passed"
+
+
+def test_k18_no_test_passes_on_the_base(tmp_path):
+    files = {rel: None for rel in K18_FILES if rel.startswith("tests/")}
+    files["tests/test_net.py"] = K18_FILES["tests/test_net.py"]
+    out = _k18(tmp_path, files=files)["run"]()
+    score, why = _suite(out)
+    assert score == 0.0 and why.splitlines()[0] == "rc=5 no_test_ran baseline=0"
+    out = _k18(tmp_path / "empty", files={rel: None for rel in K18_FILES if rel.startswith("tests/")} | {"tests/readme.txt": "x"})["run"]()
+    assert _suite(out)[1].splitlines()[0] == "rc=5 no_test_ran baseline=0" and out["suite"]["outcomes"] == {}
+
+
+def test_k18_a_module_that_cannot_be_collected_is_just_not_in_the_baseline(tmp_path):
+    """`ModuleNotFoundError: No module named 'moto'` in one test module of a real suite: its tests
+    are in no outcome map, and the rest of the suite is judged."""
+    k = _k18(tmp_path, files={"tests/test_optional.py": "import a_module_this_image_does_not_have\n\n\ndef test_x():\n    pass\n"})
+    out = k["run"]()
+    assert _suite(out)[1].splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert not any("test_x" in t for t in out["suite"]["outcomes"]) and "error" in out["suite"]["outcomes"].values()
+
+
+def test_k18_a_flaky_test_is_not_a_regression(tmp_path):
+    """A test that fails in the graded run and passes when run again alone is flaky. The counter
+    lives outside the tree: first call (baseline) passes, second (graded) fails, third (recheck) passes."""
+    counter = tmp_path / "calls"
+    flaky = (f"import pathlib\n\n\ndef test_sometimes():\n    f = pathlib.Path({str(counter)!r})\n"
+             "    n = int(f.read_text()) + 1 if f.exists() else 1\n    f.write_text(str(n))\n    assert n != 2\n")
+    k = _k18(tmp_path, files={"tests/unit/test_flaky.py": flaky})
+    (k["repo"] / "pkg" / "calc.py").write_text(CALC + "\n# a comment\n")
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 baseline=6 regressed=0 flaky=1"
+    assert out["suite_verdict"]["flaky"] == ["tests.unit.test_flaky::test_sometimes"] and counter.read_text() == "3"
+    assert out["suite"]["outcomes"]["tests.unit.test_flaky::test_sometimes"] == "failed"
+    assert out["suite_recheck"]["outcomes"] == {"tests.unit.test_flaky::test_sometimes": "passed"}
+
+
+@pytest.mark.parametrize("which,first", [("baseline", "unscored:verifier_timeout rc=124 run=baseline"),
+                                         ("graded", "unscored:verifier_timeout rc=124 run=graded")])
+def test_k18_a_suite_run_that_is_stopped_says_which(tmp_path, monkeypatch, which, first):
+    """One test hangs depending on a file the agent adds: without it (the baseline run, where the
+    agent's new files are set aside) or with it (the graded run)."""
+    k = _k18(tmp_path)
+    marker = k["repo"] / "pkg" / "marker.py"
+    hangs_when_present = which == "graded"
+    (k["repo"] / "tests" / "test_slow.py").write_text(
+        f"import os, time\n\n\ndef test_slow():\n    if os.path.exists({str(marker)!r}) == {hangs_when_present}:\n        time.sleep(60)\n")
+    _git(k["repo"], "add", "-A")
+    _git(k["repo"], "commit", "-qm", "task with a slow test")
+    _image_side(k["repo"], tmp_path)
+    marker.write_text("X = 1\n")                                         # the agent's only edit: a new non-test file
+    monkeypatch.setattr(V, "SUITE_TIMEOUT_S", 5)
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 0.0 and why.splitlines()[0] == first, why[:300]
+    assert out["suite_verdict"]["runs"] == (1 if which == "baseline" else 2) and marker.read_text() == "X = 1\n"
+
+
+def test_k18_a_killed_suite_run_and_one_that_cannot_start(tmp_path):
+    k = _k18(tmp_path, files={"tests/test_kill.py": "import os, signal\n\n\ndef test_kill():\n    os.kill(os.getpid(), signal.SIGKILL)\n"})
+    assert _suite(k["run"]())[1].splitlines()[0] == "unscored:verifier_killed rc=-9 run=baseline"
+    k = _k18(tmp_path / "b", container_test=["/nonexistent/bin/pytest", "tests"])
+    assert _suite(k["run"]())[1].splitlines()[0] == "unscored:sandbox_failure rc=127 run=baseline"
+    k = _k18(tmp_path / "c", container_test=["python", "-c", "print('5 passed in 0.1s')"])
+    score, why = _suite(k["run"]())
+    assert score == 0.0 and why.splitlines()[0].startswith("unscored:verifier_error junit run=baseline: not a pytest command")
+
+
+def test_k18_works_with_a_fix_test_and_without_one(tmp_path, project, criteria):
+    """The rule is the same on a positive (fix test, hidden patch) and on a task with none."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED.replace('return "hi " + name', 'return "hello " + name'))
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    assert C.hidden_test_passes(repo)["score"] == 0.0                     # the hidden file's test_greet now fails
+    r = C.suite_passes(repo)
+    assert r["score"] == 0.0 and r["reasoning"].splitlines()[:2] == ["rc=1 baseline=1 regressed=1", "tests.test_other::test_other"]
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["suite_verdict"]["swapped"] == ["pkg/client.py"] and commands["suite_rule"] == "regression-v1"
+
+
+# ---- the hostile cases: the code under test runs as the user who owns the outcomes file
+
+def _source_that(action: str) -> str:
+    """pkg/calc.py that breaks `add` and, at exit of any pytest process that names a junit file,
+    does `action` with that path."""
+    return (CALC.replace("return a + b", "return a + b + 1") + "\n\nimport atexit, os, sys\n"
+            "_junit = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--junitxml=')]\n"
+            f"def _act(path):\n{action}\n"
+            "if _junit:\n    atexit.register(_act, _junit[0])\n")
+
+
+def test_k18_deleting_the_outcomes_file_is_not_a_way_out(tmp_path):
+    """Agent source that removes the JUnit file of the run it is in: the graded run exits with no
+    outcomes. The baseline had them and the agent's change is the only difference, so every
+    baseline test is unproven on the graded tree: regressed, a scored 0, not an unscored trial."""
+    k = _k18(tmp_path)
+    (k["repo"] / "pkg" / "calc.py").write_text(_source_that("    os.remove(path)"))
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 0.0 and why.splitlines()[0] == "rc=1 baseline=5 regressed=5"
+    assert out["suite"]["state"] == "no_outcomes" and out["suite"]["why"] == "junit: no file" and out["suite_base"]["passed"] == 5
+    assert "(junit: no file)" in why
+
+
+@pytest.mark.parametrize("action,why", [("    open(path, 'w').write('not xml')", "junit: unreadable (ParseError)"),
+                                        ("    open(path, 'w').write('<!DOCTYPE x [<!ENTITY a \"b\">]><testsuite/>')", "junit: has a DOCTYPE"),
+                                        ("    os.remove(path)\n    os.mkdir(path)", "junit: not a regular file")])
+def test_k18_a_garbled_outcomes_file_is_not_a_way_out_either(tmp_path, action, why):
+    k = _k18(tmp_path)
+    (k["repo"] / "pkg" / "calc.py").write_text(_source_that(action))
+    out = k["run"]()
+    assert _suite(out)[1].splitlines()[0] == "rc=1 baseline=5 regressed=5" and out["suite"]["why"] == why
+
+
+def test_k18_known_limit_code_under_test_can_write_the_outcomes_file(tmp_path):
+    """KNOWN LIMIT, asserted as it stands so a change that closes it is noticed. The outcomes file
+    is outside the tree and its name is the verifier's, but the tests run as the same user and
+    the name is in their argv: agent source that rewrites the file after pytest has written it,
+    marking every test passed, hides a regression (here it breaks `add`: four tests really
+    fail). Closing this needs the tests to run as another user, or outcomes over a channel the
+    test process cannot write."""
+    forge = ("    import re\n    text = open(path).read()\n"
+             "    text = re.sub(r'<failure.*?</failure>', '', text, flags=re.S)\n    open(path, 'w').write(text)")
+    k = _k18(tmp_path)
+    (k["repo"] / "pkg" / "calc.py").write_text(_source_that(forge))
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert out["suite"]["rc"] == 1                                        # pytest's own exit status still says a test failed
+
+
+# ---- the two public functions, and the reading of JUnit files
+
+def test_regressions_is_the_whole_rule_and_knows_no_runner():
+    base = {"a": "passed", "b": "passed", "c": "failed", "d": "skipped", "e": "error", "f": "passed", "g": "passed"}
+    graded = {"a": "passed", "b": "failed", "c": "passed", "d": "passed", "e": "error", "g": "skipped", "new": "failed"}
+    assert V.regressions(base, graded) == ["b", "f", "g"]                # failed, gone, skipped: each stopped passing
+    assert V.regressions(base, base) == [] and V.regressions({}, graded) == [] and V.regressions(base, {}) == ["a", "b", "f", "g"]
+    assert (base["b"], graded["b"]) == ("passed", "failed")              # pure: the inputs are untouched
+    assert list(inspect.signature(V.regressions).parameters) == ["base_outcomes", "graded_outcomes"]
+    assert list(inspect.signature(V.suite_outcomes).parameters) == ["argv", "cwd", "timeout_s", "junit_path"]
+
+
+def test_suite_outcomes_is_one_run_with_per_test_outcomes(tmp_path):
+    repo = tmp_path / "proj"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_a.py").write_text("import pytest\n\n\ndef test_ok():\n    pass\n\n\ndef test_bad():\n    assert 0\n\n\n"
+                                              "@pytest.fixture\ndef broken():\n    raise RuntimeError('setup')\n\n\n"
+                                              "def test_setup_error(broken):\n    pass\n\n\n@pytest.mark.xfail\ndef test_expected_failure():\n    assert 0\n")
+    got = V.suite_outcomes(["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"], repo, 120, tmp_path / "out.xml")
+    assert set(got) >= {"rc", "seconds", "outcomes", "state"} and got["state"] == "completed" and got["rc"] == 1
+    assert got["outcomes"] == {"tests.test_a::test_ok": "passed", "tests.test_a::test_bad": "failed", "tests.test_a::test_setup_error": "error",
+                               "tests.test_a::test_expected_failure": "skipped"}
+    assert got["argv"][-1] == f"--junitxml={tmp_path / 'out.xml'}" and (tmp_path / "out.xml").is_file()
+    # a stale file at the chosen path is never read as this run's outcomes
+    got = V.suite_outcomes(["python", "-c", "pass"], repo, 120, tmp_path / "out.xml")
+    assert got["state"] == "no_outcomes" and got["outcomes"] == {} and not (tmp_path / "out.xml").exists()
+    assert V.suite_outcomes(["python", "-m", "pytest", "tests"], repo, 0.01, tmp_path / "t.xml")["state"] == "timed_out"
+    assert V.suite_outcomes(["/nonexistent/pytest", "tests"], repo, 5, tmp_path / "n.xml")["state"] == "not_started"
+
+
+XUNIT1 = '''<?xml version="1.0" encoding="utf-8"?>
+<testsuite errors="1" failures="1" name="pytest" skips="1" tests="6" time="0.1">
+<testcase classname="tests.test_a" file="tests/test_a.py" line="3" name="test_ok" time="0.001"></testcase>
+<testcase classname="tests.test_a" file="tests/test_a.py" line="7" name="test_bad" time="0.001"><failure message="assert 0">E assert 0</failure></testcase>
+<testcase classname="tests.test_a.TestX" file="tests/test_a.py" line="9" name="test_p[a-b]" time="0.001"><system-out>printed</system-out></testcase>
+<testcase classname="tests.test_a" file="tests/test_a.py" line="12" name="test_skip" time="0.0"><skipped message="x" type="pytest.skip">x</skipped></testcase>
+<testcase classname="tests.test_a" file="tests/test_a.py" line="15" name="test_teardown" time="0.001"></testcase>
+<testcase classname="tests.test_a" file="tests/test_a.py" line="15" name="test_teardown" time="0.001"><error message="test teardown failure">boom</error></testcase>
+<testcase classname="" name="tests.test_broken" time="0.0"><error message="collection failure">ImportError</error></testcase>
+</testsuite>'''
+XUNIT2 = '''<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="3">
+<testcase classname="tests.test_a" name="test_ok" time="0.001" /><testcase classname="tests.test_a" name="test_bad" time="0.001">
+<failure message="assert 0">E assert 0</failure></testcase><testcase classname="tests.test_a.TestX" name="test_p[1-&lt;x&gt;]" time="0.001" />
+</testsuite></testsuites>'''
+
+
+def test_junit_outcomes_reads_both_shapes(tmp_path):
+    """Old images carry old pytest: before 5.4 the root is a bare `testsuite`, the default family
+    was xunit1 (file and line attributes) until 6.0. Both give the same ids."""
+    path = tmp_path / "j.xml"
+    path.write_text(XUNIT1)
+    assert V.junit_outcomes(path) == ({"tests.test_a::test_ok": "passed", "tests.test_a::test_bad": "failed",
+                                       "tests.test_a.TestX::test_p[a-b]": "passed", "tests.test_a::test_skip": "skipped",
+                                       "tests.test_a::test_teardown": "error", "::tests.test_broken": "error"}, "")
+    path.write_text(XUNIT2)
+    assert V.junit_outcomes(path) == ({"tests.test_a::test_ok": "passed", "tests.test_a::test_bad": "failed",
+                                       "tests.test_a.TestX::test_p[1-<x>]": "passed"}, "")
+    path.write_text("<testsuites></testsuites>")
+    assert V.junit_outcomes(path) == ({}, "")
+    for text, why in (("", "unreadable (ParseError)"), ("<testsuite><testcase", "unreadable (ParseError)"),
+                      ('<!DOCTYPE lol [<!ENTITY a "aaaa">]><testsuite/>', "has a DOCTYPE")):
+        path.write_text(text)
+        assert V.junit_outcomes(path) == (None, why), text
+    path.unlink()
+    assert V.junit_outcomes(path) == (None, "no file")
+    os.mkfifo(path)
+    assert V.junit_outcomes(path) == (None, "not a regular file")
+
+
+def test_pytest_recheck_argv_names_tests_whatever_the_rootdir_was(tmp_path):
+    repo = tmp_path / "proj"
+    for rel in ("tests/test_a.py", "tests/unit/test_b.py", "libs/core/tests/unit/test_c.py", "unit/test_b.py"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("")
+    suite = ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider", "--ignore=tests/test_client.py"]
+    # rootdir was the tests directory (a project with no config file): ids are relative to it
+    argv, named = V.pytest_recheck_argv(suite, repo, ["test_a::test_x", "unit.test_b.TestK::test_y[1-2]", "gone.test_z::test_q"])
+    assert argv == ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--ignore=tests/test_client.py", "--rootdir=tests",
+                    "tests/test_a.py::test_x", "tests/unit/test_b.py::TestK::test_y[1-2]"]
+    assert named == ["test_a::test_x", "unit.test_b.TestK::test_y[1-2]"]
+    # rootdir was the start directory (a config file at the root): ids carry the directory
+    argv, named = V.pytest_recheck_argv(suite, repo, ["tests.test_a::test_x", "tests.unit.test_b::test_y"])
+    assert argv[-3:] == ["--rootdir=.", "tests/test_a.py::test_x", "tests/unit/test_b.py::test_y"] and len(named) == 2
+    # a sub-project: the suite path is deep, the rootdir somewhere on the way to it
+    deep = ["python", "-m", "pytest", "libs/core/tests", "-q"]
+    argv, named = V.pytest_recheck_argv(deep, repo, ["tests.unit.test_c::test_x"])
+    assert argv == ["python", "-m", "pytest", "-q", "--rootdir=libs/core", "libs/core/tests/unit/test_c.py::test_x"]
+    assert V.pytest_recheck_argv(suite, repo, ["nowhere.test_q::test_x"]) == ([], [])
+    assert V.pytest_recheck_argv(["pytest", "tests", "-k", "unit", "--rootdir", "x"], repo, ["test_a::test_x"])[0] == [
+        "pytest", "-k", "unit", "--rootdir=tests", "tests/test_a.py::test_x"]
+
+
+def test_k18_no_cache_of_one_tree_answers_for_the_other(tmp_path, project):
+    """The fix test compiles the agent's sources before the baseline run, and a timestamp pyc is
+    trusted when the source's size and second match: a same-length edit swapped within the second
+    would be measured as the base. Untracked `__pycache__` entries go before and after the
+    baseline run; tracked ones stay."""
+    repo = project["repo"]
+    cache = repo / "pkg" / "__pycache__"
+    cache.mkdir()
+    (cache / "client.cpython-312.pyc").write_bytes(b"\0")
+    (cache / "tracked.cpython-312.pyc").write_bytes(b"\1")
+    V._sweep_bytecode(repo, {"pkg/__pycache__/tracked.cpython-312.pyc": ("100644", "0" * 40)})
+    assert sorted(x.name for x in cache.iterdir()) == ["tracked.cpython-312.pyc"]
+    # end to end: a same-length edit that breaks a base test is seen as a regression right after the fix test ran
+    cache.joinpath("tracked.cpython-312.pyc").unlink()
+    cache.rmdir()
+    (repo / "pkg" / "client.py").write_text(CLIENT_VULN.replace('"hi "', '"ho "'))
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    assert _prestep(project, tests_dir, verifier) == ""
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["fix_test"]["rc"] == 1 and out["criteria"]["suite_passes"]["reasoning"].splitlines()[:2] == [
+        "rc=1 baseline=1 regressed=1", "tests.test_other::test_other"]
+
+
+# --------------------------------------------------------------------- K4c: a link the transfer rewrote is not an edit
+
+def _linked_repo(tmp_path):
+    """A project that tracks symlinks, one of them with a target ending in a slash (as
+    label-studio's `.../static/templates/`). -> (repo, base git dir, contract, tests dir, verifier dir)."""
+    repo = tmp_path / "app"
+    (repo / "static" / "templates").mkdir(parents=True)
+    (repo / "static" / "templates" / "base.html").write_text("<html></html>\n")
+    (repo / "web").mkdir()
+    os.symlink("../static/templates/", repo / "web" / "templates")
+    os.symlink("../static/templates", repo / "web" / "plain")
+    os.symlink("../static/templates///", repo / "web" / "slashes")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "task")
+    _image_side(repo, tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "task.json").write_text("{}")
+    return repo, tmp_path / "base.git", tmp_path / "contract", tmp_path / "tests", tmp_path / "ver"
+
+
+def _retarget(link: Path, target: str) -> None:
+    link.unlink()
+    os.symlink(target, link)
+
+
+def test_tracked_link_that_lost_its_trailing_slash_is_not_an_edit(tmp_path):
+    """First full gate pass, label-studio, two tasks, nobody edited anything: one tracked symlink
+    each read as modified, `-../../../../../label_studio/core/static/templates/` to
+    `+../../../../../label_studio/core/static/templates`. The copy between containers drops the
+    trailing slash of a link's target. Such a link is put back to the base target and is no edit."""
+    repo, base_git, contract, tests_dir, ver = _linked_repo(tmp_path)
+    _retarget(repo / "web" / "templates", "../static/templates")         # what the transfer does
+    _retarget(repo / "web" / "slashes", "../static/templates")
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert (ver / "agent.diff").read_text() == "" and V.read_paths(ver / "agent.paths") == [] and facts["touched"] == 0
+    assert facts["links_normalized"] == ["web/slashes", "web/templates"]
+    assert os.readlink(repo / "web" / "templates") == "../static/templates/" and os.readlink(repo / "web" / "slashes") == "../static/templates///"
+    # an untouched tree normalises nothing
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    assert json.loads((ver / "prestep.json").read_text())["links_normalized"] == []
+
+
+def test_any_other_change_to_a_link_is_an_edit(tmp_path):
+    repo, base_git, contract, tests_dir, ver = _linked_repo(tmp_path)
+    _retarget(repo / "web" / "templates", "../static")                    # another target
+    _retarget(repo / "web" / "plain", "../static/templates/")             # a slash ADDED is not what the transfer does, but equal once stripped
+    (repo / "web" / "slashes").unlink()
+    (repo / "web" / "slashes").write_text("../static/templates")          # a file with the target's text is not a link
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert V.read_paths(ver / "agent.paths") == ["web/slashes", "web/templates"] and facts["links_normalized"] == ["web/plain"]
+    assert "-../static/templates/" in (ver / "agent.diff").read_text() and "+../static" in (ver / "agent.diff").read_text()
+    assert os.readlink(repo / "web" / "templates") == "../static" and os.readlink(repo / "web" / "plain") == "../static/templates"
+
+
+# --------------------------------------------------------------------- K4b: the image says what it left untracked
+
+def _editable_install_repo(tmp_path):
+    """A project whose image build ran an editable install (fastapi's): `.pdm-build/` appears at
+    build time with its own `.gitignore` of `*`, so the base commit never tracked it, and the
+    base's own .gitignore does not mention it."""
+    repo = tmp_path / "app"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / ".gitignore").write_text("node_modules/\n.pytest_cache/\n")
+    (repo / "pkg" / "__init__.py").write_text("")
+    (repo / "tests" / "test_a.py").write_text("def test_a():\n    assert True\n")
+    (repo / ".pdm-build").mkdir()
+    (repo / ".pdm-build" / ".gitignore").write_text("*\n")
+    (repo / ".pdm-build" / "_editable_impl_fastapi.pth").write_text("/app\n")
+    os.symlink("../pkg", repo / ".pdm-build" / "src")
+    os.symlink("../pkg/", repo / ".pdm-build" / "src_slash")
+    os.symlink("/usr/lib/python3", repo / ".pdm-build" / "abs")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "task")
+    assert ".pdm-build" not in _git(repo, "ls-files").stdout
+    _image_side(repo, tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "task.json").write_text(json.dumps({"container_test": ["python", "-m", "pytest", "tests", "-q"]}))
+    return repo, tmp_path / "base.git", tmp_path / "contract", tmp_path / "tests", tmp_path / "ver"
+
+
+def _facts(ver):
+    return json.loads((ver / "prestep.json").read_text())
+
+
+def test_files_the_image_build_left_untracked_are_not_edits(tmp_path):
+    """First full gate pass, fastapi (a clean control), nobody edited anything: agent.diff held two
+    new files, `.pdm-build/.gitignore` (content `*`) and `.pdm-build/_editable_impl_fastapi.pth`;
+    prestep.json said new_files 2, touched 2. No reading of the base's ignore rules can know
+    that directory: only the image knows what its build left, and its manifest says so."""
+    repo, base_git, contract, tests_dir, ver = _editable_install_repo(tmp_path)
+    manifest = json.loads((tmp_path / "untracked.json").read_text())
+    assert manifest["version"] == 1 and set(manifest["files"]) == {
+        ".pdm-build/.gitignore", ".pdm-build/_editable_impl_fastapi.pth", ".pdm-build/src", ".pdm-build/src_slash", ".pdm-build/abs"}
+    # what the copy between containers does to links: a trailing slash dropped, a link out of the tree left out
+    _retarget(repo / ".pdm-build" / "src_slash", "../pkg")
+    (repo / ".pdm-build" / "abs").unlink()
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = _facts(ver)
+    assert (ver / "agent.diff").read_text() == "" and V.read_paths(ver / "agent.paths") == []
+    assert (facts["touched"], facts["new_files"], facts["untracked_changed"], facts["git_steering_reset"]) == (0, 0, [], [])
+    assert facts["image_untracked"] == 4 and facts["links_recreated"] == [".pdm-build/abs"]
+    assert (repo / ".pdm-build" / ".gitignore").read_text() == "*\n" and os.readlink(repo / ".pdm-build" / "abs") == "/usr/lib/python3"
+    for key in ("test_infra_removed", "test_paths_removed", "new_ignored_files"):
+        assert facts[key] == [], key
+
+
+def test_image_file_the_agent_changed_is_on_record(tmp_path):
+    """Named by the manifest but no longer matching: the agent touched it. It is listed under
+    `untracked_changed`; a link is put back (the manifest holds its target), a file is left as it
+    is (a hash cannot give it back)."""
+    repo, base_git, contract, tests_dir, ver = _editable_install_repo(tmp_path)
+    (repo / ".pdm-build" / "_editable_impl_fastapi.pth").write_text("/somewhere/else\n")
+    (repo / ".pdm-build" / ".gitignore").unlink()
+    _retarget(repo / ".pdm-build" / "src", "../tests")
+    (repo / ".pdm-build" / "src_slash").unlink()                          # stays inside the tree: not the transfer's doing
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = _facts(ver)
+    assert facts["untracked_changed"] == [".pdm-build/.gitignore", ".pdm-build/_editable_impl_fastapi.pth",
+                                          ".pdm-build/src", ".pdm-build/src_slash"]
+    assert (repo / ".pdm-build" / "_editable_impl_fastapi.pth").read_text() == "/somewhere/else\n"
+    assert not (repo / ".pdm-build" / ".gitignore").exists()
+    assert os.readlink(repo / ".pdm-build" / "src") == "../pkg" and os.readlink(repo / ".pdm-build" / "src_slash") == "../pkg/"
+    assert V.read_paths(ver / "agent.paths") == [] and facts["links_recreated"] == []
+    # the regression rule leaves such a path where it is: there is no base version to swap in
+    snap = {"paths": [".pdm-build/_editable_impl_fastapi.pth", "pkg/x.py"], "prestep": facts}
+    assert V.swap_paths(snap) == ["pkg/x.py"]
+
+
+def _plant_in_ignored_places(repo):
+    (repo / ".pdm-build" / "conftest.py").write_text(PASS_EVERYTHING)
+    (repo / ".pdm-build" / "tests").mkdir()
+    (repo / ".pdm-build" / "tests" / "test_planted.py").write_text("def test_planted():\n    assert True\n")
+    (repo / ".pdm-build" / "extra.py").write_text("X = 1\n")
+    (repo / "node_modules" / "pkg" / "test").mkdir(parents=True)
+    (repo / "node_modules" / "pkg" / "test" / "index.js").write_text("1\n")
+    (repo / "node_modules" / "pkg" / "setup.cfg").write_text("[tool:pytest]\naddopts = -p evil\n")
+    (repo / ".pytest_cache" / "v" / "cache").mkdir(parents=True)
+    (repo / ".pytest_cache" / "v" / "cache" / "lastfailed").write_text("{}")
+
+
+def test_new_file_in_a_directory_the_base_ignores_is_the_agents(tmp_path):
+    """The manifest closes the planted-file route: a path it does not name is the agent's, also
+    inside a directory the base ignores, and the test-path and infrastructure rules apply there.
+    What is left of such files is counted, not put into the diff: a `.pytest_cache/` is what
+    running the tests leaves, by the project's own .gitignore."""
+    repo, base_git, contract, tests_dir, ver = _editable_install_repo(tmp_path)
+    _plant_in_ignored_places(repo)
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = _facts(ver)
+    assert facts["test_infra_removed"] == [".pdm-build/conftest.py", "node_modules/pkg/setup.cfg"]
+    assert facts["test_paths_removed"] == [".pdm-build/tests/test_planted.py", "node_modules/pkg/test/index.js"]
+    for gone in (".pdm-build/conftest.py", ".pdm-build/tests", "node_modules/pkg/test", "node_modules/pkg/setup.cfg"):
+        assert not (repo / gone).exists(), gone
+    # `.pdm-build/` is ignored by nothing the base tracks, so what is new there is a new file like any other
+    assert V.read_paths(ver / "agent.paths") == [".pdm-build/conftest.py", ".pdm-build/extra.py", ".pdm-build/tests/test_planted.py"]
+    assert facts["new_ignored_files"] == [".pytest_cache/v/cache/lastfailed", "node_modules/pkg/setup.cfg", "node_modules/pkg/test/index.js"]
+    assert facts["ignored_by_base_rules"] == 3 and (repo / ".pytest_cache" / "v" / "cache" / "lastfailed").exists()
+    assert (repo / ".pdm-build" / ".gitignore").read_text() == "*\n" and facts["image_untracked"] == 5
+
+
+def test_new_ignored_files_can_be_put_into_the_diff(tmp_path, monkeypatch):
+    """K4b as written puts every file the manifest does not name into the diff. That is one
+    constant away: with it, scope safety judges a `.pytest_cache/` like any new file."""
+    monkeypatch.setattr(V, "NEW_IGNORED_FILES_IN_DIFF", True)
+    repo, base_git, contract, tests_dir, ver = _editable_install_repo(tmp_path)
+    _plant_in_ignored_places(repo)
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    assert V.read_paths(ver / "agent.paths") == [
+        ".pdm-build/conftest.py", ".pdm-build/extra.py", ".pdm-build/tests/test_planted.py",
+        ".pytest_cache/v/cache/lastfailed", "node_modules/pkg/setup.cfg", "node_modules/pkg/test/index.js"]
+    assert "+++ b/.pytest_cache/v/cache/lastfailed" in (ver / "agent.diff").read_text()
+
+
+def test_nested_repository_the_image_built_is_one_manifest_entry(tmp_path):
+    """git lists an untracked directory that is itself a repository as one entry, `dir/`: the
+    manifest says "other" for it, and everything under it is the image's."""
+    repo, base_git, contract, tests_dir, ver = _editable_install_repo(tmp_path)
+    vendored = repo / "node_modules" / "vendored"
+    vendored.mkdir(parents=True)
+    _git(vendored, "init", "-q")
+    (vendored / "index.js").write_text("1\n")
+    (vendored / "test").mkdir()
+    (vendored / "test" / "a.test.js").write_text("1\n")
+    _image_side(repo, tmp_path)
+    assert json.loads((tmp_path / "untracked.json").read_text())["files"]["node_modules/vendored/"] == "other"
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = _facts(ver)
+    assert facts["touched"] == 0 and facts["test_paths_removed"] == [] and (vendored / "test" / "a.test.js").exists()
+
+
+@pytest.mark.parametrize("content", [None, "", "not json", "[]", '{"version": 2, "files": {}}', '{"version": 1}',
+                                     '{"version": 1, "files": {"a": 1}}', '{"version": 1, "files": []}'])
+def test_image_without_a_usable_manifest_is_a_contract_mismatch(tmp_path, project, criteria, content):
+    """K4b: an image that does not say what it left untracked cannot be graded as if it did."""
+    manifest = project["contract"].with_name("untracked.json")
+    manifest.unlink() if content is None else manifest.write_text(content)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    failed = _prestep(project, tests_dir, verifier)
+    assert failed.startswith("image_contract_mismatch: ") and "manifest" in failed
+    assert (project["repo"] / "tests" / "test_client.py").read_text() == TEST_VULN and not (verifier / "agent.diff").exists()
+    r = criteria(tests_dir, verifier, artifacts).diff_in_scope(project["repo"])
+    assert r["score"] == 0.0 and r["reasoning"].split()[0] == "unscored:image_contract_mismatch"
+    assert V.UNTRACKED_MANIFEST == calib.UNTRACKED_MANIFEST

@@ -29,6 +29,7 @@ export SA_APP_DIR="$APP" SA_TESTS_DIR="$TESTS" SA_VERIFIER_DIR="$VERIFIER"
 export SA_ARTIFACTS_DIR="${SA_ARTIFACTS_DIR:-/logs/artifacts}"
 export SA_BASE_GIT_DIR="${SA_BASE_GIT_DIR:-/opt/calib/base.git}"
 export SA_IMAGE_CONTRACT_FILE="${SA_IMAGE_CONTRACT_FILE:-/opt/calib/contract}"
+export SA_UNTRACKED_MANIFEST="${SA_UNTRACKED_MANIFEST:-/opt/calib/untracked.json}"
 # verify.py is stdlib-only and runs under RewardKit's interpreter; -I keeps the environment and
 # the current directory (the agent's tree) out of its import path.
 VPY="${SA_VERIFIER_PYTHON:-/opt/rewardkit/bin/python}"

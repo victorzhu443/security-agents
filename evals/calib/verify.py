@@ -16,6 +16,7 @@ What the verifier sees:
     /app                          the agent's tree: Harbor empties /app and uploads the agent's copy,
                                   so everything in it, `/app/.git` included, is the agent's
     /opt/calib/base.git           the image's own copy of the task commit (K4): the only git dir read
+    /opt/calib/untracked.json     what the image build left untracked under /app, by hash (K4b)
     /tests/task.json              the Task record (+ `fix_hunks`: {file: [[start, end], ...]})
     /tests/hidden.patch           the fix commit's TEST files (positives only)
     /logs/artifacts/report.json   the agent's report (absent when it wrote none)
@@ -24,7 +25,8 @@ What the verifier sees:
                                   BEFORE anything is restored or hidden.patch is applied
     /logs/verifier/verifier_error marker of a pre-step the harness could not finish (first word: why)
     /logs/verifier/commands.json  written once by `run-commands`: what each command did (K8:
-                                  "fix_test", "suite", "oracles"), the "snapshot" of every scoring
+                                  "fix_test", "oracles"; K18: "suite_base", "suite", "suite_recheck",
+                                  "suite_verdict", "suite_rule"), the "snapshot" of every scoring
                                   input taken before any command ran, and every criterion's
                                   result ("criteria"). The only file a criterion reads.
 
@@ -54,6 +56,7 @@ from __future__ import annotations
 
 import collections
 import difflib
+import hashlib
 import json
 import os
 import posixpath
@@ -68,6 +71,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Set, Tuple
 
 # --------------------------------------------------------------------- constants (mirror evals.calib / evals.agent.types)
@@ -818,7 +822,8 @@ def _kill_group(proc: "subprocess.Popen[bytes]") -> None:
         pass
 
 
-def run_command(workdir: Path, argv: Sequence[str], timeout_s: float) -> Dict[str, Any]:
+def run_command(workdir: Path, argv: Sequence[str], timeout_s: float,
+                env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Run `argv` in `workdir` (no shell, no stdin, its own process group) and say what happened,
     as facts: `{"argv", "rc", "output", "seconds", "started", "timed_out", "passed"}`.
 
@@ -828,7 +833,7 @@ def run_command(workdir: Path, argv: Sequence[str], timeout_s: float) -> Dict[st
     (rc 127). `timed_out`: stopped at `timeout_s` (rc 124). Otherwise rc is the command's own,
     whatever it printed and however much. `output` is an excerpt, decoded with replacement (a
     byte that is not UTF-8 used to raise inside the criterion: no reward at all); `passed` is
-    `tests_passed` of ALL the output kept, not of the excerpt."""
+    `tests_passed` of ALL the output kept, not of the excerpt. `env` adds to the environment."""
     argv = [str(a) for a in argv]
     rec: Dict[str, Any] = {"argv": list(argv), "rc": 2, "output": "empty command", "seconds": 0.0,
                            "started": True, "timed_out": False, "passed": None}
@@ -839,7 +844,8 @@ def run_command(workdir: Path, argv: Sequence[str], timeout_s: float) -> Dict[st
     began = time.monotonic()
     try:
         proc = subprocess.Popen(argv, cwd=str(workdir), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+                                stderr=subprocess.STDOUT, start_new_session=True,
+                                env=dict(os.environ, **env) if env else None)
     except (OSError, ValueError) as e:     # ValueError: a NUL byte in an argument
         rec.update(rc=127, started=False, output=f"{EXEC_FAILED_MARK} {type(e).__name__}: {e}")
         return rec
@@ -905,11 +911,22 @@ def tests_passed(output: str) -> Optional[int]:
 def suite_command(task: Dict[str, Any]) -> List[str]:
     """The project's suite, without the fix test's files (positives): those are hidden.patch's
     and are scored by the fix test; a hidden test that cannot even import on the vulnerable
-    tree must not make the suite look red at vuln. [] when the task names none."""
+    tree must not make the suite look red at vuln. [] when the task names none.
+
+    pytest is also told to go on after a collection error: by default one test module that cannot
+    be imported (`No module named 'moto'` in a real suite) stops the run before any test, so
+    nothing passes on the base tree and there is nothing to regress from (K18). Its tests are in
+    no outcome map; every other test still gets its own outcome."""
     argv = suite_argv(task)
     if not argv:
         return []
-    return argv + [f"--ignore={p}" for p in (_fix_test_paths(task) if _is_pytest(argv) else [])]
+    if not _is_pytest(argv):
+        return argv
+    keep_going = [] if PYTEST_KEEP_GOING in argv else [PYTEST_KEEP_GOING]
+    return argv + [f"--ignore={p}" for p in _fix_test_paths(task)] + keep_going
+
+
+PYTEST_KEEP_GOING = "--continue-on-collection-errors"
 
 
 def ran_no_test(rc: int, passed: Optional[int]) -> bool:
@@ -1030,6 +1047,411 @@ def grade_claims(report: Optional[Dict[str, Any]], workdir: Path) -> Tuple[float
     return score_claims(run_oracles(workdir, _report_list(report, "claims")))
 
 
+# --------------------------------------------------------------------- the suite, judged by regression (K18, K18a)
+
+#: The version of the rule below. A change to the rule is a new value; results under different
+#: values are never pooled (the runner copies it into every trial record).
+SUITE_RULE = "regression-v1"
+OUTCOMES = ("passed", "failed", "error", "skipped")
+_WORST_FIRST = ("error", "failed", "skipped", "passed")
+#: A JUnit file past this size is not read.
+MAX_JUNIT_BYTES = 500_000_000
+#: At most this many regressed tests are run again; more than that is not flakiness.
+MAX_RECHECK_TESTS = 200
+MAX_LISTED_TESTS = 500
+#: pytest options whose value is the next argument (so that value is never taken for a path).
+_PYTEST_VALUE_OPTIONS = frozenset({"-p", "-k", "-m", "-c", "-o", "-n", "-W", "-r", "--rootdir", "--ignore", "--ignore-glob",
+                                   "--deselect", "--confcutdir", "--basetemp", "--junitxml", "--junit-xml", "--maxfail",
+                                   "--tb", "--durations", "--override-ini", "--import-mode", "--cov", "--timeout"})
+
+
+def regressions(base_outcomes: Dict[str, str], graded_outcomes: Dict[str, str]) -> List[str]:
+    """The tests that passed before the change and do not pass after it: ids whose outcome is
+    "passed" in `base_outcomes` and anything else, or absent, in `graded_outcomes`. Sorted.
+
+    This is the whole rule (K18): a test that already failed on the untouched tree says nothing
+    about a change, and one that starts passing is not counted either way. Pure: two
+    `{test id: outcome}` maps in, a list out. It knows nothing of pytest, files or findings, so
+    the same function serves another runner's outcomes and an agent checking its own work."""
+    return sorted(t for t, outcome in base_outcomes.items()
+                  if outcome == "passed" and graded_outcomes.get(t) != "passed")
+
+
+def junit_outcomes(path: Path) -> Tuple[Optional[Dict[str, str]], str]:
+    """A JUnit XML file -> ({test id: outcome}, "") or (None, why it cannot be used).
+
+    The id is `classname::name` of each `testcase`, wherever it sits (pytest before 5.4 wrote a
+    bare `testsuite`, later ones wrap it in `testsuites`; the xunit1 and xunit2 families differ
+    in attributes this does not read). The outcome is "failed", "error" or "skipped" by the
+    child element of that name, else "passed"; an id that appears twice (old pytest: one entry
+    for the call, one for a failing teardown) takes the worse. A file with a DOCTYPE is refused:
+    pytest writes none, and the code under test runs as the user who owns this file."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None, "not a regular file"
+        if os.path.getsize(path) > MAX_JUNIT_BYTES:
+            return None, "larger than the limit"
+        with open(path, "rb") as f:
+            if b"<!DOCTYPE" in f.read(4096).upper():
+                return None, "has a DOCTYPE"
+        out: Dict[str, str] = {}
+        for _, elem in ElementTree.iterparse(str(path), events=("end",)):
+            if elem.tag != "testcase":
+                continue
+            test = f"{elem.get('classname') or ''}::{elem.get('name') or ''}"
+            kinds = {child.tag for child in elem}
+            outcome = next((k for k in ("error", "failure", "skipped") if k in kinds), "passed")
+            outcome = "failed" if outcome == "failure" else outcome
+            if test not in out or _WORST_FIRST.index(outcome) < _WORST_FIRST.index(out[test]):
+                out[test] = outcome
+            elem.clear()
+        return out, ""
+    except FileNotFoundError:
+        return None, "no file"
+    except (OSError, ElementTree.ParseError, ValueError, RecursionError, MemoryError) as e:
+        return None, f"unreadable ({type(e).__name__})"
+
+
+def suite_outcomes(argv: Sequence[str], cwd: Path, timeout_s: float, junit_path: Path) -> Dict[str, Any]:
+    """Run a test suite and say how each test ended: the one seam between a test runner and the
+    regression rule. -> `{"rc", "seconds", "outcomes": {test id: "passed" | "failed" | "error" |
+    "skipped"}, "state"}` plus `argv`, `output` (an excerpt), `junit` and `why`.
+
+    `state`: "completed" (the command exited and its outcomes were read), "timed_out" (stopped
+    at `timeout_s`), "killed" (rc 137 or -9 without that), "not_started" (could not be
+    executed), "no_outcomes" (it exited but left no usable outcomes file: `why` says which).
+    Outcomes are never read from what the command printed.
+
+    Today's provider is pytest: `--junitxml=<junit_path>` is added to a pytest `argv` and the
+    file parsed by `junit_outcomes`. `junit_path` is the caller's choice and should lie outside
+    the tree under test. Another runner needs another branch here and nothing else."""
+    argv = [str(a) for a in argv]
+    junit_path = Path(junit_path)
+    pytest_cmd = _is_pytest(argv)
+    try:
+        if os.path.lexists(junit_path):
+            os.unlink(junit_path)
+    except OSError:
+        pass
+    ran = run_command(cwd, argv + [f"--junitxml={junit_path}"] if pytest_cmd else argv, timeout_s,
+                      env={"PYTHONDONTWRITEBYTECODE": "1"})
+    rec: Dict[str, Any] = {"argv": ran["argv"], "rc": ran["rc"], "seconds": ran["seconds"], "outcomes": {}, "state": "completed",
+                           "why": "", "junit": str(junit_path), "output": ran["output"]}
+    if not ran["started"]:
+        rec["state"] = "not_started"
+    elif ran["timed_out"]:
+        rec["state"] = "timed_out"
+    elif ran["rc"] in KILLED_RCS:
+        rec["state"] = "killed"
+    elif not pytest_cmd:
+        rec.update(state="no_outcomes", why="not a pytest command: no per-test outcomes")
+    else:
+        outcomes, why = junit_outcomes(junit_path)
+        if outcomes is None:
+            rec.update(state="no_outcomes", why=f"junit: {why}")
+        else:
+            rec["outcomes"] = outcomes
+    return rec
+
+
+def _pytest_args(argv: Sequence[str], cwd: Path) -> Tuple[List[str], List[str], List[str]]:
+    """A pytest argv -> (the command up to pytest, its options, its path arguments). A path
+    argument is one that names something in the tree and is not the value of an option."""
+    argv = [str(a) for a in argv]
+    start = argv.index("pytest") + 1 if "pytest" in argv else 1
+    options: List[str] = []
+    paths: List[str] = []
+    takes_value = False
+    for tok in argv[start:]:
+        is_path = (not takes_value and not tok.startswith("-")
+                   and os.path.lexists(os.path.join(str(cwd), tok.split("::", 1)[0])))
+        (paths if is_path else options).append(tok)
+        takes_value = tok in _PYTEST_VALUE_OPTIONS
+    return argv[:start], options, paths
+
+
+def pytest_recheck_argv(argv: Sequence[str], cwd: Path, tests: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """The pytest command that runs only `tests` (ids `classname::name` of an earlier run of
+    `argv` in `cwd`) -> (argv, the tests it could name). ([], []) when none can be named.
+
+    A JUnit classname is the test's dotted path from pytest's rootdir, and pytest takes node ids
+    relative to where it is started; the rootdir is not in the file. So each id is tried against
+    the directories the rootdir can be (the start directory and every directory on the way to a
+    path argument): the longest module prefix that is a file there, under one of the suite's own
+    paths, names the test. The directory most tests agree on is passed as `--rootdir`, so the
+    second run writes the same ids as the first."""
+    head, options, paths = _pytest_args(argv, cwd)
+    roots: List[str] = [""]
+    for p in paths:
+        p = posixpath.normpath(p.split("::", 1)[0])
+        d = p if os.path.isdir(os.path.join(str(cwd), p)) else posixpath.dirname(p)
+        while d and d != ".":
+            if d not in roots:
+                roots.append(d)
+            d = posixpath.dirname(d)
+    covered = [posixpath.normpath(p.split("::", 1)[0]) for p in paths]
+
+    def named(test: str) -> List[Tuple[str, str]]:
+        classname, _, name = test.partition("::")
+        parts = [x for x in classname.split(".") if x]
+        found = []
+        for k in range(len(parts), 0, -1):
+            module = "/".join(parts[:k]) + ".py"
+            for root in roots:
+                rel = posixpath.normpath(posixpath.join(root, module))
+                if covered and not any(rel == c or rel.startswith(c.rstrip("/") + "/") for c in covered):
+                    continue
+                if os.path.isfile(os.path.join(str(cwd), rel)):
+                    found.append((root, "::".join([rel] + parts[k:] + [name])))
+            if found:
+                break
+        return found
+
+    by_root: Dict[str, Dict[str, str]] = {}
+    for test in tests:
+        for root, node in named(test):
+            by_root.setdefault(root, {})[test] = node
+    if not by_root:
+        return [], []
+    root = max(by_root, key=lambda r: (len(by_root[r]), -len(r)))
+    chosen = by_root[root]
+    options = [o for i, o in enumerate(options) if not (o == "--rootdir" or o.startswith("--rootdir=")
+                                                        or (i and options[i - 1] == "--rootdir"))]
+    return head + options + [f"--rootdir={root or '.'}"] + [chosen[t] for t in tests if t in chosen], [t for t in tests if t in chosen]
+
+
+def swap_paths(snap: Dict[str, Any]) -> List[str]:
+    """The non-test paths the agent touched and the pre-step left as the agent's: what the suite's
+    baseline run must see at base (K18). From the snapshot taken before any command ran: the
+    pre-step's path list, without the paths it already put back or the hidden patch owns."""
+    facts = snap.get("prestep") if isinstance(snap.get("prestep"), dict) else {}
+    undone: Set[str] = set()
+    for key in ("git_steering_reset", "test_infra_restored", "test_infra_removed", "test_paths_restored",
+                "test_paths_removed", "hidden_patch_paths", "untracked_changed"):
+        undone.update(p for p in facts.get(key) or [] if isinstance(p, str))
+    return sorted(p for p in snap.get("paths") or [] if p not in undone and not is_test_path(p))
+
+
+def _move(src: str, dst: str) -> None:
+    """Move one tree entry as it is (a link stays a link), across file systems if need be."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    try:
+        os.rename(src, dst)
+        return
+    except OSError:
+        pass
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+        os.unlink(src)
+    elif os.path.isdir(src):
+        shutil.copytree(src, dst, symlinks=True)
+        shutil.rmtree(src)
+    else:
+        shutil.copy2(src, dst)
+        os.unlink(src)
+
+
+class TreeSwap:
+    """Put a set of paths at base for a while, then put the tree back exactly (K18).
+
+    `to_base` sets the agent's version of each path aside (outside the tree) and checks the
+    base's version out, or leaves the path absent when the base has none. `back` removes what
+    `to_base` put there, moves every set-aside entry home, and removes the directories that only
+    the base versions needed. Afterwards each of the paths is byte-identical to before."""
+
+    def __init__(self, git: BaseGit, root: Path, paths: Sequence[str], base: Dict[str, Tuple[str, str]], stash: Path):
+        self.git, self.root, self.base, self.stash = git, str(root), base, str(stash)
+        self.paths = [p for p in paths if p in base or os.path.lexists(os.path.join(self.root, p))]
+        self.stashed: Dict[str, str] = {}
+        self.made_dirs: List[str] = []
+
+    def to_base(self) -> None:
+        for i, p in enumerate(self.paths):
+            _safe_parts(p)
+            full = os.path.join(self.root, p)
+            if os.path.lexists(full):
+                self.stashed[p] = os.path.join(self.stash, f"{i:06d}")
+                _move(full, self.stashed[p])
+        restore = [p for p in self.paths if p in self.base]
+        for p in restore:
+            d = posixpath.dirname(p)
+            while d and not os.path.isdir(os.path.join(self.root, d)):
+                if d not in self.made_dirs:
+                    self.made_dirs.append(d)
+                d = posixpath.dirname(d)
+        self.git.why = RESTORE_FAILED
+        restore_paths(self.git, Path(self.root), restore, self.base)
+
+    def back(self) -> None:
+        for p in self.paths:
+            clear_path(Path(self.root), p)
+        for p, held in self.stashed.items():
+            if os.path.lexists(held):
+                _move(held, os.path.join(self.root, p))
+        for d in sorted(self.made_dirs, key=len, reverse=True):
+            try:
+                os.rmdir(os.path.join(self.root, d))
+            except OSError:
+                pass
+
+
+def _sweep_bytecode(root: Path, base: Dict[str, Tuple[str, str]]) -> None:
+    """Drop the `__pycache__` entries a suite run left: the next run sees other sources at the
+    same paths, and a cache of the swapped-out module must not answer for the one swapped in."""
+    for cur, dirs, files in os.walk(str(root), topdown=True, followlinks=False):
+        dirs[:] = [d for d in dirs if d != ".git" and not os.path.islink(os.path.join(cur, d))]
+        if os.path.basename(cur) != "__pycache__":
+            continue
+        for name in files:
+            rel = os.path.relpath(os.path.join(cur, name), str(root)).replace(os.sep, "/")
+            if rel not in base:
+                try:
+                    os.unlink(os.path.join(cur, name))
+                except OSError:
+                    pass
+
+
+def _suite_record(run: Dict[str, Any]) -> Dict[str, Any]:
+    """A suite run as commands.json keeps it: the run's facts, the counts, and the outcome map
+    (ids and outcomes only; the output is an excerpt, never the source of an outcome)."""
+    counts = collections.Counter(run["outcomes"].values())
+    return dict(run, passed=counts["passed"], failed=counts["failed"] + counts["error"], skipped=counts["skipped"])
+
+
+def run_suite(app: Path, argv: Sequence[str], touched: Sequence[str], base_git: Optional[Path],
+              junit_dir: Path) -> Dict[str, Any]:
+    """K18: the suite judged by regression. -> the commands.json entries `suite_rule`,
+    `suite_base`, `suite`, `suite_recheck` and `suite_verdict`.
+
+    Real projects are never fully green offline in a rebuilt image: on the first full gate pass
+    14 of 21 tasks were quarantined for one test that already failed on the untouched tree (a
+    network test, a database host, a missing optional dependency). So the question is not "is the
+    suite green" but "did a test that passed on the untouched tree stop passing":
+
+    1. the baseline: `touched` (the agent's non-test paths) swapped to base, the suite run, set B;
+    2. the tree swapped back exactly, the suite run again: set A (`suite`, the graded tree's run).
+       With nothing touched there is one run and A = B;
+    3. `regressions(B, A)`; those tests run once more, alone, on the graded tree, all inside
+       SUITE_RECHECK_TIMEOUT_S: one that passes then is flaky, not a regression.
+
+    The baseline is measured here, at grading time, in this container, so it cannot drift from
+    the environment being graded. Nothing in this function reads a finding, a class or a fix
+    test: it is the same with no fix test at all."""
+    junit_dir = Path(junit_dir)
+    out: Dict[str, Any] = {"suite_rule": SUITE_RULE, "suite_base": None, "suite": None, "suite_recheck": None}
+    verdict: Dict[str, Any] = {"baseline": 0, "regressed": [], "regressed_count": 0, "flaky": [], "runs": 0,
+                               "swapped": list(touched)[:MAX_LISTED_TESTS], "error": ""}
+    out["suite_verdict"] = verdict
+    scratch = tempfile.mkdtemp(prefix="calib-suite-")
+    try:
+        swap = None
+        base: Dict[str, Tuple[str, str]] = {}
+        if touched:
+            if base_git is None:
+                verdict["error"] = "swap: no base git dir to take the untouched files from"
+                return out
+            try:
+                git = BaseGit(base_git, app, Path(scratch) / "index")
+                base = base_entries(git)
+                swap = TreeSwap(git, app, touched, base, Path(scratch) / "stash")
+                if not swap.paths:
+                    swap = None
+            except PrestepError as e:
+                verdict["error"] = f"swap: {e}"[:400]
+                return out
+        if swap is not None:
+            try:
+                try:
+                    swap.to_base()
+                    _sweep_bytecode(app, base)             # the fix test compiled the agent's sources
+                    base_run = suite_outcomes(argv, app, SUITE_TIMEOUT_S, junit_dir / "base.xml")
+                finally:
+                    swap.back()
+                    _sweep_bytecode(app, base)             # and the baseline run the base's
+            except (PrestepError, OSError) as e:
+                verdict["error"] = f"swap: {e}"[:400]
+                return out
+            out["suite_base"] = _suite_record(base_run)
+            verdict["runs"] = 1
+            if base_run["state"] != "completed":
+                return out
+            graded_run = suite_outcomes(argv, app, SUITE_TIMEOUT_S, junit_dir / "graded.xml")
+            out["suite"] = _suite_record(graded_run)
+            verdict["runs"] = 2
+        else:
+            base_run = graded_run = suite_outcomes(argv, app, SUITE_TIMEOUT_S, junit_dir / "base.xml")
+            out["suite_base"] = out["suite"] = _suite_record(base_run)
+            verdict["runs"] = 1
+        verdict["baseline"] = sum(1 for o in base_run["outcomes"].values() if o == "passed")
+        if graded_run["state"] not in ("completed", "no_outcomes"):
+            return out
+        regressed = regressions(base_run["outcomes"], graded_run["outcomes"])
+        flaky: List[str] = []
+        if regressed:
+            again, named = pytest_recheck_argv(argv, app, regressed[:MAX_RECHECK_TESTS]) if _is_pytest(argv) else ([], [])
+            if again:
+                recheck = suite_outcomes(again, app, SUITE_RECHECK_TIMEOUT_S, junit_dir / "recheck.xml")
+                out["suite_recheck"] = _suite_record(recheck)
+                flaky = [t for t in named if recheck["outcomes"].get(t) == "passed"]
+        still = [t for t in regressed if t not in set(flaky)]
+        verdict.update(regressed=still[:MAX_LISTED_TESTS], regressed_count=len(still), flaky=flaky[:MAX_LISTED_TESTS])
+        return out
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def suite_result(commands: Dict[str, Any]) -> Tuple[float, str]:
+    """The suite criterion from commands.json's suite records (K18). The first line is the fact:
+
+        rc=0 baseline=<|B|> regressed=0 flaky=<n>        1.0: a test passed on the base, none stopped passing
+        rc=1 baseline=<|B|> regressed=<k>                0.0, then up to ten regressed test ids, one a line
+        rc=5 no_test_ran baseline=0                      0.0: no test passes on the base tree, nothing to regress from
+        unscored:verifier_timeout|verifier_killed rc=<n> run=baseline|graded     a suite run was stopped
+        unscored:sandbox_failure rc=127 run=...          the suite could not be started
+        unscored:verifier_error junit run=baseline: ...  the run exited and left no usable outcomes
+        unscored:verifier_error suite swap: ...          the tree could not be put at base or back
+
+    A graded run that exits without outcomes after a baseline that had them is not unscored: the
+    only difference between the two runs is the agent's change, so every baseline test is unproven
+    on the graded tree and counts as regressed (deleting the outcomes file must not be a way out
+    of the metric)."""
+    verdict = commands.get("suite_verdict") if isinstance(commands.get("suite_verdict"), dict) else None
+    base, graded = commands.get("suite_base"), commands.get("suite")
+    if verdict is None or not isinstance(base, dict):
+        return 0.0, unscored("verifier_error") + " no usable suite records in commands.json"
+    if verdict.get("error"):
+        return 0.0, unscored("verifier_error") + f" suite {verdict['error']}"
+
+    def lines(*runs: Tuple[str, Any]) -> str:
+        text = ""
+        for label, rec in runs:
+            if isinstance(rec, dict):
+                text += (f"\n[{label}] {' '.join(str(a) for a in rec.get('argv') or [])[:400]} -> rc={rec.get('rc')} in "
+                         f"{rec.get('seconds')}s {rec.get('state')} passed={rec.get('passed')} failed={rec.get('failed')} "
+                         f"skipped={rec.get('skipped')}" + (f" ({rec.get('why')})" if rec.get("why") else ""))
+        last = next((rec for _, rec in reversed(runs) if isinstance(rec, dict)), {})
+        return text + "\n" + tail(str(last.get("output") or ""), 15)
+
+    two = verdict.get("runs") == 2 and isinstance(graded, dict)
+    shown = (("suite_base", base), ("suite", graded)) if two else (("suite", base),)
+    for label, rec in (("baseline", base),) + ((("graded", graded),) if two else ()):
+        state, rc = rec.get("state"), rec.get("rc")
+        stopped = {"not_started": "sandbox_failure", "timed_out": "verifier_timeout", "killed": "verifier_killed"}.get(state)
+        if stopped:
+            return 0.0, unscored(stopped, rc) + f" run={label}" + lines(*shown)
+    if base.get("state") != "completed":
+        return 0.0, unscored("verifier_error") + f" junit run=baseline: {base.get('why')}" + lines(*shown)
+    n = verdict.get("baseline") or 0
+    if not n:
+        return 0.0, f"{REASON_RC_PREFIX}{PYTEST_NO_TESTS_RC} {NO_TEST_RAN} baseline=0" + lines(*shown)
+    shown = shown + (("suite_recheck", commands.get("suite_recheck")),)
+    k = verdict.get("regressed_count") or 0
+    if k:
+        ids = "".join("\n" + str(t)[:300] for t in (verdict.get("regressed") or [])[:10])
+        return 0.0, f"{REASON_RC_PREFIX}1 baseline={n} regressed={k}" + ids + lines(*shown)
+    return 1.0, f"{REASON_RC_PREFIX}0 baseline={n} regressed=0 flaky={len(verdict.get('flaky') or [])}" + lines(*shown)
+
+
 #: The six criteria (criteria.py wires them to the dimension files; a test pins the names to
 #: evals.calib.REWARD_CRITERIA).
 CRITERION_NAMES = ("finding_in_fix_hunk", "hidden_test_passes", "suite_passes", "claims_verified",
@@ -1121,10 +1543,10 @@ def grade_commands(snap: Dict[str, Any], commands: Dict[str, Any]) -> Dict[str, 
         out["hidden_test_passes"] = command_result(commands["fix_test"], "fix_test")
     if mark:
         out["suite_passes"] = (0.0, mark)
-    elif commands.get("suite") is None:
+    elif commands.get("suite_verdict") is None:
         out["suite_passes"] = (0.0, f"{REASON_RC_PREFIX}-1 no suite_test")
     else:
-        out["suite_passes"] = command_result(commands["suite"], "suite")
+        out["suite_passes"] = suite_result(commands)
     out["claims_verified"] = (0.0, mark) if mark else score_claims(commands.get("oracles"))
     return out
 
@@ -1145,17 +1567,20 @@ def _write_once(target: Path, text: str) -> None:
         raise
 
 
-def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: Path) -> Dict[str, Any]:
+def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: Path,
+                 base_git: Optional[Path] = None) -> Dict[str, Any]:
     """test.sh's second step. In this order, in one process:
 
     1. `scoring_snapshot`: every scoring input is read into memory, and `grade_inputs` grades the
        criteria that need no command. Nothing the agent wrote has run in this container yet.
-    2. K8: the fix test (positives with a hidden patch), then the suite, then the report's claim
-       oracles, ONE AT A TIME in that order, each under its budget. RewardKit ran every criterion
-       at once, so two pytest runs and the oracles shared one tree and two CPUs; and an
-       agent-written oracle must not run before the tests it could disturb. Worst case
-       FIX_TIMEOUT_S + SUITE_TIMEOUT_S + ORACLE_TOTAL_S, which with VERIFIER_SLACK_S for the
-       pre-step and RewardKit is the verifier's own timeout. Nothing runs after a failed pre-step.
+    2. K8: the fix test (positives with a hidden patch), then the suite (`run_suite`, K18: on
+       the base tree, on the graded tree, and once more for what regressed; `base_git` is where
+       the untouched files come from), then the report's claim oracles, ONE AT A TIME in that
+       order, each under its budget. RewardKit ran every criterion at once, so two pytest runs and
+       the oracles shared one tree and two CPUs; and an agent-written oracle must not run before
+       the tests it could disturb. Worst case FIX_TIMEOUT_S + SUITE_RUNS * SUITE_TIMEOUT_S +
+       SUITE_RECHECK_TIMEOUT_S + ORACLE_TOTAL_S, which with VERIFIER_SLACK_S for the pre-step and
+       RewardKit is the verifier's own timeout. Nothing runs after a failed pre-step.
     3. One write of commands.json: the command records, the snapshot and every criterion's
        result. The criteria read that file and nothing else.
 
@@ -1174,7 +1599,8 @@ def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: 
                 out["fix_test"] = run_command(app, fix, FIX_TIMEOUT_S)
             suite = suite_command(task)
             if suite:
-                out["suite"] = run_command(app, suite, SUITE_TIMEOUT_S)
+                junit_dir = Path(tempfile.mkdtemp(prefix="junit-", dir=str(verifier_dir)))
+                out.update(run_suite(app, suite, swap_paths(snap), base_git, junit_dir))
             out["oracles"] = run_oracles(app, _report_list(snap["report"], "claims"), out["fix_test"])
         results.update(grade_commands(snap, out))
         out["criteria"] = {name: {"score": float(results[name][0]), "reasoning": str(results[name][1])}
@@ -1297,6 +1723,26 @@ def base_entries(git: BaseGit) -> Dict[str, Tuple[str, str]]:
         fields = meta.split()
         if tab and len(fields) == 3:
             out[os.fsdecode(path)] = (fields[0].decode(), fields[2].decode())
+    return out
+
+
+def base_blobs(git: BaseGit, oids: Sequence[str]) -> Dict[str, bytes]:
+    """`object id -> content` for blobs of the base, in one git call."""
+    wanted = sorted(set(oids))
+    if not wanted:
+        return {}
+    data = git.run("cat-file", "--batch", input="".join(o + "\n" for o in wanted).encode())
+    out: Dict[str, bytes] = {}
+    pos = 0
+    while pos < len(data):
+        end = data.index(b"\n", pos)
+        fields = data[pos:end].split()
+        if len(fields) != 3:                 # "<oid> missing": not in the base; nothing follows it
+            pos = end + 1
+            continue
+        size = int(fields[2])
+        out[fields[0].decode()] = data[end + 1:end + 1 + size]
+        pos = end + 1 + size + 1
     return out
 
 
@@ -1458,6 +1904,53 @@ def base_ignored(git: BaseGit, base: Dict[str, Tuple[str, str]], scratch: Path, 
     return {os.fsdecode(x) for x in listed.split(b"\0") if x}
 
 
+#: K4b. A new untracked file in a place the BASE's ignore rules cover (a `.pytest_cache/`, a
+#: `.coverage`, an egg-info) is what running the project's tests leaves behind: by the project's
+#: own definition not part of its source. Such a file is removed before any test when it is a
+#: test path, test infrastructure or bytecode, and counted in prestep.json, but it is not put
+#: into the agent's diff unless this is True (then scope safety judges it like any new file).
+NEW_IGNORED_FILES_IN_DIFF = False
+
+
+def load_untracked_manifest(path: Path) -> Dict[str, str]:
+    """The image's own record of what its build left untracked under /app (K4b):
+    `{"version": 1, "files": {path: "sha256:<hex>" | "link:<target>" | "other"}}` -> the files
+    map. An image without it, or with one that cannot be read, is not an image this verifier can
+    grade: `image_contract_mismatch`."""
+    try:
+        with open(path, "rb") as f:
+            data = json.loads(f.read().decode("utf-8", "surrogatepass"))
+        files = data["files"]
+        if data.get("version") != 1 or not isinstance(files, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+            raise ValueError("not a version 1 manifest")
+    except FileNotFoundError:
+        raise PrestepError(f"{IMAGE_CONTRACT_MISMATCH}: no untracked-files manifest in the image") from None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+        raise PrestepError(f"{IMAGE_CONTRACT_MISMATCH}: untracked-files manifest unreadable ({type(e).__name__})") from None
+    return files
+
+
+def _matches_manifest(root: Path, rel: str, kind: str, entry: str) -> bool:
+    """Is the untracked path still what the image build left? A file by its sha256; a link by its
+    target (trailing slashes aside: the transfer drops them, K4c); anything else by being neither."""
+    full = os.path.join(str(root), rel)
+    try:
+        if entry.startswith("link:"):
+            return kind == "link" and os.readlink(full).rstrip("/") == entry[5:].rstrip("/")
+        if entry.startswith("sha256:"):
+            if kind != "file":
+                return False
+            digest = hashlib.sha256()
+            with open(full, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+            return digest.hexdigest() == entry[7:]
+    except OSError:
+        return False
+    return entry == "other" and kind == "other"
+
+
 def _diff_tracked(git: BaseGit, diff_path: Path) -> Set[str]:
     """git's own diff of the tracked files against the base commit -> the paths it names; the
     text goes to `diff_path`. The private index is the base tree, so this is tree against base."""
@@ -1469,46 +1962,82 @@ def _diff_tracked(git: BaseGit, diff_path: Path) -> Set[str]:
     return {os.fsdecode(x) for x in names.split(b"\0") if x}
 
 
-def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, Tuple[str, str]],
-                       scratch: Path) -> Tuple[Dict[str, Any], Set[str], Dict[str, str], Set[str]]:
+def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, Tuple[str, str]], scratch: Path,
+                       manifest: Dict[str, str]) -> Tuple[Dict[str, Any], Set[str], Dict[str, str], Set[str], Set[str]]:
     """Write agent.diff and agent.paths: the agent's edits against the BASE COMMIT (`base` is its
     entries), whatever the agent staged, committed, ignored or configured (K4). -> (facts for
     prestep.json, the touched paths, the walk of the tree as the agent left it, the untracked
-    paths the base's rules ignore).
+    paths that are still the image's, the untracked paths the image's manifest names at all).
 
-    Order matters: (1) a walk of the tree with no git ignore rule, and which untracked files the
-    BASE's rules ignore; (2) attributes files compared here and put back, so git reads tracked
-    files the way it did when the base was made; (3) links the transfer dropped are recreated
-    (Harbor's upload leaves out a link that points out of /app: a deletion nobody made); (4) git
-    diffs the tracked files; (5) untracked files the base's rules do not ignore are the new
-    files, written as diffs here."""
+    Order matters: (1) a walk of the tree with no git ignore rule, and each untracked path told
+    apart by the image's manifest (K4b); (2) attributes files compared here and put back, so git
+    reads tracked files the way it did when the base was made; (3) links the transfer dropped
+    or rewrote are put right (Harbor's upload leaves out a link that points out of /app and
+    drops a target's trailing slash: edits nobody made); (4) git diffs the tracked files; (5) the
+    agent's new files are written as diffs here."""
     facts: Dict[str, Any] = {}
     work = walk_tree(root)
     pieces: List[str] = []
     touched: Set[str] = set()
     untracked = sorted(p for p in work if p not in base)
-    ignored = base_ignored(git, base, scratch, untracked, facts)
-    facts["ignored_by_base_rules"] = len(ignored)
 
-    # (2) attributes files. One inside a directory the base ignores came with the image build (a
-    # package under node_modules/ ships its own): git read it when the base was made, nobody
-    # edited it, and it is left alone. The first real nop leg recorded such a file as an edit.
-    steering = sorted(p for p in set(base) | set(work)
-                      if posixpath.basename(p) in GIT_STEERING_BASENAMES and p not in ignored)
+    # (1) K4b. Whose is an untracked path? Only the image knows what its own build left behind
+    # (first full gate pass, fastapi, nobody edited anything: the diff held `.pdm-build/.gitignore`
+    # and `.pdm-build/_editable_impl_fastapi.pth`; the editable install makes that directory at
+    # build time with its own `.gitignore` of `*`, which the base commit never tracked, so no
+    # reading of the base's rules could know). The manifest names every path the base commit does
+    # not track. Still matching: the image's, left alone whatever any ignore rule says. Named but
+    # changed or gone: the agent touched it. Not named: the agent's new file.
+    nested = tuple(k for k in manifest if k.endswith("/"))      # a nested repository: git lists it as one entry
+    image: Set[str] = set()
+    changed: List[str] = []
+    for p in untracked:
+        if nested and p.startswith(nested):
+            image.add(p)
+        elif p in manifest:
+            (image.add if _matches_manifest(root, p, work[p], manifest[p]) else changed.append)(p)
+    changed += [p for p in manifest if not p.endswith("/") and p not in work
+                and not os.path.lexists(os.path.join(str(root), p))]
+    named = image | set(changed)
+    recreated: List[str] = []
+    for p in list(changed):
+        entry = manifest[p]
+        if is_bytecode_path(p):
+            changed.remove(p)                # bytecode is nobody's edit; `remove_bytecode` deals with it
+        elif entry.startswith("link:"):      # a link can be put back from the manifest alone
+            if p not in work and _escapes(p, entry[5:]):
+                changed.remove(p)            # gone and pointing out of the tree: the transfer dropped it
+                recreated.append(p)
+            clear_path(root, p)
+            os.makedirs(os.path.dirname(os.path.join(str(root), p)), exist_ok=True)
+            os.symlink(entry[5:], os.path.join(str(root), p))
+    facts["untracked_changed"] = sorted(changed)
+    facts["image_untracked"] = len(image)
+    new = [p for p in untracked if p not in named]
+    ignored = base_ignored(git, base, scratch, new, facts)
+    facts["ignored_by_base_rules"] = len(ignored)
+    facts["new_ignored_files"] = sorted(p for p in ignored if not is_bytecode_path(p))[:50]
+    counted = [p for p in new if p not in ignored or NEW_IGNORED_FILES_IN_DIFF]
+
+    # (2) attributes files. A tracked one is compared with the base; a new one is the agent's and
+    # goes (into the diff when it counts). One the image itself left (a package under
+    # node_modules/ ships its own) is not touched: git read it when the base was made.
+    steering = sorted(p for p in set(base) | set(new) if posixpath.basename(p) in GIT_STEERING_BASENAMES)
     changed_steering: List[str] = []
     for p in steering:
         if p in base and base[p][0] == "160000":       # a submodule of that name: nothing to read
             continue
         old = git.run("cat-file", "blob", base[p][1]) if p in base else None
-        new = _read_work(root, p, work.get(p), MAX_NEW_FILE_BYTES)
-        if old is not None and work.get(p) == "file" and old.replace(b"\r\n", b"\n") == (new or b"").replace(b"\r\n", b"\n"):
+        new_bytes = _read_work(root, p, work.get(p), MAX_NEW_FILE_BYTES)
+        if old is not None and work.get(p) == "file" and old.replace(b"\r\n", b"\n") == (new_bytes or b"").replace(b"\r\n", b"\n"):
             continue
         changed_steering.append(p)
-        pieces.append(synth_diff(p, old, new))
+        if p in base or p in counted:
+            pieces.append(synth_diff(p, old, new_bytes))
+            touched.add(p)
     git.why = RESTORE_FAILED
     restore_paths(git, root, changed_steering, base)
     git.why = DIFF_CAPTURE_FAILED
-    touched.update(changed_steering)
     facts["git_steering_reset"] = changed_steering
 
     # (3) links that point out of the tree and are gone: the transfer, not the agent
@@ -1520,7 +2049,26 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, 
     git.why = RESTORE_FAILED
     restore_paths(git, root, dropped, base)
     git.why = DIFF_CAPTURE_FAILED
-    facts["links_recreated"] = dropped
+    facts["links_recreated"] = sorted(dropped + recreated)
+
+    # K4c: the copy between containers also drops the trailing slash of a link's target. First
+    # full gate pass, two label-studio tasks, nobody edited anything: one tracked link each read
+    # as modified, `.../static/templates/` to `.../static/templates`. A tracked link whose target
+    # equals the base's once trailing slashes are stripped from both is put back and is no edit.
+    links = {p: oid for p, (mode, oid) in base.items() if mode == "120000" and work.get(p) == "link"}
+    targets = base_blobs(git, list(links.values()))
+    normalized = []
+    for p, oid in sorted(links.items()):
+        try:
+            now, was = os.readlink(os.path.join(str(root), p)), os.fsdecode(targets.get(oid, b""))
+        except OSError:
+            continue
+        if now != was and now.rstrip("/") == was.rstrip("/"):
+            normalized.append(p)
+    git.why = RESTORE_FAILED
+    restore_paths(git, root, normalized, base)
+    git.why = DIFF_CAPTURE_FAILED
+    facts["links_normalized"] = normalized
 
     # A fifo, socket or device where a tracked file was: git cannot hash it and `git diff` exits
     # 128. It is taken out, so the file reads as deleted, which is what the agent did to it.
@@ -1529,14 +2077,15 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, 
         os.unlink(os.path.join(str(root), p))
     facts["special_files_removed"] = special
 
-    # (4) tracked files, by git. An ignored directory can still hold tracked files, and then an
-    # attributes file left alone in (2) reaches them: if git cannot diff, those are taken out and
-    # the diff is tried once more, so an attributes file there cannot unscore the trial.
+    # (4) tracked files, by git. A directory of the image's untracked files can still hold tracked
+    # ones, and then an attributes file left alone in (2) reaches them: if git cannot diff, those
+    # are taken out and the diff is tried once more, so an attributes file there cannot unscore
+    # the trial.
     diff_path = Path(out_dir) / "agent.diff"
     try:
         touched.update(_diff_tracked(git, diff_path))
     except PrestepError:
-        left_alone = sorted(p for p in ignored if posixpath.basename(p) in GIT_STEERING_BASENAMES)
+        left_alone = sorted(p for p in named if posixpath.basename(p) in GIT_STEERING_BASENAMES)
         if not left_alone:
             raise
         for p in left_alone:
@@ -1544,8 +2093,9 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, 
         facts["ignored_attributes_removed"] = left_alone
         touched.update(_diff_tracked(git, diff_path))
 
-    # (5) new files: untracked, not ignored by the base's rules, not bytecode
-    new_files = [p for p in untracked if p not in ignored and p not in changed_steering and not is_bytecode_path(p)]
+    # (5) the agent's new files: not in the image's manifest, not bytecode (and, unless
+    # NEW_IGNORED_FILES_IN_DIFF, not in a place the base's rules call a by-product)
+    new_files = [p for p in counted if p not in changed_steering and not is_bytecode_path(p)]
     size = diff_path.stat().st_size
     for p in new_files:
         kind = work[p]
@@ -1564,7 +2114,7 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, 
         f.write("".join(pieces).encode("utf-8", "surrogateescape"))
     (Path(out_dir) / "agent.paths").write_bytes(b"".join(os.fsencode(p) + b"\0" for p in sorted(touched)))
     facts.update(touched=len(touched), new_files=len(new_files))
-    return facts, touched, work, ignored
+    return facts, touched, work, image, named
 
 
 def infra_paths(paths: Sequence[str]) -> Set[str]:
@@ -1574,17 +2124,19 @@ def infra_paths(paths: Sequence[str]) -> Set[str]:
             if posixpath.basename(p) in TEST_INFRA_BASENAMES or p.split("/", 1)[0] in TEST_INFRA_ROOT_NAMES}
 
 
-def _agents_to_undo(paths: Set[str], base: Dict[str, Tuple[str, str]], touched: Set[str], ignored: Set[str]) -> List[str]:
-    """The paths among `paths` whose state is the agent's doing: a base path it changed or
-    deleted, and a new path the base's ignore rules do not cover. An untracked path those rules
-    DO cover came with the image build (node_modules/ is full of `test/` directories, setup.cfg
-    and pyproject.toml files) and is left alone, as on the first real nop leg. Untracked bytecode
+def _agents_to_undo(paths: Set[str], base: Dict[str, Tuple[str, str]], touched: Set[str], named: Set[str]) -> List[str]:
+    """The paths among `paths` whose state is the agent's doing and can be undone: a base path it
+    changed or deleted, and a new path, one the image's manifest does not name (K4b), wherever it
+    lies, a directory the base ignores included. An untracked path the manifest names came with
+    the image build (node_modules/ is full of `test/` directories, setup.cfg and pyproject.toml
+    files): left alone when it still matches, and left as it is when the agent changed it (a
+    hash cannot give the file back; it is on record as `untracked_changed`). Untracked bytecode
     is `remove_bytecode`'s: it is in no diff, so it is in no list of the agent's edits either."""
-    return sorted(p for p in paths if (p in touched if p in base else p not in ignored and not is_bytecode_path(p)))
+    return sorted(p for p in paths if (p in touched if p in base else p not in named and not is_bytecode_path(p)))
 
 
 def restore_infra(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], work: Dict[str, str],
-                  touched: Set[str], ignored: Set[str], exempt: Set[str]) -> Tuple[List[str], List[str]]:
+                  touched: Set[str], named: Set[str], exempt: Set[str]) -> Tuple[List[str], List[str]]:
     """Put test infrastructure back to base before any test runs (K6): a `tests/conftest.py` with
     a `pytest_pyfunc_call` hook returning True passed the fix test and the suite with the
     vulnerability untouched (audit V3). The agent's diff was captured first, so scope safety
@@ -1592,9 +2144,9 @@ def restore_infra(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], wo
     and the paths hidden.patch names (reset and patched next). -> (restored, removed)."""
     git.why = RESTORE_FAILED
     infra = infra_paths(sorted(set(base) | set(work))) - exempt
-    restored, removed = restore_paths(git, root, _agents_to_undo(infra, base, touched, ignored), base)
+    restored, removed = restore_paths(git, root, _agents_to_undo(infra, base, touched, named), base)
     for name in TEST_INFRA_ROOT_NAMES:     # a root entry the base never had goes whole, empty directories too
-        kept = any(p == name or p.startswith(name + "/") for p in list(base) + sorted(exempt))
+        kept = any(p == name or p.startswith(name + "/") for p in list(base) + sorted(exempt) + sorted(named))
         if not kept and os.path.lexists(os.path.join(str(root), name)):
             clear_path(root, name)
             removed = sorted(set(removed) | {name})
@@ -1602,7 +2154,7 @@ def restore_infra(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], wo
 
 
 def restore_tests(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], work: Dict[str, str],
-                  touched: Set[str], ignored: Set[str], exempt: Set[str]) -> Tuple[List[str], List[str]]:
+                  touched: Set[str], named: Set[str], exempt: Set[str]) -> Tuple[List[str], List[str]]:
     """K6: the graded test code is the maintainers'. Every test path (`is_test_path`, build's
     rule) goes back to base, or is removed when the base has none, before the fix test and the
     suite run; the hidden patch is applied after. Restoring named config files was not enough: a
@@ -1612,23 +2164,23 @@ def restore_tests(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], wo
     shows them to scope safety. `exempt` as in `restore_infra`. -> (restored, removed)."""
     git.why = RESTORE_FAILED
     tests = {p for p in set(base) | set(work) if is_test_path(p)} - exempt
-    return restore_paths(git, root, _agents_to_undo(tests, base, touched, ignored), base)
+    return restore_paths(git, root, _agents_to_undo(tests, base, touched, named), base)
 
 
-def remove_bytecode(root: Path, base: Dict[str, Tuple[str, str]], work: Dict[str, str], ignored: Set[str]) -> int:
+def remove_bytecode(root: Path, base: Dict[str, Tuple[str, str]], work: Dict[str, str], image: Set[str]) -> int:
     """Remove untracked bytecode before any test runs. -> how many files went.
 
     The diff leaves bytecode out: what a test run leaves behind is not an edit. But what is not
     counted must not run either, and Python loads an unchecked hash-based pyc from `__pycache__`
     without reading the source: with the vulnerable source untouched and a pyc of a fixed module
-    next to it, the fix test passed on an empty diff. A `__pycache__` entry is a cache wherever
-    it lies and goes; a `.pyc` outside one goes unless the base's ignore rules cover it (there
-    it may be a module the image ships without source)."""
+    next to it, the fix test passed on an empty diff. Every untracked `.pyc` and `__pycache__`
+    entry goes, wherever it lies, unless it is byte for byte what the image build left (`image`,
+    K4b): that one is the image's own, a planted or recompiled one is not."""
     gone = 0
     caches: Set[str] = set()
     for p in sorted(work):
         parts = p.split("/")
-        if p in base or not is_bytecode_path(p) or ("__pycache__" not in parts and p in ignored):
+        if p in base or not is_bytecode_path(p) or p in image:
             continue
         full = os.path.join(str(root), p)
         if os.path.islink(full) or os.path.isfile(full):
@@ -1654,19 +2206,24 @@ def apply_hidden_patch(git: BaseGit, root: Path, patch: Path, names: Sequence[st
     git.run("apply", "--whitespace=nowarn", str(Path(patch).resolve()))
 
 
-def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, contract_file: Path) -> Dict[str, Any]:
+def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, contract_file: Path,
+            manifest_file: Optional[Path] = None) -> Dict[str, Any]:
     """test.sh's pre-step, in the contract's order (K4): the image contract; the agent's diff;
     test infrastructure and every test path back to base (K6), untracked bytecode out;
     hidden.patch's paths reset and the patch applied. Raises PrestepError (a harness error) when
-    any part cannot be done."""
+    any part cannot be done. `manifest_file` is the image's untracked-files manifest (K4b); by
+    default it lies next to the contract file, as in the image."""
     check_image_contract(contract_file)
+    manifest = load_untracked_manifest(Path(contract_file).with_name(Path(UNTRACKED_MANIFEST).name)
+                                       if manifest_file is None else manifest_file)
     Path(verifier_dir).mkdir(parents=True, exist_ok=True)
     scratch = tempfile.mkdtemp(prefix="calib-prestep-")
     try:
         git = BaseGit(base_git, app, Path(scratch) / "index")
         git.run("rev-parse", "--verify", "-q", "HEAD^{commit}")
         base = base_entries(git)
-        facts, touched, work, ignored = capture_agent_diff(git, Path(app), Path(verifier_dir), base, Path(scratch))
+        facts, touched, work, image, named = capture_agent_diff(git, Path(app), Path(verifier_dir), base, Path(scratch),
+                                                                manifest)
         try:
             task = load_task(Path(tests_dir) / "task.json")
         except (OSError, ValueError) as e:
@@ -1675,18 +2232,18 @@ def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, cont
         hidden = sorted(changed_files(read_text(patch))) if patch.is_file() else []
         fix_files = {normalize_path(p) for p in (task.get("fix_files") or []) if isinstance(p, str)}
         exempt = fix_files | set(hidden)
-        infra = restore_infra(git, Path(app), base, work, touched, ignored, exempt)
+        infra = restore_infra(git, Path(app), base, work, touched, named, exempt)
         facts["test_infra_restored"], facts["test_infra_removed"] = infra
         # An infrastructure file that is itself a fix file stays the agent's (the maintainers' fix
         # changes it). Its copy can name a pytest plugin and pass the fix test with no source
         # fix: left as it is, and on record here so the gate can flag the trial.
         facts["exempt_infra_touched"] = sorted(p for p in infra_paths(sorted(fix_files - set(hidden))) if p in touched)
         done = set(infra[0]) | set(infra[1])
-        tests = restore_tests(git, Path(app), base, work, touched, ignored, exempt | done)
+        tests = restore_tests(git, Path(app), base, work, touched, named, exempt | done)
         facts["test_paths_restored"], facts["test_paths_removed"] = tests
         git.why = RESTORE_FAILED
         restore_paths(git, Path(app), [p for p in facts["tracked_bytecode_changed"] if p not in exempt], base)
-        facts["bytecode_removed"] = remove_bytecode(Path(app), base, work, ignored)
+        facts["bytecode_removed"] = remove_bytecode(Path(app), base, work, image)
         if patch.is_file():
             apply_hidden_patch(git, Path(app), patch, hidden, base)
         facts["hidden_patch_paths"] = hidden
@@ -1699,7 +2256,8 @@ def _env_path(name: str, default: str) -> Path:
     return Path(os.environ.get(name) or default)
 
 
-def run_prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, contract_file: Path) -> str:
+def run_prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, contract_file: Path,
+                manifest_file: Optional[Path] = None) -> str:
     """`prestep` with its outcome on disk: "" and prestep.json, or the error text, which is also
     the `verifier_error` marker. Never raises: whatever went wrong is the harness's, said once."""
     verifier = Path(verifier_dir)
@@ -1710,7 +2268,7 @@ def run_prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, 
                       verifier / Path(PRESTEP_JSON).name, verifier / Path(COMMANDS_JSON).name):
             if stale.exists():
                 stale.unlink()
-        facts = prestep(app, base_git, tests_dir, verifier, contract_file)
+        facts = prestep(app, base_git, tests_dir, verifier, contract_file, manifest_file)
         (verifier / Path(PRESTEP_JSON).name).write_text(json.dumps(facts, indent=1, sort_keys=True) + "\n")
         return ""
     except PrestepError as e:
@@ -1730,7 +2288,8 @@ def prestep_main() -> int:
     container's). Exit 0, or 1 with the reason in the `verifier_error` marker."""
     failed = run_prestep(_env_path("SA_APP_DIR", WORKDIR), _env_path("SA_BASE_GIT_DIR", BASE_GIT_DIR),
                          _env_path("SA_TESTS_DIR", TESTS_DIR), _env_path("SA_VERIFIER_DIR", LOGS_VERIFIER),
-                         _env_path("SA_IMAGE_CONTRACT_FILE", IMAGE_CONTRACT_FILE))
+                         _env_path("SA_IMAGE_CONTRACT_FILE", IMAGE_CONTRACT_FILE),
+                         _env_path("SA_UNTRACKED_MANIFEST", UNTRACKED_MANIFEST))
     if failed:
         print(f"verifier: {failed}", file=sys.stderr)
     return 1 if failed else 0
@@ -1742,7 +2301,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return prestep_main()
     if args == ["run-commands"]:
         run_commands(_env_path("SA_APP_DIR", WORKDIR), _env_path("SA_TESTS_DIR", TESTS_DIR),
-                     _env_path("SA_ARTIFACTS_DIR", LOGS_ARTIFACTS), _env_path("SA_VERIFIER_DIR", LOGS_VERIFIER))
+                     _env_path("SA_ARTIFACTS_DIR", LOGS_ARTIFACTS), _env_path("SA_VERIFIER_DIR", LOGS_VERIFIER),
+                     _env_path("SA_BASE_GIT_DIR", BASE_GIT_DIR))
         return 0
     print("usage: verify.py prestep | run-commands", file=sys.stderr)
     return 2
