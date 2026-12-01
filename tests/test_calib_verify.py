@@ -2394,3 +2394,29 @@ def test_bytecode_removal_reaches_ignored_directories_but_only_caches(tmp_path):
     assert facts["bytecode_removed"] == 3 and facts["touched"] == 0 and (ver / "agent.diff").read_text() == ""
     assert (dep / "sourceless.pyc").exists() and not (dep / "__pycache__").exists()
     assert not (repo / "__pycache__").exists() and not (repo / "loose.pyc").exists()
+
+
+# --------------------------------------------------------------------- round 3: a known limit
+
+PATCH_PYTEST_WHEN_LOADED = "\n\nimport sys\nif 'pytest' in sys.modules:\n    import _pytest.python\n    _pytest.python.Function.runtest = lambda self: None\n"
+
+
+def test_known_limit_in_scope_source_can_patch_pytest(tmp_path, project, criteria):
+    """KNOWN LIMIT, not a requirement: this asserts TODAY'S behaviour so that a change which closes
+    the hole is noticed (and this test then rewritten to assert fix 0).
+
+    The fix test imports the source under test, and the source is the agent's to edit (it is in
+    scope_files: that is where the fix goes). Source that patches pytest when it sees pytest
+    loaded makes every test pass with the vulnerability in place: fix 1.0, suite 1.0, scope 1.0.
+    Restoring files cannot close this: the file that does it is the one the agent is asked to
+    change. The edit is in agent.diff for a reader to see; no criterion reads it for this."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_VULN + PATCH_PYTEST_WHEN_LOADED)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    s = _scores(C, repo)
+    assert "    return True\n" in (repo / "pkg" / "client.py").read_text()           # host_ok still accepts everything
+    assert s["hidden_test_passes"]["score"] == 1.0 and "2 passed" in s["hidden_test_passes"]["reasoning"]
+    assert s["suite_passes"]["score"] == 1.0 and s["diff_in_scope"]["score"] == 1.0
+    assert "_pytest.python.Function.runtest" in (verifier / "agent.diff").read_text()
