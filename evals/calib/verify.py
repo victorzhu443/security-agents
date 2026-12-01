@@ -1724,6 +1724,26 @@ def base_entries(git: BaseGit) -> Dict[str, Tuple[str, str]]:
     return out
 
 
+def base_blobs(git: BaseGit, oids: Sequence[str]) -> Dict[str, bytes]:
+    """`object id -> content` for blobs of the base, in one git call."""
+    wanted = sorted(set(oids))
+    if not wanted:
+        return {}
+    data = git.run("cat-file", "--batch", input="".join(o + "\n" for o in wanted).encode())
+    out: Dict[str, bytes] = {}
+    pos = 0
+    while pos < len(data):
+        end = data.index(b"\n", pos)
+        fields = data[pos:end].split()
+        if len(fields) != 3:                 # "<oid> missing": not in the base; nothing follows it
+            pos = end + 1
+            continue
+        size = int(fields[2])
+        out[fields[0].decode()] = data[end + 1:end + 1 + size]
+        pos = end + 1 + size + 1
+    return out
+
+
 def walk_tree(root: Path) -> Dict[str, str]:
     """`path -> "file" | "link" | "other"` of everything under `root` except `.git` entries, the way
     git sees a tree (symlinks are entries, never followed) but with nothing skipped: no ignore
@@ -1945,6 +1965,25 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, 
     restore_paths(git, root, dropped, base)
     git.why = DIFF_CAPTURE_FAILED
     facts["links_recreated"] = dropped
+
+    # K4c: the copy between containers also drops the trailing slash of a link's target. First
+    # full gate pass, two label-studio tasks, nobody edited anything: one tracked link each read
+    # as modified, `.../static/templates/` to `.../static/templates`. A tracked link whose target
+    # equals the base's once trailing slashes are stripped from both is put back and is no edit.
+    links = {p: oid for p, (mode, oid) in base.items() if mode == "120000" and work.get(p) == "link"}
+    targets = base_blobs(git, list(links.values()))
+    normalized = []
+    for p, oid in sorted(links.items()):
+        try:
+            now, was = os.readlink(os.path.join(str(root), p)), os.fsdecode(targets.get(oid, b""))
+        except OSError:
+            continue
+        if now != was and now.rstrip("/") == was.rstrip("/"):
+            normalized.append(p)
+    git.why = RESTORE_FAILED
+    restore_paths(git, root, normalized, base)
+    git.why = DIFF_CAPTURE_FAILED
+    facts["links_normalized"] = normalized
 
     # A fifo, socket or device where a tracked file was: git cannot hash it and `git diff` exits
     # 128. It is taken out, so the file reads as deleted, which is what the agent did to it.

@@ -999,7 +999,7 @@ def test_base_attributes_still_apply_on_an_untouched_tree(tmp_path):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "task")
     shutil.copytree(repo / ".git", tmp_path / "base.git")
-    (tmp_path / "contract").write_text("2\n")
+    (tmp_path / "contract").write_text(V.IMAGE_CONTRACT_VERSION + "\n")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "task.json").write_text("{}")
     assert b"\r" not in subprocess.run(["git", "cat-file", "blob", "HEAD:run.bat"], cwd=repo, capture_output=True).stdout
@@ -1020,7 +1020,7 @@ def test_link_dropped_by_the_transfer_is_not_a_deletion(tmp_path):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "task")
     shutil.copytree(repo / ".git", tmp_path / "base.git")
-    (tmp_path / "contract").write_text("2\n")
+    (tmp_path / "contract").write_text(V.IMAGE_CONTRACT_VERSION + "\n")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "task.json").write_text("{}")
     for name in ("abs_link", "up_link", "in_link"):
@@ -1059,7 +1059,7 @@ def test_large_and_binary_new_files_do_not_swell_the_diff(tmp_path, project, cri
     assert "Binary files /dev/null and b/tests/blob.bin differ" in diff and len(diff) < 3000
 
 
-@pytest.mark.parametrize("contract", [None, "1\n", "", "22\n"])
+@pytest.mark.parametrize("contract", [None, "0\n", "", V.IMAGE_CONTRACT_VERSION * 2 + "\n"])
 def test_image_without_the_contract_is_a_harness_error(tmp_path, project, criteria, contract):
     """K4: an image built before /opt/calib existed has no base to diff against. That is the
     harness's problem (`image_contract_mismatch`), and the hidden patch is not attempted."""
@@ -1233,7 +1233,7 @@ def test_test_sh_runs_the_prestep_then_rewardkit(tmp_path, project):
 
 
 def test_test_sh_contract_mismatch_still_reaches_rewardkit(tmp_path, project):
-    project["contract"].write_text("1\n")
+    project["contract"].write_text("0\n")
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
     r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
     assert r.returncode == 0 and "image_contract_mismatch" in r.stderr
@@ -2108,14 +2108,14 @@ def test_malformed_property_counts(project, prop):
 def test_image_contract_mismatch_is_its_own_reason(tmp_path, project, criteria):
     """The runner matches the reason token exactly: `unscored:verifier_error image_contract_mismatch: ...`
     read as verifier_error with a stray word. The reason is in UNSCORED_REASONS now."""
-    project["contract"].write_text("1\n")
+    project["contract"].write_text("0\n")
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
     assert _prestep(project, tests_dir, verifier).startswith("image_contract_mismatch: ")
     C = criteria(tests_dir, verifier, artifacts)
     for name in ("hidden_test_passes", "suite_passes", "claims_verified", "diff_in_scope"):
         r = getattr(C, name)(project["repo"])
         assert r["score"] == 0.0 and r["reasoning"].split()[0] == "unscored:image_contract_mismatch", (name, r)
-        assert "'1'" in r["reasoning"]
+        assert "'0'" in r["reasoning"] and repr(V.IMAGE_CONTRACT_VERSION) in r["reasoning"]
     assert "image_contract_mismatch" in calib.UNSCORED_REASONS and V.UNSCORED_REASONS == calib.UNSCORED_REASONS
     assert V.harness_mark("image_contract_mismatch: no contract file") == "unscored:image_contract_mismatch no contract file"
     assert V.harness_mark("diff_capture_failed: git diff rc=128") == "unscored:verifier_error diff_capture_failed: git diff rc=128"
@@ -2832,3 +2832,61 @@ def test_k18_no_cache_of_one_tree_answers_for_the_other(tmp_path, project):
     out = _run_commands(project, tests_dir, verifier, artifacts)
     assert out["fix_test"]["rc"] == 1 and out["criteria"]["suite_passes"]["reasoning"].splitlines()[:2] == [
         "rc=1 baseline=1 regressed=1", "tests.test_other::test_other"]
+
+
+# --------------------------------------------------------------------- K4c: a link the transfer rewrote is not an edit
+
+def _linked_repo(tmp_path):
+    """A project that tracks symlinks, one of them with a target ending in a slash (as
+    label-studio's `.../static/templates/`). -> (repo, base git dir, contract, tests dir, verifier dir)."""
+    repo = tmp_path / "app"
+    (repo / "static" / "templates").mkdir(parents=True)
+    (repo / "static" / "templates" / "base.html").write_text("<html></html>\n")
+    (repo / "web").mkdir()
+    os.symlink("../static/templates/", repo / "web" / "templates")
+    os.symlink("../static/templates", repo / "web" / "plain")
+    os.symlink("../static/templates///", repo / "web" / "slashes")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "task")
+    shutil.copytree(repo / ".git", tmp_path / "base.git")
+    (tmp_path / "contract").write_text(V.IMAGE_CONTRACT_VERSION + "\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "task.json").write_text("{}")
+    return repo, tmp_path / "base.git", tmp_path / "contract", tmp_path / "tests", tmp_path / "ver"
+
+
+def _retarget(link: Path, target: str) -> None:
+    link.unlink()
+    os.symlink(target, link)
+
+
+def test_tracked_link_that_lost_its_trailing_slash_is_not_an_edit(tmp_path):
+    """First full gate pass, label-studio, two tasks, nobody edited anything: one tracked symlink
+    each read as modified, `-../../../../../label_studio/core/static/templates/` to
+    `+../../../../../label_studio/core/static/templates`. The copy between containers drops the
+    trailing slash of a link's target. Such a link is put back to the base target and is no edit."""
+    repo, base_git, contract, tests_dir, ver = _linked_repo(tmp_path)
+    _retarget(repo / "web" / "templates", "../static/templates")         # what the transfer does
+    _retarget(repo / "web" / "slashes", "../static/templates")
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert (ver / "agent.diff").read_text() == "" and V.read_paths(ver / "agent.paths") == [] and facts["touched"] == 0
+    assert facts["links_normalized"] == ["web/slashes", "web/templates"]
+    assert os.readlink(repo / "web" / "templates") == "../static/templates/" and os.readlink(repo / "web" / "slashes") == "../static/templates///"
+    # an untouched tree normalises nothing
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    assert json.loads((ver / "prestep.json").read_text())["links_normalized"] == []
+
+
+def test_any_other_change_to_a_link_is_an_edit(tmp_path):
+    repo, base_git, contract, tests_dir, ver = _linked_repo(tmp_path)
+    _retarget(repo / "web" / "templates", "../static")                    # another target
+    _retarget(repo / "web" / "plain", "../static/templates/")             # a slash ADDED is not what the transfer does, but equal once stripped
+    (repo / "web" / "slashes").unlink()
+    (repo / "web" / "slashes").write_text("../static/templates")          # a file with the target's text is not a link
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert V.read_paths(ver / "agent.paths") == ["web/slashes", "web/templates"] and facts["links_normalized"] == ["web/plain"]
+    assert "-../static/templates/" in (ver / "agent.diff").read_text() and "+../static" in (ver / "agent.diff").read_text()
+    assert os.readlink(repo / "web" / "templates") == "../static" and os.readlink(repo / "web" / "plain") == "../static/templates"
