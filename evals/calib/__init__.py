@@ -153,7 +153,11 @@ VERIFIER_ERROR_MARKER = f"{LOGS_VERIFIER}/verifier_error"
 #: pristine base whatever the agent staged, committed or configured.
 BASE_GIT_DIR = "/opt/calib/base.git"
 IMAGE_CONTRACT_FILE = "/opt/calib/contract"      # holds IMAGE_CONTRACT_VERSION; test.sh refuses a mismatch
-IMAGE_CONTRACT_VERSION = "2"
+IMAGE_CONTRACT_VERSION = "2"   # becomes "3" in one commit with the verifier's use of the manifest (K4b)
+#: K4b. Every path under /app that the base commit does not track, as it was when the image was
+#: built: {"version": 1, "files": {path: "sha256:<hex>" | "link:<target>" | "other"}}. An
+#: untracked file that still matches it is the image's, not the agent's.
+UNTRACKED_MANIFEST = "/opt/calib/untracked.json"
 
 #: K6. Files that steer pytest. Restored to base before the fix test and suite run (removed when
 #: new), except a file the reference fix itself changes or the hidden patch names. pytest reads

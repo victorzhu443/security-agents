@@ -93,6 +93,7 @@ PRESTEP_JSON = f"{LOGS_VERIFIER}/prestep.json"
 BASE_GIT_DIR = "/opt/calib/base.git"
 IMAGE_CONTRACT_FILE = "/opt/calib/contract"
 IMAGE_CONTRACT_VERSION = "2"
+UNTRACKED_MANIFEST = "/opt/calib/untracked.json"
 #: K6. Files that steer pytest: put back to base before any test runs (removed when new), except
 #: a file the reference fix itself changes or the hidden patch names.
 TEST_INFRA_BASENAMES = ("conftest.py", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg",
