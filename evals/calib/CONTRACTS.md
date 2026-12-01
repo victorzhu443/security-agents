@@ -952,6 +952,28 @@ so it cannot drift from the environment being graded.
 - **`commands.json`** gains `suite_base` and `suite` records (argv, rc, seconds, passed,
   failed, the junit path) and `suite_verdict: {baseline, regressed: [ids], flaky: [ids]}`.
 
+### K18a. How the regression rule will be used later, and what that asks of the build now
+
+The rule is built once for SSRF tasks in Python. It is meant to outlive that use:
+
+| Later use | What it needs from today's build |
+|---|---|
+| Other vulnerability classes (same pipeline, other advisories) | Nothing class-specific in the rule: it knows tests and paths, never findings or classes |
+| The agent checking its own work before it reports ("did I break anything?") | The comparison is a plain function the agent's tools can call with the same result as the grader: `suite_outcomes(...)` and `regressions(base, graded)` in `verify.py`, no RewardKit, no container paths baked in |
+| Real use on unknown bugs, where no hidden test exists | The rule works with no fix test at all: baseline, change, compare. It is then the acceptance check for a proposed fix |
+| Other test runners and languages | One seam: "run the suite and return {test id: outcome}". pytest's JUnit file is the first provider; the comparison never sees pytest |
+| Comparing results across months and models | Every result records the rule's version (`suite_rule: "regression-v1"`); a change to the rule is a new version, and runs under different versions are never pooled |
+| Finding flaky tests and slow suites over time | The per-test outcomes of both runs are kept in the run's records (ids and outcomes, not output), so flakiness and duration can be analysed without rerunning |
+| A private benchmark | Tasks need no stored pass-lists, so a new task is just a repository, a commit and (when there is one) a fix test |
+
+Requirements this adds to K18:
+- `verify.suite_outcomes(argv, cwd, timeout_s, junit_path) -> {"rc", "seconds", "outcomes": {test_id: "passed"|"failed"|"error"|"skipped"}, "state"}` and
+  `verify.regressions(base_outcomes, graded_outcomes) -> List[test_id]` are public, pure where
+  they can be, and used by `run-commands`.
+- `commands.json` carries `suite_rule: "regression-v1"` and the two outcome maps.
+- The runner copies `suite_rule` into every trial record and refuses to pool trials with
+  different values in one summary.
+
 ### Deferred to the second wave of fixes
 
 K14 (one model registry: id, prices, cutoff, thinking mode, output limit; the model that
