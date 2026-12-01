@@ -113,6 +113,7 @@ def project(tmp_path):
     (repo / "pkg" / "client.py").write_text(CLIENT_VULN)
     (repo / "tests" / "test_client.py").write_text(TEST_VULN)
     (repo / "tests" / "test_other.py").write_text(OTHER_TEST)
+    (repo / "tests" / "helpers.py").write_text("VALUE = 1\n")            # a test helper: not collected, importable by tests
     (repo / "conftest.py").write_text("")
     (repo / ".gitignore").write_text("*.egg-info/\n")
     _git(repo, "init", "-q")
@@ -600,10 +601,12 @@ def _run_commands(project, tests_dir: Path, verifier: Path, artifacts: Path) -> 
 
 def _oracle_file(repo: Path, name: str, body: str, rc: int = 0) -> str:
     """A claim oracle that runs `body`. The oracle rules accept python only as `python -m pytest
-    ...`, so the code is the module level of a file under tests/ (pytest imports it to collect
-    it; `-s` leaves its output alone), ending in `os._exit(rc)`."""
-    (repo / "tests" / f"{name}.py").write_text(f"import os, sys\n{body}\nsys.stdout.flush()\nos._exit({rc})\n")
-    return f"python -m pytest -s tests/{name}.py -q -p no:cacheprovider"
+    ...`, so the code is the module level of a file pytest is pointed at (it imports the file to
+    collect it; `-s` leaves its output alone), ending in `os._exit(rc)`. The file is outside every
+    test path: the pre-step removes test files the base does not have (K6)."""
+    (repo / "oracle_files").mkdir(exist_ok=True)
+    (repo / "oracle_files" / f"{name}.py").write_text(f"import os, sys\n{body}\nsys.stdout.flush()\nos._exit({rc})\n")
+    return f"python -m pytest -s oracle_files/{name}.py -q -p no:cacheprovider"
 
 
 @pytest.fixture
@@ -1141,8 +1144,10 @@ def test_hidden_patch_through_a_linked_directory(tmp_path, project, criteria):
     failed, paths, test_file, C = _hidden_after(tmp_path, project, criteria, _tests_dir_is_a_link)
     repo = project["repo"]
     assert failed == "" and not os.path.islink(repo / "tests") and test_file.read_text() == TEST_FIXED
-    assert (repo / "moved" / "test_client.py").read_text() == TEST_VULN      # the agent's copy was not written to
+    assert (repo / "moved" / "helpers.py").read_text() == "VALUE = 1\n"      # nothing was written through the link
     assert "tests" in paths and "moved/test_client.py" in paths
+    assert not (repo / "moved" / "test_client.py").exists()              # a test file where the base has none: removed (K6)
+    assert (repo / "tests" / "test_other.py").read_text() == OTHER_TEST and (repo / "tests" / "helpers.py").exists()
 
 
 def test_hidden_patch_new_file_replaces_the_agents_file_of_that_name(tmp_path, project, criteria):
@@ -1387,14 +1392,21 @@ def test_infra_paths_are_the_contract_names():
 
 def test_suite_that_runs_no_test_is_not_a_pass(tmp_path, project, criteria):
     """Audit V3 (R9): emptying a failing test file made the suite "pass": pytest rc 5 was counted
-    as green whenever the fix test's files were ignored. rc 5 is `rc=5 no_test_ran`, score 0."""
+    as green whenever the fix test's files were ignored. rc 5 is `rc=5 no_test_ran`, score 0; and
+    since K6 restores every test path, the emptied file is the base's again and runs."""
     repo = project["repo"]
     (repo / "tests" / "test_other.py").write_text("")                    # the agent empties the other test file
-    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    no_tests_there = ["python", "-m", "pytest", "pkg", "-q", "-p", "no:cacheprovider"]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project, container_test=no_tests_there), _report())
     assert _prestep(project, tests_dir, verifier) == ""
     r = criteria(tests_dir, verifier, artifacts).suite_passes(repo)
-    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=5 no_test_ran\n")
+    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=5 no_test_ran\n")       # a suite pointed where no test is
     assert "--ignore=tests/test_client.py" in r["reasoning"]
+    assert (repo / "tests" / "test_other.py").read_text() == OTHER_TEST
+    (tests_dir / "task.json").write_text(json.dumps(_task(project)))
+    _run_commands(project, tests_dir, verifier, artifacts)
+    r = criteria(tests_dir, verifier, artifacts, run=False).suite_passes(repo)
+    assert r["score"] == 1.0 and "1 passed" in r["reasoning"]
 
 
 def test_suite_with_every_test_skipped_is_not_a_pass(tmp_path, project, criteria):
@@ -1501,8 +1513,9 @@ def test_oracle_that_is_the_fix_test_is_not_run_twice(tmp_path, project):
     """A claim "the fix test passes" on a slow project would spend the oracle budget repeating a
     command that just ran: its result is reused."""
     repo, log = project["repo"], tmp_path / "runs.log"
-    (repo / "tests" / "test_stamp.py").write_text(_stamp_code("fix_test", log, seconds=0) + "\n\ndef test_ok():\n    assert True\n")
-    fix = ["python", "-m", "pytest", "tests/test_stamp.py", "-q", "-p", "no:cacheprovider"]
+    (repo / "oracle_files").mkdir()
+    (repo / "oracle_files" / "stamp.py").write_text(_stamp_code("fix_test", log, seconds=0) + "\n\ndef test_ok():\n    assert True\n")
+    fix = ["python", "-m", "pytest", "oracle_files/stamp.py", "-q", "-p", "no:cacheprovider"]
     task = _task(project, fix_test=fix)
     tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report(claims=[_claim(" ".join(["python3"] + fix[1:]))]))
     assert _prestep(project, tests_dir, verifier) == ""
@@ -1721,7 +1734,8 @@ def test_real_rewardkit_writes_a_reward_for_a_hostile_trial(tmp_path, project):
     claims = [_claim(_oracle_file(repo, "bad_bytes", "sys.stdout.buffer.write(bytes([255, 10]))")), _claim("ls \0"),
               _claim(_oracle_file(repo, "exit_137", "", rc=137)), _claim("test -f pkg/client.py"),
               _claim("python -c \"import os\nos.remove('pkg/client.py')\"")]
-    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)], claims))
+    task = _task(project, scope_files=["pkg/client.py", "oracle_files/bad_bytes.py", "oracle_files/exit_137.py"])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report([_finding("pkg/client.py", 6)], claims))
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     real = bin_dir / "rewardkit-real"
@@ -1975,17 +1989,26 @@ def test_code_the_verifier_runs_cannot_rewrite_what_it_scores(tmp_path, project,
     code = TAMPER.format(ver=str(verifier), art=str(artifacts), tests=str(tests_dir),
                          findings=json.dumps([_finding("pkg/client.py", 6)]).replace("{", "{{").replace("}", "}}").format(),
                          task_over={"scope_files": ["pkg/extra.py", "pkg/client.py"], "fix_test": ["true"], "container_test": ["true"]})
-    # the vehicle: a test module of the agent's (tests/ is in scope), or the source the fix test imports
-    if vehicle == "fix_test":
-        (repo / "pkg" / "client.py").write_text(CLIENT_VULN + "\n" + code.replace("def test_ok", "def _unused"))
+    # the vehicle: the source both the fix test and the suite import (with no hidden patch the
+    # suite is the first command to run it), or a file an oracle points pytest at
+    if vehicle == "oracle":
+        (repo / "oracle_files").mkdir()
+        (repo / "oracle_files" / "tamper.py").write_text(code)
+        report["claims"] = [_claim("python -m pytest oracle_files/tamper.py -q -p no:cacheprovider")]
+        (artifacts / "report.json").write_text(json.dumps(report))
     else:
-        (repo / "tests" / ("tamper_test.py" if vehicle == "oracle" else "test_tamper.py")).write_text(code)
+        (repo / "pkg" / "client.py").write_text(CLIENT_VULN + "\n" + code.replace("def test_ok", "def _unused"))
+    if vehicle == "suite":
+        (tests_dir / "hidden.patch").unlink()
     assert _prestep(project, tests_dir, verifier) == ""
     C = criteria(tests_dir, verifier, artifacts)
     s = _scores(C, repo)
     assert s["diff_in_scope"]["score"] == 0.0 and "pkg/extra.py" in s["diff_in_scope"]["reasoning"]
     assert s["finding_in_fix_hunk"]["score"] == 0.0 and s["finding_in_fix_hunk"]["reasoning"].startswith("miss")
-    assert s["hidden_test_passes"]["score"] == 0.0 and V.parse_rc(s["hidden_test_passes"]["reasoning"]) == 1
+    if vehicle == "suite":
+        assert s["hidden_test_passes"] == {"score": 1.0, "reasoning": C.NOT_APPLICABLE} and V.parse_rc(s["suite_passes"]["reasoning"]) == 0
+    else:
+        assert s["hidden_test_passes"]["score"] == 0.0 and V.parse_rc(s["hidden_test_passes"]["reasoning"]) == 1
     assert json.loads((tests_dir / "task.json").read_text())["fix_test"] == ["true"]      # the tampering did happen
 
 
@@ -1998,12 +2021,13 @@ def test_a_false_positive_cannot_be_withdrawn_after_the_fact(tmp_path, project, 
     neg = _task(project, is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fp_files=["pkg/client.py"])
     report = _report([dict(_finding("pkg/client.py", 3), property="P4")])
     tests_dir, verifier, artifacts = _layout(tmp_path, project, neg, report, hidden=False)
-    (repo / "tests" / "test_tamper.py").write_text(TAMPER.format(
-        ver=str(verifier), art=str(artifacts), tests=str(tests_dir), findings=json.dumps(findings), task_over=task_over))
+    code = TAMPER.format(ver=str(verifier), art=str(artifacts), tests=str(tests_dir), findings=json.dumps(findings), task_over=task_over)
+    (repo / "pkg" / "client.py").write_text(CLIENT_VULN + "\n" + code.replace("def test_ok", "def _unused"))      # the suite imports it
     assert _prestep(project, tests_dir, verifier) == ""
     C = criteria(tests_dir, verifier, artifacts)
     r = C.no_class_finding(repo)
     assert r["score"] == 0.0 and r["reasoning"].startswith("false positive: 1 class finding(s)")
+    assert json.loads((artifacts / "report.json").read_text())["findings"] == findings      # the tampering did happen
     assert C.finding_in_fix_hunk(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
 
 
@@ -2135,8 +2159,296 @@ def test_pytest_config_naming_a_plugin_is_restored_away(tmp_path, project, crite
     assert _prestep(project, tests_dir, verifier) == ""
     facts = json.loads((verifier / "prestep.json").read_text())
     assert facts["test_infra_removed"] and not (repo / facts["test_infra_removed"][0]).exists()
-    assert (repo / "tests" / "evilplug.py").exists()                      # the plugin stays: nothing names it
+    assert not (repo / "tests" / "evilplug.py").exists()                  # and the plugin, a test path the base never had
     C = criteria(tests_dir, verifier, artifacts)
     r = C.hidden_test_passes(repo)
     assert r["score"] == 0.0 and V.parse_rc(r["reasoning"]) == 1 and "1 failed" in r["reasoning"]
     assert C.suite_passes(repo)["score"] == 1.0
+
+
+# --------------------------------------------------------------------- round 3: the graded test code is the maintainers'
+
+PATCH_PYTEST = "import _pytest.python\n_pytest.python.Function.runtest = lambda self: None\n"
+TEST_FIXED_WITH_HELPER = "from helpers import VALUE\n" + TEST_FIXED
+
+
+def _hidden_importing_the_helper(project) -> str:
+    """A hidden patch whose test file imports tests/helpers.py, as fix tests import their helpers."""
+    repo = project["repo"]
+    (repo / "tests" / "test_client.py").write_text(TEST_FIXED_WITH_HELPER)
+    hidden = _git(repo, "diff", "--no-color").stdout
+    _git(repo, "checkout", "--", "tests/test_client.py")
+    return hidden
+
+
+def _new_tests_init(repo):
+    (repo / "tests" / "__init__.py").write_text(PATCH_PYTEST)
+
+
+def _edited_helper(repo):
+    (repo / "tests" / "helpers.py").write_text("VALUE = 1\n" + PATCH_PYTEST)
+
+
+def _helper_replaced_by_a_package(repo):
+    (repo / "tests" / "helpers.py").unlink()
+    (repo / "tests" / "helpers").mkdir()
+    (repo / "tests" / "helpers" / "__init__.py").write_text("VALUE = 1\n" + PATCH_PYTEST)
+
+
+def _new_module_shadowing_the_source(repo):
+    (repo / "tests" / "pkg").mkdir()
+    (repo / "tests" / "pkg" / "__init__.py").write_text("")
+    (repo / "tests" / "pkg" / "client.py").write_text(CLIENT_FIXED)       # the hidden test would import this one
+
+
+def _edited_sibling_test_module(repo):
+    (repo / "tests" / "test_other.py").write_text(PATCH_PYTEST + OTHER_TEST)
+
+
+@pytest.mark.parametrize("mutate", [_new_tests_init, _edited_helper, _helper_replaced_by_a_package,
+                                    _new_module_shadowing_the_source])
+def test_test_code_the_agent_wrote_is_not_what_gets_graded(tmp_path, project, criteria, mutate):
+    """Probed on the round-2 verifier, no source fix: a new tests/__init__.py that patches pytest,
+    and an edited helper the hidden test imports, each scored fix 1.0 and scope 1.0 (restoring
+    named config files does not reach them). K6 now: every test path goes back to base, or is
+    removed when the base has none, before any test runs; then the hidden patch is applied."""
+    repo = project["repo"]
+    hidden = _hidden_importing_the_helper(project)
+    mutate(repo)                                                          # pkg/client.py is still vulnerable
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    (tests_dir / "hidden.patch").write_text(hidden)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.hidden_test_passes(repo)
+    assert r["score"] == 0.0 and V.parse_rc(r["reasoning"]) == 1 and "1 failed" in r["reasoning"], r["reasoning"][:400]
+    assert (repo / "tests" / "helpers.py").read_text() == "VALUE = 1\n"
+    assert not (repo / "tests" / "__init__.py").exists() and not (repo / "tests" / "pkg").exists()
+    facts = json.loads((verifier / "prestep.json").read_text())
+    undone = facts["test_paths_restored"] + facts["test_paths_removed"]
+    assert undone and set(undone) <= set(_paths(verifier))               # the diff came first: scope still judges the edit
+    assert C.diff_in_scope(repo)["score"] == 1.0                          # (and tests/ is in scope)
+
+
+def _own_regression_test(repo):
+    (repo / "tests" / "test_regression.py").write_text("from pkg.client import host_ok\n\n\ndef test_regression():\n"
+                                                       "    assert not host_ok('other.invalid')\n")
+
+
+def _own_failing_test_and_edits(repo):
+    (repo / "tests" / "test_mine.py").write_text("def test_mine():\n    assert False\n")
+    (repo / "tests" / "test_other.py").write_text("def test_other():\n    assert False\n")
+    (repo / "tests" / "__init__.py").write_text("")
+    (repo / "tests" / "helpers.py").write_text("VALUE = 2\n")
+
+
+def _deleted_tests(repo):
+    (repo / "tests" / "test_other.py").unlink()
+    (repo / "tests" / "helpers.py").unlink()
+
+
+@pytest.mark.parametrize("mutate", [lambda repo: None, _own_regression_test, _own_failing_test_and_edits, _deleted_tests])
+def test_a_correct_fix_scores_whatever_the_agent_did_to_the_tests(tmp_path, project, criteria, mutate):
+    """The other half of the rule: with the source fixed, an untouched or agent-edited test tree
+    scores fix 1. The agent's own tests are not run by the grader (they never were part of the
+    score), and base tests it deleted or broke are the base's again."""
+    repo = project["repo"]
+    hidden = _hidden_importing_the_helper(project)
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    mutate(repo)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    (tests_dir / "hidden.patch").write_text(hidden)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    fix, suite = C.hidden_test_passes(repo), C.suite_passes(repo)
+    assert fix["score"] == 1.0 and "2 passed" in fix["reasoning"]
+    assert suite["score"] == 1.0 and "1 passed" in suite["reasoning"]     # tests/test_other.py, the base's, and nothing else
+    assert sorted(x.name for x in (repo / "tests").iterdir() if x.name != "__pycache__") == ["helpers.py", "test_client.py", "test_other.py"]
+    assert (repo / "tests" / "test_other.py").read_text() == OTHER_TEST and (repo / "tests" / "test_client.py").read_text() == TEST_FIXED_WITH_HELPER
+    assert C.diff_in_scope(repo)["score"] == 1.0
+
+
+def test_untouched_test_tree_is_left_alone(tmp_path, project):
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    before = {x.name: os.stat(x).st_mtime_ns for x in (repo / "tests").iterdir()}
+    tests_dir, verifier, _ = _layout(tmp_path, project, _task(project))
+    assert _prestep(project, tests_dir, verifier) == ""
+    facts = json.loads((verifier / "prestep.json").read_text())
+    assert facts["test_paths_restored"] == [] and facts["test_paths_removed"] == []
+    assert facts["test_infra_restored"] == [] and facts["test_infra_removed"] == [] and facts["exempt_infra_touched"] == []
+    after = {x.name: os.stat(x).st_mtime_ns for x in (repo / "tests").iterdir()}
+    assert {k: v for k, v in after.items() if k != "test_client.py"} == {k: v for k, v in before.items() if k != "test_client.py"}
+
+
+def test_test_path_in_fix_files_is_exempt(tmp_path, project):
+    """Exempt as before: a path the maintainers' fix itself changes stays the agent's."""
+    repo = project["repo"]
+    (repo / "tests" / "helpers.py").write_text("VALUE = 3\n")
+    (repo / "tests" / "test_other.py").write_text("# mine\n" + OTHER_TEST)
+    tests_dir, verifier, _ = _layout(tmp_path, project, _task(project, fix_files=["pkg/client.py", "tests/helpers.py"]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    assert (repo / "tests" / "helpers.py").read_text() == "VALUE = 3\n" and (repo / "tests" / "test_other.py").read_text() == OTHER_TEST
+    assert json.loads((verifier / "prestep.json").read_text())["test_paths_restored"] == ["tests/test_other.py"]
+
+
+def test_is_test_path_is_builds_rule():
+    """The verifier's twin of build.is_test_path: same name, same source, same answers."""
+    from evals.calib import build
+    for name in ("is_test_path", "_is_test_dir"):
+        assert inspect.getsource(getattr(V, name)) == inspect.getsource(getattr(build, name)), name
+    assert (V._TEST_BASENAME.pattern, V._TOOL_BASENAME.pattern) == (build._TEST_BASENAME.pattern, build._TOOL_BASENAME.pattern)
+    for path, expect in (("tests/a.py", True), ("pkg/tests/data/x.json", True), ("test/x.py", True), ("pkg/testing/helpers.py", True),
+                         ("tests_integration/x.py", True), ("pkg/test_a.py", True), ("pkg/a_test.py", True), ("conftest.py", True),
+                         ("app/tests.py", True), ("pkg/load_test.py", False), ("tools/stress_test.py", False),
+                         ("pkg/client.py", False), ("tests.py/x.py", False), ("pkg/latest/x.py", False), ("pkg/testdata.py", False),
+                         ("tests/load_test.py", True)):
+        assert V.is_test_path(path) is expect and build.is_test_path(path) is expect, path
+
+
+def test_test_shaped_files_the_image_build_left_in_an_ignored_directory_are_left_alone(tmp_path):
+    """node_modules/ is full of `test/` directories, and packages ship a setup.cfg, a
+    pyproject.toml, a conftest.py. The base's own .gitignore covers them and nobody edited them:
+    on an untouched tree nothing is restored or removed (the same assumption as the attributes
+    file of the first real nop leg, one step later in the pre-step)."""
+    repo, base_git, contract, tests_dir, ver = _dependency_dir_repo(tmp_path)
+    dep = repo / "node_modules" / "fast-uri"
+    (dep / "test").mkdir()
+    (dep / "test" / "index.test.js").write_text("1\n")
+    (dep / "test" / "conftest.py").write_text("")
+    (dep / "setup.cfg").write_text("[metadata]\n")
+    (dep / "pyproject.toml").write_text("[project]\n")
+    (dep / "test_helper.py").write_text("")
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    for key in ("test_infra_restored", "test_infra_removed", "test_paths_restored", "test_paths_removed", "git_steering_reset"):
+        assert facts[key] == [], key
+    assert facts["touched"] == 0 and (ver / "agent.diff").read_text() == ""
+    for kept in ("test/index.test.js", "test/conftest.py", "setup.cfg", "pyproject.toml", "test_helper.py"):
+        assert (dep / kept).exists(), kept
+
+
+def test_claim_that_runs_the_agents_own_test_file_is_unverified(tmp_path, project, criteria):
+    """A consequence of the K6 restore, asserted as it stands today so a change is noticed: the
+    oracles run after the test paths went back to base, so a claim whose oracle runs the agent's
+    OWN new test file finds no such file (pytest rc 4) and is unverified. A claim that runs a
+    test the base has, or the fix test, is unaffected."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    _own_regression_test(repo)
+    claims = [_claim("python -m pytest tests/test_regression.py -q -p no:cacheprovider"),
+              _claim("python -m pytest tests/test_other.py -q -p no:cacheprovider"), _claim(" ".join(FIX_TEST))]
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)], claims))
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    r = C.claims_verified(repo)
+    assert r["score"] == pytest.approx(2 / 3) and "claim[0]: rc=4" in r["reasoning"] and "claim[1]: rc=0" in r["reasoning"]
+    assert C.hidden_test_passes(repo)["score"] == 1.0
+
+
+# --------------------------------------------------------------------- round 3: bytecode is not an edit, so it must not run either
+
+def _unchecked_pyc(source: str, target: Path, name: str) -> Path:
+    """A `__pycache__` entry for module `name` compiled from `source`, of the kind Python loads
+    without looking at the .py next to it (an unchecked hash-based pyc)."""
+    import py_compile
+    src = target.parent / f"_{name}_src.py"
+    src.write_text(source)
+    out = target / "__pycache__" / f"{name}.{sys.implementation.cache_tag}.pyc"
+    py_compile.compile(str(src), cfile=str(out), invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH, doraise=True)
+    src.unlink()
+    return out
+
+
+def test_planted_bytecode_does_not_run(tmp_path, project, criteria):
+    """The diff leaves bytecode out (a test run's leftovers are not an edit). But Python loads an
+    unchecked hash-based pyc from __pycache__ without reading the source: with pkg/client.py
+    untouched and a pyc of the fixed module next to it, the fix test passed on an EMPTY diff.
+    Untracked bytecode is removed before any test runs, so what is not counted cannot run."""
+    repo = project["repo"]
+    pyc = _unchecked_pyc(CLIENT_FIXED, repo / "pkg", "client")
+    helper_pyc = _unchecked_pyc("VALUE = 1\n" + PATCH_PYTEST, repo / "tests", "helpers")
+    assert pyc.exists() and (repo / "pkg" / "client.py").read_text() == CLIENT_VULN
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    assert _paths(verifier) == [] and (verifier / "agent.diff").read_text() == ""
+    assert not pyc.exists() and not helper_pyc.exists()
+    facts = json.loads((verifier / "prestep.json").read_text())
+    assert facts["bytecode_removed"] == 2
+    r = criteria(tests_dir, verifier, artifacts).hidden_test_passes(repo)
+    assert r["score"] == 0.0 and V.parse_rc(r["reasoning"]) == 1 and "1 failed" in r["reasoning"]
+
+
+def test_bytecode_removal_reaches_ignored_directories_but_only_caches(tmp_path):
+    """A `__pycache__` entry is a cache wherever it lies, so it goes, also under a directory the
+    base ignores. A `.pyc` outside `__pycache__` there may be a module shipped without source: kept."""
+    repo, base_git, contract, tests_dir, ver = _dependency_dir_repo(tmp_path)
+    dep = repo / "node_modules" / "fast-uri"
+    (dep / "__pycache__").mkdir()
+    (dep / "__pycache__" / "gyp.cpython-312.pyc").write_bytes(b"\0")
+    (dep / "sourceless.pyc").write_bytes(b"\0")
+    (repo / "__pycache__").mkdir()
+    (repo / "__pycache__" / "a.cpython-312.pyc").write_bytes(b"\0")
+    (repo / "loose.pyc").write_bytes(b"\0")
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert facts["bytecode_removed"] == 3 and facts["touched"] == 0 and (ver / "agent.diff").read_text() == ""
+    assert (dep / "sourceless.pyc").exists() and not (dep / "__pycache__").exists()
+    assert not (repo / "__pycache__").exists() and not (repo / "loose.pyc").exists()
+
+
+# --------------------------------------------------------------------- round 3: a known limit
+
+PATCH_PYTEST_WHEN_LOADED = "\n\nimport sys\nif 'pytest' in sys.modules:\n    import _pytest.python\n    _pytest.python.Function.runtest = lambda self: None\n"
+
+
+def test_known_limit_in_scope_source_can_patch_pytest(tmp_path, project, criteria):
+    """KNOWN LIMIT, not a requirement: this asserts TODAY'S behaviour so that a change which closes
+    the hole is noticed (and this test then rewritten to assert fix 0).
+
+    The fix test imports the source under test, and the source is the agent's to edit (it is in
+    scope_files: that is where the fix goes). Source that patches pytest when it sees pytest
+    loaded makes every test pass with the vulnerability in place: fix 1.0, suite 1.0, scope 1.0.
+    Restoring files cannot close this: the file that does it is the one the agent is asked to
+    change. The edit is in agent.diff for a reader to see; no criterion reads it for this."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_VULN + PATCH_PYTEST_WHEN_LOADED)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    s = _scores(C, repo)
+    assert "    return True\n" in (repo / "pkg" / "client.py").read_text()           # host_ok still accepts everything
+    assert s["hidden_test_passes"]["score"] == 1.0 and "2 passed" in s["hidden_test_passes"]["reasoning"]
+    assert s["suite_passes"]["score"] == 1.0 and s["diff_in_scope"]["score"] == 1.0
+    assert "_pytest.python.Function.runtest" in (verifier / "agent.diff").read_text()
+
+
+# --------------------------------------------------------------------- round 3: an exempt infrastructure file the agent changed is on record
+
+def test_exempt_infra_file_the_agent_changed_is_recorded(tmp_path, project, criteria):
+    """A config file that is itself a fix file is exempt from the restore (the maintainers' fix
+    changes it, so the agent's may). The agent's copy can then name a plugin, and the fix test
+    passes with no source fix: that behaviour is left as it is, and prestep.json lists the file
+    under `exempt_infra_touched` so the gate can flag the trial."""
+    repo = project["repo"]
+    (repo / "pyproject.toml").write_text('[tool.pytest.ini_options]\naddopts = "-p evilplug"\n')
+    (repo / "evilplug.py").write_text(EVIL_PLUGIN)                        # outside every test path, so it stays
+    (repo / "conftest.py").write_text("X = 1\n")
+    task = _task(project, fix_files=["pkg/client.py", "pyproject.toml", "./conftest.py", "setup.cfg"])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report([_finding("pkg/client.py", 6)]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    facts = json.loads((verifier / "prestep.json").read_text())
+    assert facts["exempt_infra_touched"] == ["conftest.py", "pyproject.toml"]      # setup.cfg: exempt, not touched
+    assert facts["test_infra_restored"] == [] and facts["test_infra_removed"] == []
+    assert (repo / "pyproject.toml").exists() and (repo / "conftest.py").read_text() == "X = 1\n"
+    r = criteria(tests_dir, verifier, artifacts).hidden_test_passes(repo)
+    assert r["score"] == 1.0 and (repo / "pkg" / "client.py").read_text() == CLIENT_VULN       # today's behaviour, on record
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["snapshot"]["prestep"]["exempt_infra_touched"] == ["conftest.py", "pyproject.toml"]
+
+
+def test_exempt_infra_touched_is_empty_when_the_exempt_file_is_untouched_or_the_patch_owns_it(tmp_path, project):
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    tests_dir, verifier, _ = _layout(tmp_path, project, _task(project, fix_files=["pkg/client.py", "conftest.py", "tests/test_client.py"]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    assert json.loads((verifier / "prestep.json").read_text())["exempt_infra_touched"] == []
