@@ -1154,7 +1154,11 @@ def dockerfile(cand: Dict, base_image: str, install: Sequence[str], *, base_dige
     lines += [
         "# Fresh single-commit history: no upstream objects remain, so the tree's own history cannot",
         "# reveal anything after this commit, and the verifier's `git diff` is exactly the agent's edits.",
-        "RUN rm -rf .git && git init -q && git add -A "
+        # `info/attributes` outranks the tree's own .gitattributes: the commit stores the files'
+        # bytes as they are. A tree can ask for a re-encoding that cannot be done (sphinx keeps a
+        # deliberately mis-encoded test file under `working-tree-encoding`), and `git add` then
+        # dies. The rule travels with the git dir, so the verifier's base reads the tree the same way.
+        "RUN rm -rf .git && git init -q && echo '* -working-tree-encoding' > .git/info/attributes && git add -A "
         "&& git -c gc.auto=0 -c maintenance.auto=false -c user.name=harness -c user.email=harness@local commit -qm task",
         # K4: the verifier's base. It is a fresh container of this image and only /app and
         # /logs/artifacts cross from the agent, so /app/.git there is whatever the agent staged,
