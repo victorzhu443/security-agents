@@ -3055,7 +3055,10 @@ def test_nested_repository_the_image_built_is_one_manifest_entry(tmp_path):
 
 
 @pytest.mark.parametrize("content", [None, "", "not json", "[]", '{"version": 2, "files": {}}', '{"version": 1}',
-                                     '{"version": 1, "files": {"a": 1}}', '{"version": 1, "files": []}'])
+                                     '{"version": 1, "files": {"a": 1}}', '{"version": 1, "files": []}',
+                                     # found by the independent build's tests: each was accepted
+                                     '{"version": true, "files": {}}', '{"version": 1, "files": {"a": "md5:00"}}',
+                                     '{"version": 1, "files": {"a": "sha256:XYZ"}}'])
 def test_image_without_a_usable_manifest_is_a_contract_mismatch(tmp_path, project, criteria, content):
     """K4b: an image that does not say what it left untracked cannot be graded as if it did."""
     manifest = project["contract"].with_name("untracked.json")

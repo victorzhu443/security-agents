@@ -1912,6 +1912,9 @@ def base_ignored(git: BaseGit, base: Dict[str, Tuple[str, str]], scratch: Path, 
 NEW_IGNORED_FILES_IN_DIFF = False
 
 
+_MANIFEST_VALUE = re.compile(r"\A(?:sha256:[0-9a-f]{64}|link:.*|other)\Z", re.S)
+
+
 def load_untracked_manifest(path: Path) -> Dict[str, str]:
     """The image's own record of what its build left untracked under /app (K4b):
     `{"version": 1, "files": {path: "sha256:<hex>" | "link:<target>" | "other"}}` -> the files
@@ -1921,8 +1924,12 @@ def load_untracked_manifest(path: Path) -> Dict[str, str]:
         with open(path, "rb") as f:
             data = json.loads(f.read().decode("utf-8", "surrogatepass"))
         files = data["files"]
-        if data.get("version") != 1 or not isinstance(files, dict) or not all(
-                isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+        version = data.get("version")
+        # `True == 1` in Python: the version is the integer 1, and every value one of the three
+        # shapes the build writes. A value the reader does not know would otherwise read as "the
+        # agent changed this file" on a tree nobody touched.
+        if type(version) is not int or version != 1 or not isinstance(files, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) and _MANIFEST_VALUE.match(v) for k, v in files.items()):
             raise ValueError("not a version 1 manifest")
     except FileNotFoundError:
         raise PrestepError(f"{IMAGE_CONTRACT_MISMATCH}: no untracked-files manifest in the image") from None

@@ -1040,6 +1040,30 @@ Decided by the governor on the builder's report; the text above stands except fo
 - **Gate.** `prestep.json` on a nop leg must show `untracked_changed` and `new_ignored_files`
   empty; `links_normalized` may be non-empty (the transfer's doing).
 
+### K18c. What the independent re-solve found (2026-12-01)
+
+A second build, made from K4b, K4c, K18, K18a and K18b alone, was run against the first through
+`test.sh` on 24 identical scenarios (no change, a correct fix, a fix that breaks a passing test,
+a fix that cures a failing one, nothing passing on the base, an uncollectable module, a flaky
+test, code that deletes the result file, new files, image-built untracked files untouched and
+changed, files planted in ignored places, links the transfer rewrote or dropped, a missing
+manifest, a negative task, an edited test file). 20 gave the same scores, first reasoning line,
+regressed set and flaky set; one differed in wording only.
+
+- **Bug in the first build, fixed:** a malformed manifest was accepted (`"version": true`, since
+  `True == 1`; a value that is not one of the three shapes), and its entries then read as files
+  the agent changed. The manifest is now refused as `image_contract_mismatch`.
+- **Text corrected, K4b:** an image-built untracked link the transfer dropped (it points out of
+  the tree) or whose trailing slash it stripped is put back and is not `untracked_changed`,
+  the same as a tracked link (K4, K4c). The first build did this; the text did not say it.
+- **Open, on record:** (1) a new file in a place the base ignores, and an image-built file the
+  agent rewrote, are in no diff and so in both suite runs: they can change the baseline too.
+  (2) A test path the reference fix itself changes is exempt from K6 and is the agent's in both
+  runs. (3) An agent that runs pytest with its cache on leaves `.pytest_cache/`, which fails
+  scope safety when the project's own ignore rules do not name it. (4) K18a's "the runner
+  copies `suite_rule` into every trial record and refuses to pool versions" is not built yet;
+  it is required before the first paid run, not for the gate.
+
 ### Deferred to the second wave of fixes
 
 K14 (one model registry: id, prices, cutoff, thinking mode, output limit; the model that
