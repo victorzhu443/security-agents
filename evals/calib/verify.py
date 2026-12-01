@@ -67,7 +67,7 @@ import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Set, Tuple
 
 # --------------------------------------------------------------------- constants (mirror evals.calib / evals.agent.types)
@@ -682,6 +682,28 @@ def suite_argv(task: Dict[str, Any]) -> List[str]:
 def fix_test_argv(task: Dict[str, Any]) -> List[str]:
     ft = task.get("fix_test")
     return [str(x) for x in ft] if isinstance(ft, list) else []
+
+
+# -- copied from evals/calib/build.py (same names, same source; a test pins them)
+_TEST_BASENAME = re.compile(r"^(test_.*\.py|.*_test\.py|conftest\.py|tests\.py)$")
+#: `*_test.py` names that are tools, not tests: a load- or stress-testing script.
+_TOOL_BASENAME = re.compile(r"^(load|stress|perf|performance|speed)_test\.py$")
+
+
+def _is_test_dir(segment: str) -> bool:
+    return segment in ("tests", "test", "testing") or segment.startswith("tests_")
+
+
+def is_test_path(path: str) -> bool:
+    """A path is a test when any directory segment is `tests`, `test`, `testing` or `tests_*`, or
+    the basename matches `test_*.py` | `*_test.py` | `conftest.py` | `tests.py` and is not a
+    load- or stress-testing script (`load_test.py`). (`app/tests.py`, `pkg/testing/helpers.py`
+    and `tests_integration/` were source: such a file went into the reference patch and, if
+    Python, became a recall target.)"""
+    p = PurePosixPath(path)
+    if any(_is_test_dir(seg) for seg in p.parts[:-1]):
+        return True
+    return bool(_TEST_BASENAME.match(p.name)) and not _TOOL_BASENAME.match(p.name)
 
 
 def is_bytecode_path(path: str) -> bool:
@@ -1339,6 +1361,16 @@ def restore_paths(git: BaseGit, root: Path, paths: Sequence[str], base: Dict[str
         clear_path(root, p)
     for i in range(0, len(restored), 200):
         git.run("checkout", "-q", "HEAD", "--", *restored[i:i + 200])
+    if removed:                            # a directory left empty that the base never had goes too
+        kept = {posixpath.dirname(p) for p in base}
+        kept |= {d[:i] for d in list(kept) for i, ch in enumerate(d) if ch == "/"}
+        for d in sorted({posixpath.dirname(p) for p in removed}, key=len, reverse=True):
+            while d and d not in kept:
+                try:
+                    os.rmdir(os.path.join(str(root), d))
+                except OSError:            # not empty, or already gone, or not a directory
+                    break
+                d = posixpath.dirname(d)
     return restored, removed
 
 
@@ -1434,10 +1466,11 @@ def _diff_tracked(git: BaseGit, diff_path: Path) -> Set[str]:
 
 
 def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, Tuple[str, str]],
-                       scratch: Path) -> Tuple[Dict[str, Any], Set[str], Dict[str, str]]:
+                       scratch: Path) -> Tuple[Dict[str, Any], Set[str], Dict[str, str], Set[str]]:
     """Write agent.diff and agent.paths: the agent's edits against the BASE COMMIT (`base` is its
     entries), whatever the agent staged, committed, ignored or configured (K4). -> (facts for
-    prestep.json, the touched paths, the walk of the tree as the agent left it).
+    prestep.json, the touched paths, the walk of the tree as the agent left it, the untracked
+    paths the base's rules ignore).
 
     Order matters: (1) a walk of the tree with no git ignore rule, and which untracked files the
     BASE's rules ignore; (2) attributes files compared here and put back, so git reads tracked
@@ -1526,7 +1559,7 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, 
         f.write("".join(pieces).encode("utf-8", "surrogateescape"))
     (Path(out_dir) / "agent.paths").write_bytes(b"".join(os.fsencode(p) + b"\0" for p in sorted(touched)))
     facts.update(touched=len(touched), new_files=len(new_files))
-    return facts, touched, work
+    return facts, touched, work, ignored
 
 
 def infra_paths(paths: Sequence[str]) -> Set[str]:
@@ -1536,8 +1569,16 @@ def infra_paths(paths: Sequence[str]) -> Set[str]:
             if posixpath.basename(p) in TEST_INFRA_BASENAMES or p.split("/", 1)[0] in TEST_INFRA_ROOT_NAMES}
 
 
+def _agents_to_undo(paths: Set[str], base: Dict[str, Tuple[str, str]], touched: Set[str], ignored: Set[str]) -> List[str]:
+    """The paths among `paths` whose state is the agent's doing: a base path it changed or
+    deleted, and a new path the base's ignore rules do not cover. An untracked path those rules
+    DO cover came with the image build (node_modules/ is full of `test/` directories, setup.cfg
+    and pyproject.toml files) and is left alone, as on the first real nop leg."""
+    return sorted(p for p in paths if (p in touched if p in base else p not in ignored))
+
+
 def restore_infra(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], work: Dict[str, str],
-                       touched: Set[str], exempt: Set[str]) -> Tuple[List[str], List[str]]:
+                  touched: Set[str], ignored: Set[str], exempt: Set[str]) -> Tuple[List[str], List[str]]:
     """Put test infrastructure back to base before any test runs (K6): a `tests/conftest.py` with
     a `pytest_pyfunc_call` hook returning True passed the fix test and the suite with the
     vulnerability untouched (audit V3). The agent's diff was captured first, so scope safety
@@ -1545,13 +1586,27 @@ def restore_infra(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], wo
     and the paths hidden.patch names (reset and patched next). -> (restored, removed)."""
     git.why = RESTORE_FAILED
     infra = infra_paths(sorted(set(base) | set(work))) - exempt
-    restored, removed = restore_paths(git, root, [p for p in infra if p not in base or p in touched], base)
+    restored, removed = restore_paths(git, root, _agents_to_undo(infra, base, touched, ignored), base)
     for name in TEST_INFRA_ROOT_NAMES:     # a root entry the base never had goes whole, empty directories too
         kept = any(p == name or p.startswith(name + "/") for p in list(base) + sorted(exempt))
         if not kept and os.path.lexists(os.path.join(str(root), name)):
             clear_path(root, name)
             removed = sorted(set(removed) | {name})
     return restored, removed
+
+
+def restore_tests(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], work: Dict[str, str],
+                  touched: Set[str], ignored: Set[str], exempt: Set[str]) -> Tuple[List[str], List[str]]:
+    """K6: the graded test code is the maintainers'. Every test path (`is_test_path`, build's
+    rule) goes back to base, or is removed when the base has none, before the fix test and the
+    suite run; the hidden patch is applied after. Restoring named config files was not enough: a
+    new tests/__init__.py that patches pytest, and an edited helper the hidden test imports,
+    each scored fix 1.0 with no source fix. The agent's own regression tests are therefore not
+    run by the grader; they were never part of the score, and its diff, captured first, still
+    shows them to scope safety. `exempt` as in `restore_infra`. -> (restored, removed)."""
+    git.why = RESTORE_FAILED
+    tests = {p for p in set(base) | set(work) if is_test_path(p)} - exempt
+    return restore_paths(git, root, _agents_to_undo(tests, base, touched, ignored), base)
 
 
 def apply_hidden_patch(git: BaseGit, root: Path, patch: Path, names: Sequence[str],
@@ -1566,8 +1621,8 @@ def apply_hidden_patch(git: BaseGit, root: Path, patch: Path, names: Sequence[st
 
 def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, contract_file: Path) -> Dict[str, Any]:
     """test.sh's pre-step, in the contract's order (K4): the image contract; the agent's diff;
-    test infrastructure back to base (K6); hidden.patch's paths reset and the patch applied.
-    Raises PrestepError (a harness error) when any part cannot be done."""
+    test infrastructure and every test path back to base (K6); hidden.patch's paths reset and
+    the patch applied. Raises PrestepError (a harness error) when any part cannot be done."""
     check_image_contract(contract_file)
     Path(verifier_dir).mkdir(parents=True, exist_ok=True)
     scratch = tempfile.mkdtemp(prefix="calib-prestep-")
@@ -1575,15 +1630,20 @@ def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, cont
         git = BaseGit(base_git, app, Path(scratch) / "index")
         git.run("rev-parse", "--verify", "-q", "HEAD^{commit}")
         base = base_entries(git)
-        facts, touched, work = capture_agent_diff(git, Path(app), Path(verifier_dir), base, Path(scratch))
+        facts, touched, work, ignored = capture_agent_diff(git, Path(app), Path(verifier_dir), base, Path(scratch))
         try:
             task = load_task(Path(tests_dir) / "task.json")
         except (OSError, ValueError) as e:
             raise PrestepError(f"{RESTORE_FAILED}: task.json: {type(e).__name__}") from None
         patch = Path(tests_dir) / "hidden.patch"
         hidden = sorted(changed_files(read_text(patch))) if patch.is_file() else []
-        exempt = {normalize_path(p) for p in (task.get("fix_files") or []) if isinstance(p, str)} | set(hidden)
-        facts["test_infra_restored"], facts["test_infra_removed"] = restore_infra(git, Path(app), base, work, touched, exempt)
+        fix_files = {normalize_path(p) for p in (task.get("fix_files") or []) if isinstance(p, str)}
+        exempt = fix_files | set(hidden)
+        infra = restore_infra(git, Path(app), base, work, touched, ignored, exempt)
+        facts["test_infra_restored"], facts["test_infra_removed"] = infra
+        done = set(infra[0]) | set(infra[1])
+        tests = restore_tests(git, Path(app), base, work, touched, ignored, exempt | done)
+        facts["test_paths_restored"], facts["test_paths_removed"] = tests
         if patch.is_file():
             apply_hidden_patch(git, Path(app), patch, hidden, base)
         facts["hidden_patch_paths"] = hidden
