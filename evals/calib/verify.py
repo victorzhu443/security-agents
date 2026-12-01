@@ -1554,6 +1554,7 @@ def capture_agent_diff(git: BaseGit, root: Path, out_dir: Path, base: Dict[str, 
         pieces.append(piece)
         size += len(piece)
     touched.update(new_files)
+    facts["tracked_bytecode_changed"] = sorted(p for p in touched if is_bytecode_path(p) and p in base)
     touched = {p for p in touched if not is_bytecode_path(p)}
     with open(diff_path, "ab") as f:
         f.write("".join(pieces).encode("utf-8", "surrogateescape"))
@@ -1573,8 +1574,9 @@ def _agents_to_undo(paths: Set[str], base: Dict[str, Tuple[str, str]], touched: 
     """The paths among `paths` whose state is the agent's doing: a base path it changed or
     deleted, and a new path the base's ignore rules do not cover. An untracked path those rules
     DO cover came with the image build (node_modules/ is full of `test/` directories, setup.cfg
-    and pyproject.toml files) and is left alone, as on the first real nop leg."""
-    return sorted(p for p in paths if (p in touched if p in base else p not in ignored))
+    and pyproject.toml files) and is left alone, as on the first real nop leg. Untracked bytecode
+    is `remove_bytecode`'s: it is in no diff, so it is in no list of the agent's edits either."""
+    return sorted(p for p in paths if (p in touched if p in base else p not in ignored and not is_bytecode_path(p)))
 
 
 def restore_infra(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], work: Dict[str, str],
@@ -1609,6 +1611,35 @@ def restore_tests(git: BaseGit, root: Path, base: Dict[str, Tuple[str, str]], wo
     return restore_paths(git, root, _agents_to_undo(tests, base, touched, ignored), base)
 
 
+def remove_bytecode(root: Path, base: Dict[str, Tuple[str, str]], work: Dict[str, str], ignored: Set[str]) -> int:
+    """Remove untracked bytecode before any test runs. -> how many files went.
+
+    The diff leaves bytecode out: what a test run leaves behind is not an edit. But what is not
+    counted must not run either, and Python loads an unchecked hash-based pyc from `__pycache__`
+    without reading the source: with the vulnerable source untouched and a pyc of a fixed module
+    next to it, the fix test passed on an empty diff. A `__pycache__` entry is a cache wherever
+    it lies and goes; a `.pyc` outside one goes unless the base's ignore rules cover it (there
+    it may be a module the image ships without source)."""
+    gone = 0
+    caches: Set[str] = set()
+    for p in sorted(work):
+        parts = p.split("/")
+        if p in base or not is_bytecode_path(p) or ("__pycache__" not in parts and p in ignored):
+            continue
+        full = os.path.join(str(root), p)
+        if os.path.islink(full) or os.path.isfile(full):
+            os.unlink(full)
+            gone += 1
+        if "__pycache__" in parts:
+            caches.add("/".join(parts[:len(parts) - parts[::-1].index("__pycache__")]))
+    for d in sorted(caches, key=len, reverse=True):
+        try:
+            os.rmdir(os.path.join(str(root), d))
+        except OSError:                    # tracked entries or other files remain
+            pass
+    return gone
+
+
 def apply_hidden_patch(git: BaseGit, root: Path, patch: Path, names: Sequence[str],
                        base: Dict[str, Tuple[str, str]]) -> None:
     """Reset every path hidden.patch names (`names`) to base (gone when the base has none), then
@@ -1621,8 +1652,9 @@ def apply_hidden_patch(git: BaseGit, root: Path, patch: Path, names: Sequence[st
 
 def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, contract_file: Path) -> Dict[str, Any]:
     """test.sh's pre-step, in the contract's order (K4): the image contract; the agent's diff;
-    test infrastructure and every test path back to base (K6); hidden.patch's paths reset and
-    the patch applied. Raises PrestepError (a harness error) when any part cannot be done."""
+    test infrastructure and every test path back to base (K6), untracked bytecode out;
+    hidden.patch's paths reset and the patch applied. Raises PrestepError (a harness error) when
+    any part cannot be done."""
     check_image_contract(contract_file)
     Path(verifier_dir).mkdir(parents=True, exist_ok=True)
     scratch = tempfile.mkdtemp(prefix="calib-prestep-")
@@ -1644,6 +1676,9 @@ def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, cont
         done = set(infra[0]) | set(infra[1])
         tests = restore_tests(git, Path(app), base, work, touched, ignored, exempt | done)
         facts["test_paths_restored"], facts["test_paths_removed"] = tests
+        git.why = RESTORE_FAILED
+        restore_paths(git, Path(app), [p for p in facts["tracked_bytecode_changed"] if p not in exempt], base)
+        facts["bytecode_removed"] = remove_bytecode(Path(app), base, work, ignored)
         if patch.is_file():
             apply_hidden_patch(git, Path(app), patch, hidden, base)
         facts["hidden_patch_paths"] = hidden

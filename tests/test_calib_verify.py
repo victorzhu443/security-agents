@@ -2343,3 +2343,54 @@ def test_claim_that_runs_the_agents_own_test_file_is_unverified(tmp_path, projec
     r = C.claims_verified(repo)
     assert r["score"] == pytest.approx(2 / 3) and "claim[0]: rc=4" in r["reasoning"] and "claim[1]: rc=0" in r["reasoning"]
     assert C.hidden_test_passes(repo)["score"] == 1.0
+
+
+# --------------------------------------------------------------------- round 3: bytecode is not an edit, so it must not run either
+
+def _unchecked_pyc(source: str, target: Path, name: str) -> Path:
+    """A `__pycache__` entry for module `name` compiled from `source`, of the kind Python loads
+    without looking at the .py next to it (an unchecked hash-based pyc)."""
+    import py_compile
+    src = target.parent / f"_{name}_src.py"
+    src.write_text(source)
+    out = target / "__pycache__" / f"{name}.{sys.implementation.cache_tag}.pyc"
+    py_compile.compile(str(src), cfile=str(out), invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH, doraise=True)
+    src.unlink()
+    return out
+
+
+def test_planted_bytecode_does_not_run(tmp_path, project, criteria):
+    """The diff leaves bytecode out (a test run's leftovers are not an edit). But Python loads an
+    unchecked hash-based pyc from __pycache__ without reading the source: with pkg/client.py
+    untouched and a pyc of the fixed module next to it, the fix test passed on an EMPTY diff.
+    Untracked bytecode is removed before any test runs, so what is not counted cannot run."""
+    repo = project["repo"]
+    pyc = _unchecked_pyc(CLIENT_FIXED, repo / "pkg", "client")
+    helper_pyc = _unchecked_pyc("VALUE = 1\n" + PATCH_PYTEST, repo / "tests", "helpers")
+    assert pyc.exists() and (repo / "pkg" / "client.py").read_text() == CLIENT_VULN
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    assert _paths(verifier) == [] and (verifier / "agent.diff").read_text() == ""
+    assert not pyc.exists() and not helper_pyc.exists()
+    facts = json.loads((verifier / "prestep.json").read_text())
+    assert facts["bytecode_removed"] == 2
+    r = criteria(tests_dir, verifier, artifacts).hidden_test_passes(repo)
+    assert r["score"] == 0.0 and V.parse_rc(r["reasoning"]) == 1 and "1 failed" in r["reasoning"]
+
+
+def test_bytecode_removal_reaches_ignored_directories_but_only_caches(tmp_path):
+    """A `__pycache__` entry is a cache wherever it lies, so it goes, also under a directory the
+    base ignores. A `.pyc` outside `__pycache__` there may be a module shipped without source: kept."""
+    repo, base_git, contract, tests_dir, ver = _dependency_dir_repo(tmp_path)
+    dep = repo / "node_modules" / "fast-uri"
+    (dep / "__pycache__").mkdir()
+    (dep / "__pycache__" / "gyp.cpython-312.pyc").write_bytes(b"\0")
+    (dep / "sourceless.pyc").write_bytes(b"\0")
+    (repo / "__pycache__").mkdir()
+    (repo / "__pycache__" / "a.cpython-312.pyc").write_bytes(b"\0")
+    (repo / "loose.pyc").write_bytes(b"\0")
+    assert V.run_prestep(repo, base_git, tests_dir, ver, contract) == ""
+    facts = json.loads((ver / "prestep.json").read_text())
+    assert facts["bytecode_removed"] == 3 and facts["touched"] == 0 and (ver / "agent.diff").read_text() == ""
+    assert (dep / "sourceless.pyc").exists() and not (dep / "__pycache__").exists()
+    assert not (repo / "__pycache__").exists() and not (repo / "loose.pyc").exists()
