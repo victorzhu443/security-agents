@@ -1506,7 +1506,8 @@ def test_oracle_budgets(tmp_path, project, monkeypatch):
     assert score == pytest.approx(1 / 5)                                 # unverified claims count; claims past the cap do not
     assert "claim[1]: unverified (timeout)" in why and why.endswith("verified 1/5; 2 claims past the first 5 not run")
     assert (V.FIX_TIMEOUT_S, V.SUITE_TIMEOUT_S) == (600, 600)
-    assert V.VERIFIER_TIMEOUT_S == V.FIX_TIMEOUT_S + V.SUITE_TIMEOUT_S + calib.ORACLE_TOTAL_S + V.VERIFIER_SLACK_S
+    assert V.VERIFIER_TIMEOUT_S == (V.FIX_TIMEOUT_S + V.SUITE_RUNS * V.SUITE_TIMEOUT_S + V.SUITE_RECHECK_TIMEOUT_S
+                                    + calib.ORACLE_TOTAL_S + V.VERIFIER_SLACK_S)
 
 
 def test_oracle_that_is_the_fix_test_is_not_run_twice(tmp_path, project):

@@ -914,6 +914,44 @@ hidden test can't run without the reference fix's own files). A hidden test that
 on the untouched tree is `no_test_ran`, never recall-only. (`noop_collection_error` remains for
 a collection error the reference fix does not cure.)
 
+### K18. The suite is judged by regression (2026-11-30; supersedes K6's "a suite must pass")
+
+Real projects are never fully green offline in a rebuilt image. On the first full gate pass, 14
+of the first 21 tasks that built were quarantined because one test already failed on the
+untouched tree (a network test, a database, a missing optional dependency, language data), and
+`-x` stopped the suite there. A test that fails before anyone touches the code says nothing
+about a change. So, as every benchmark of this kind does with its pass-before and pass-after
+lists, the suite criterion asks one thing: did a test that passed on the untouched tree stop
+passing? Unlike a stored list, the baseline is measured at grading time in the same container,
+so it cannot drift from the environment being graded.
+
+- **Suite command (W-Build).** No `-x`. Every test gets its own outcome.
+- **Outcomes (W-Verify).** Each suite run writes pytest's JUnit XML (`--junitxml`) to a path
+  the verifier chooses; a test "passes" when its test case has no failure, error or skip. Test
+  ids are `classname::name`. The verifier parses the XML itself; it does not read counts from
+  printed output.
+- **Two runs, in place (W-Verify, `run-commands`).** After the pre-step (K4, K6) and the fix
+  test: (1) every non-test path the agent touched is swapped back to base (new files set
+  aside), and the suite runs: the **baseline**, set B of passing tests; (2) the agent's
+  versions are swapped back in, and the suite runs again: set A. With no touched non-test path
+  (the gate's nop leg, a report-only trial) run (2) is skipped and A = B. The swap is exact:
+  after it the tree is byte-identical to what the pre-step left.
+- **Verdict.** `regressed` = B minus A. A regressed test is run once more alone on the graded
+  tree (`SUITE_RECHECK_TIMEOUT_S` for all of them together); one that passes then is flaky and
+  is not a regression. `suite_passes` is 1 when B is non-empty and nothing regressed.
+- **Reasoning.** `rc=0 baseline=<|B|> regressed=0 flaky=<n>` on a pass;
+  `rc=1 baseline=<|B|> regressed=<k>` followed by up to ten regressed test ids;
+  `rc=5 no_test_ran baseline=0` when no test passes on the base tree (nothing to regress from);
+  `unscored:verifier_timeout|verifier_killed rc=<n>` when a suite run was stopped, saying which run.
+- **Budgets.** `SUITE_TIMEOUT_S` per run, `SUITE_RUNS` runs, `SUITE_RECHECK_TIMEOUT_S` for the
+  recheck; `VERIFIER_TIMEOUT_S` is their sum with the other budgets.
+- **Gate (W-Gate).** Unchanged rules read the new facts: on the nop leg `suite_passes` is 1
+  when at least one test passes on the untouched tree, else `suite_runs_no_test`; on the oracle
+  leg a regression caused by the reference fix is `suite_fails_after_reference`.
+  `suite_fails_at_vuln` no longer arises from tests that fail on their own.
+- **`commands.json`** gains `suite_base` and `suite` records (argv, rc, seconds, passed,
+  failed, the junit path) and `suite_verdict: {baseline, regressed: [ids], flaky: [ids]}`.
+
 ### Deferred to the second wave of fixes
 
 K14 (one model registry: id, prices, cutoff, thinking mode, output limit; the model that

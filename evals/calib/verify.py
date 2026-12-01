@@ -107,7 +107,10 @@ ORACLE_TIMEOUT_S = 120                           # per claim
 ORACLE_TOTAL_S = 300                             # all claims together
 MAX_CLAIMS = 10                                  # claims past this are not run (reported as such)
 VERIFIER_SLACK_S = 300
-VERIFIER_TIMEOUT_S = FIX_TIMEOUT_S + SUITE_TIMEOUT_S + ORACLE_TOTAL_S + VERIFIER_SLACK_S
+SUITE_RUNS = 2                                   # K18: the base tree, then the graded tree
+SUITE_RECHECK_TIMEOUT_S = 300                    # K18: one more run of the tests that regressed
+VERIFIER_TIMEOUT_S = (FIX_TIMEOUT_S + SUITE_RUNS * SUITE_TIMEOUT_S + SUITE_RECHECK_TIMEOUT_S
+                      + ORACLE_TOTAL_S + VERIFIER_SLACK_S)
 #: K15. First token of a criterion's reasoning.
 REASON_RC_PREFIX = "rc="                         # a command ran to completion; the score follows rc
 NO_ANSWER_PREFIX = "no_answer:"                  # K2: no valid report: no_answer:<why>

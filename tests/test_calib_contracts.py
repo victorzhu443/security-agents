@@ -105,7 +105,8 @@ def test_reward_dimensions_are_the_rewardkit_tree():
 
 def test_a9_vocabulary_is_consistent():
     """Amendment A9: the shared names every owner builds against."""
-    assert calib.VERIFIER_TIMEOUT_S == calib.FIX_TIMEOUT_S + calib.SUITE_TIMEOUT_S + calib.ORACLE_TOTAL_S + calib.VERIFIER_SLACK_S
+    assert calib.VERIFIER_TIMEOUT_S == (calib.FIX_TIMEOUT_S + calib.SUITE_RUNS * calib.SUITE_TIMEOUT_S
+                                        + calib.SUITE_RECHECK_TIMEOUT_S + calib.ORACLE_TOTAL_S + calib.VERIFIER_SLACK_S)
     assert abs(sum(share for _, share in calib.SPLIT_SHARES) - 1.0) < 1e-9
     for reason in ("fix_not_isolated", "clone_failed", "later_class_advisory", "exceeds_memory_cap", "exceeds_time_budget",
                    "suite_runs_no_test", "nop_diff_not_empty", "verifier_killed", "verifier_error", "image_contract_mismatch"):

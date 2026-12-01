@@ -558,7 +558,10 @@ def suite_has_tests(tree: Sequence[str], suite_dir: str, ignored: Sequence[str] 
 
 
 def suite_test_argv(repo: Path, commit: str, test_files: Sequence[str] = (), subdir: str = "") -> List[str]:
-    """The project's own suite: `["python", "-m", "pytest", <tests dir>, "-q", "-x", "-p", "no:cacheprovider"]`.
+    """The project's own suite: `["python", "-m", "pytest", <tests dir>, "-q", "-p", "no:cacheprovider"]`.
+    No `-x`: the suite is judged by regression (A9 K18), so every test must get its own outcome.
+    Stopping at the first failure let one already-failing test (a network test, a missing optional
+    dependency) decide for the whole project: 14 of the first 21 gated tasks.
     With the fix's `test_files`, the directory that holds them (`fix_tests_dir`). It was detected
     from the tree alone, which gave langchain `libs/core/tests/benchmarks` (fix test in
     `libs/core/tests/unit_tests`), streamlit `e2e_playwright` (`lib/tests`), and geolens and
@@ -566,7 +569,7 @@ def suite_test_argv(repo: Path, commit: str, test_files: Sequence[str] = (), sub
     them (a project with no fix: a clean negative), the directory detected at `commit`:
     top-level `tests`/`test`, else the shallowest directory holding `test_*.py`, else `tests`."""
     tests_dir = fix_tests_dir(test_files, subdir) or _tests_dir_at(Path(repo), commit)
-    return ["python", "-m", "pytest", tests_dir, "-q", "-x", "-p", "no:cacheprovider"]
+    return ["python", "-m", "pytest", tests_dir, "-q", "-p", "no:cacheprovider"]
 
 
 # --------------------------------------------------------------------- python version + recipe
@@ -733,6 +736,8 @@ _SYSTEM_DEPS = (
     (re.compile(r"(?i)(?<![\w-])python-ldap(?![\w-])"), ("libldap2-dev", "libsasl2-dev")),
     (re.compile(r"(?i)(?<![\w-])mysqlclient(?![\w-])"), ("default-libmysqlclient-dev", "pkg-config")),
     (re.compile(r"(?i)(?<![\w-])xmlsec(?![\w-])"), ("libxmlsec1-dev", "pkg-config")),
+    # synapse: `error: Failed to build pyicu==2.11` (its setup needs icu-config or pkg-config)
+    (re.compile(r"(?i)(?<![\w-])pyicu(?![\w-])"), ("libicu-dev", "pkg-config")),
     (re.compile(r"(?i)setuptools[-_]rust|maturin"), ("cargo", "rustc")),
     (re.compile(r"(?i)jupyter[-_]packaging|hatch-jupyter-builder|hatch-nodejs-version"), ("nodejs", "npm")),
     # a build that shells out to npm (firefighter-incident: a custom hatch hook runs `npm install`, and
@@ -928,6 +933,19 @@ def _sast_lines(sast_tools: Sequence[str]) -> List[str]:
     return lines
 
 
+def _editable_step(pin: str, target: str, extras: Sequence[str]) -> str:
+    """`<pin> -e <target>[extras]`. An `all` extra is tried and, when it does not resolve, dropped:
+    it pulls every optional integration, which the tests do not need, and one of them can be
+    unsatisfiable at the cutoff (langchain 0.0.328: `langchain[all]` needs an azure-ai-vision
+    release that was yanked, so the whole image failed to build)."""
+    def spec(names: Sequence[str]) -> str:
+        return shlex.quote(target + (f"[{','.join(names)}]" if names else ""))
+    rest = [e for e in extras if e != "all"]
+    if "all" in extras:
+        return f"({pin} -e {spec(extras)} || {pin} -e {spec(rest)})"
+    return f"{pin} -e {spec(extras)}"
+
+
 def _req_step(pin: str, path: str) -> str:
     """Install a requirement file; if it does not resolve as a whole, each requirement alone, so one
     pin that is not on PyPI (label-studio's moto pre-release) cannot fail the image. Option lines
@@ -980,9 +998,7 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
     for req in sorted(n for n in tree if _installable_req(n)):
         steps.append(_req_step(pin, req))
     if _is_package(repo, commit):
-        extras = _extras_at(repo, commit)
-        target = f".[{','.join(extras)}]" if extras else "."
-        steps.append(f"{pin} -e {shlex.quote(target)}")
+        steps.append(_editable_step(pin, ".", _extras_at(repo, commit)))
     groups, group_reqs = _groups_at(repo, commit)
     if subdir:
         # the sub-project that holds the fix tests (monorepo): its lock, requirement files, editable
@@ -994,8 +1010,7 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
         for req in sorted(n for n in sub if _installable_req(n)):
             steps.append(_req_step(pin, subdir + req))
         if _is_package(repo, commit, subdir):
-            extras = _extras_at(repo, commit, subdir)
-            steps.append(f"{pin} -e {shlex.quote(subdir + (f'[{chr(44).join(extras)}]' if extras else ''))}")
+            steps.append(_editable_step(pin, subdir, _extras_at(repo, commit, subdir)))
         sub_groups, sub_reqs = _groups_at(repo, commit, subdir)
         groups += [g for g in sub_groups if g not in groups]
         group_reqs += [r for r in sub_reqs if r not in group_reqs]

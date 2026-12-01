@@ -167,12 +167,15 @@ TEST_INFRA_ROOT_NAMES = ("pytest.py", "sitecustomize.py", "usercustomize.py", "p
 #: COMMANDS_JSON; criteria only read it. Budgets in seconds; the verifier timeout is their sum.
 COMMANDS_JSON = f"{LOGS_VERIFIER}/commands.json"
 FIX_TIMEOUT_S = 600
-SUITE_TIMEOUT_S = 600
+SUITE_TIMEOUT_S = 600                            # per suite run; K18 runs it twice (base tree, graded tree)
+SUITE_RUNS = 2
+SUITE_RECHECK_TIMEOUT_S = 300                    # K18: one more run of the tests that regressed, to rule out a flaky test
 ORACLE_TIMEOUT_S = 120                           # per claim
 ORACLE_TOTAL_S = 300                             # all claims together
 MAX_CLAIMS = 10                                  # claims past this are not run (reported as such)
 VERIFIER_SLACK_S = 300
-VERIFIER_TIMEOUT_S = FIX_TIMEOUT_S + SUITE_TIMEOUT_S + ORACLE_TOTAL_S + VERIFIER_SLACK_S   # task.toml [verifier] timeout_sec
+VERIFIER_TIMEOUT_S = (FIX_TIMEOUT_S + SUITE_RUNS * SUITE_TIMEOUT_S + SUITE_RECHECK_TIMEOUT_S
+                      + ORACLE_TOTAL_S + VERIFIER_SLACK_S)   # task.toml [verifier] timeout_sec
 
 #: K15. First token of a criterion's reasoning; the runner parses nothing else.
 REASON_RC_PREFIX = "rc="                         # a command ran to completion; the score follows rc
