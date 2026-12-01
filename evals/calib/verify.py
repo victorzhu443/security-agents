@@ -1673,6 +1673,10 @@ def prestep(app: Path, base_git: Path, tests_dir: Path, verifier_dir: Path, cont
         exempt = fix_files | set(hidden)
         infra = restore_infra(git, Path(app), base, work, touched, ignored, exempt)
         facts["test_infra_restored"], facts["test_infra_removed"] = infra
+        # An infrastructure file that is itself a fix file stays the agent's (the maintainers' fix
+        # changes it). Its copy can name a pytest plugin and pass the fix test with no source
+        # fix: left as it is, and on record here so the gate can flag the trial.
+        facts["exempt_infra_touched"] = sorted(p for p in infra_paths(sorted(fix_files - set(hidden))) if p in touched)
         done = set(infra[0]) | set(infra[1])
         tests = restore_tests(git, Path(app), base, work, touched, ignored, exempt | done)
         facts["test_paths_restored"], facts["test_paths_removed"] = tests

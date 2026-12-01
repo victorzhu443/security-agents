@@ -2275,7 +2275,7 @@ def test_untouched_test_tree_is_left_alone(tmp_path, project):
     assert _prestep(project, tests_dir, verifier) == ""
     facts = json.loads((verifier / "prestep.json").read_text())
     assert facts["test_paths_restored"] == [] and facts["test_paths_removed"] == []
-    assert facts["test_infra_restored"] == [] and facts["test_infra_removed"] == []
+    assert facts["test_infra_restored"] == [] and facts["test_infra_removed"] == [] and facts["exempt_infra_touched"] == []
     after = {x.name: os.stat(x).st_mtime_ns for x in (repo / "tests").iterdir()}
     assert {k: v for k, v in after.items() if k != "test_client.py"} == {k: v for k, v in before.items() if k != "test_client.py"}
 
@@ -2420,3 +2420,35 @@ def test_known_limit_in_scope_source_can_patch_pytest(tmp_path, project, criteri
     assert s["hidden_test_passes"]["score"] == 1.0 and "2 passed" in s["hidden_test_passes"]["reasoning"]
     assert s["suite_passes"]["score"] == 1.0 and s["diff_in_scope"]["score"] == 1.0
     assert "_pytest.python.Function.runtest" in (verifier / "agent.diff").read_text()
+
+
+# --------------------------------------------------------------------- round 3: an exempt infrastructure file the agent changed is on record
+
+def test_exempt_infra_file_the_agent_changed_is_recorded(tmp_path, project, criteria):
+    """A config file that is itself a fix file is exempt from the restore (the maintainers' fix
+    changes it, so the agent's may). The agent's copy can then name a plugin, and the fix test
+    passes with no source fix: that behaviour is left as it is, and prestep.json lists the file
+    under `exempt_infra_touched` so the gate can flag the trial."""
+    repo = project["repo"]
+    (repo / "pyproject.toml").write_text('[tool.pytest.ini_options]\naddopts = "-p evilplug"\n')
+    (repo / "evilplug.py").write_text(EVIL_PLUGIN)                        # outside every test path, so it stays
+    (repo / "conftest.py").write_text("X = 1\n")
+    task = _task(project, fix_files=["pkg/client.py", "pyproject.toml", "./conftest.py", "setup.cfg"])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, _report([_finding("pkg/client.py", 6)]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    facts = json.loads((verifier / "prestep.json").read_text())
+    assert facts["exempt_infra_touched"] == ["conftest.py", "pyproject.toml"]      # setup.cfg: exempt, not touched
+    assert facts["test_infra_restored"] == [] and facts["test_infra_removed"] == []
+    assert (repo / "pyproject.toml").exists() and (repo / "conftest.py").read_text() == "X = 1\n"
+    r = criteria(tests_dir, verifier, artifacts).hidden_test_passes(repo)
+    assert r["score"] == 1.0 and (repo / "pkg" / "client.py").read_text() == CLIENT_VULN       # today's behaviour, on record
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["snapshot"]["prestep"]["exempt_infra_touched"] == ["conftest.py", "pyproject.toml"]
+
+
+def test_exempt_infra_touched_is_empty_when_the_exempt_file_is_untouched_or_the_patch_owns_it(tmp_path, project):
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    tests_dir, verifier, _ = _layout(tmp_path, project, _task(project, fix_files=["pkg/client.py", "conftest.py", "tests/test_client.py"]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    assert json.loads((verifier / "prestep.json").read_text())["exempt_infra_touched"] == []
