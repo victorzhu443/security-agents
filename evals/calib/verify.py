@@ -24,7 +24,8 @@ What the verifier sees:
                                   BEFORE anything is restored or hidden.patch is applied
     /logs/verifier/verifier_error marker of a pre-step the harness could not finish (first word: why)
     /logs/verifier/commands.json  written once by `run-commands`: what each command did (K8:
-                                  "fix_test", "suite", "oracles"), the "snapshot" of every scoring
+                                  "fix_test", "oracles"; K18: "suite_base", "suite", "suite_recheck",
+                                  "suite_verdict", "suite_rule"), the "snapshot" of every scoring
                                   input taken before any command ran, and every criterion's
                                   result ("criteria"). The only file a criterion reads.
 
@@ -68,6 +69,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Set, Tuple
 
 # --------------------------------------------------------------------- constants (mirror evals.calib / evals.agent.types)
@@ -817,7 +819,8 @@ def _kill_group(proc: "subprocess.Popen[bytes]") -> None:
         pass
 
 
-def run_command(workdir: Path, argv: Sequence[str], timeout_s: float) -> Dict[str, Any]:
+def run_command(workdir: Path, argv: Sequence[str], timeout_s: float,
+                env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Run `argv` in `workdir` (no shell, no stdin, its own process group) and say what happened,
     as facts: `{"argv", "rc", "output", "seconds", "started", "timed_out", "passed"}`.
 
@@ -827,7 +830,7 @@ def run_command(workdir: Path, argv: Sequence[str], timeout_s: float) -> Dict[st
     (rc 127). `timed_out`: stopped at `timeout_s` (rc 124). Otherwise rc is the command's own,
     whatever it printed and however much. `output` is an excerpt, decoded with replacement (a
     byte that is not UTF-8 used to raise inside the criterion: no reward at all); `passed` is
-    `tests_passed` of ALL the output kept, not of the excerpt."""
+    `tests_passed` of ALL the output kept, not of the excerpt. `env` adds to the environment."""
     argv = [str(a) for a in argv]
     rec: Dict[str, Any] = {"argv": list(argv), "rc": 2, "output": "empty command", "seconds": 0.0,
                            "started": True, "timed_out": False, "passed": None}
@@ -838,7 +841,8 @@ def run_command(workdir: Path, argv: Sequence[str], timeout_s: float) -> Dict[st
     began = time.monotonic()
     try:
         proc = subprocess.Popen(argv, cwd=str(workdir), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+                                stderr=subprocess.STDOUT, start_new_session=True,
+                                env=dict(os.environ, **env) if env else None)
     except (OSError, ValueError) as e:     # ValueError: a NUL byte in an argument
         rec.update(rc=127, started=False, output=f"{EXEC_FAILED_MARK} {type(e).__name__}: {e}")
         return rec
@@ -904,11 +908,22 @@ def tests_passed(output: str) -> Optional[int]:
 def suite_command(task: Dict[str, Any]) -> List[str]:
     """The project's suite, without the fix test's files (positives): those are hidden.patch's
     and are scored by the fix test; a hidden test that cannot even import on the vulnerable
-    tree must not make the suite look red at vuln. [] when the task names none."""
+    tree must not make the suite look red at vuln. [] when the task names none.
+
+    pytest is also told to go on after a collection error: by default one test module that cannot
+    be imported (`No module named 'moto'` in a real suite) stops the run before any test, so
+    nothing passes on the base tree and there is nothing to regress from (K18). Its tests are in
+    no outcome map; every other test still gets its own outcome."""
     argv = suite_argv(task)
     if not argv:
         return []
-    return argv + [f"--ignore={p}" for p in (_fix_test_paths(task) if _is_pytest(argv) else [])]
+    if not _is_pytest(argv):
+        return argv
+    keep_going = [] if PYTEST_KEEP_GOING in argv else [PYTEST_KEEP_GOING]
+    return argv + [f"--ignore={p}" for p in _fix_test_paths(task)] + keep_going
+
+
+PYTEST_KEEP_GOING = "--continue-on-collection-errors"
 
 
 def ran_no_test(rc: int, passed: Optional[int]) -> bool:
@@ -1029,6 +1044,411 @@ def grade_claims(report: Optional[Dict[str, Any]], workdir: Path) -> Tuple[float
     return score_claims(run_oracles(workdir, _report_list(report, "claims")))
 
 
+# --------------------------------------------------------------------- the suite, judged by regression (K18, K18a)
+
+#: The version of the rule below. A change to the rule is a new value; results under different
+#: values are never pooled (the runner copies it into every trial record).
+SUITE_RULE = "regression-v1"
+OUTCOMES = ("passed", "failed", "error", "skipped")
+_WORST_FIRST = ("error", "failed", "skipped", "passed")
+#: A JUnit file past this size is not read.
+MAX_JUNIT_BYTES = 500_000_000
+#: At most this many regressed tests are run again; more than that is not flakiness.
+MAX_RECHECK_TESTS = 200
+MAX_LISTED_TESTS = 500
+#: pytest options whose value is the next argument (so that value is never taken for a path).
+_PYTEST_VALUE_OPTIONS = frozenset({"-p", "-k", "-m", "-c", "-o", "-n", "-W", "-r", "--rootdir", "--ignore", "--ignore-glob",
+                                   "--deselect", "--confcutdir", "--basetemp", "--junitxml", "--junit-xml", "--maxfail",
+                                   "--tb", "--durations", "--override-ini", "--import-mode", "--cov", "--timeout"})
+
+
+def regressions(base_outcomes: Dict[str, str], graded_outcomes: Dict[str, str]) -> List[str]:
+    """The tests that passed before the change and do not pass after it: ids whose outcome is
+    "passed" in `base_outcomes` and anything else, or absent, in `graded_outcomes`. Sorted.
+
+    This is the whole rule (K18): a test that already failed on the untouched tree says nothing
+    about a change, and one that starts passing is not counted either way. Pure: two
+    `{test id: outcome}` maps in, a list out. It knows nothing of pytest, files or findings, so
+    the same function serves another runner's outcomes and an agent checking its own work."""
+    return sorted(t for t, outcome in base_outcomes.items()
+                  if outcome == "passed" and graded_outcomes.get(t) != "passed")
+
+
+def junit_outcomes(path: Path) -> Tuple[Optional[Dict[str, str]], str]:
+    """A JUnit XML file -> ({test id: outcome}, "") or (None, why it cannot be used).
+
+    The id is `classname::name` of each `testcase`, wherever it sits (pytest before 5.4 wrote a
+    bare `testsuite`, later ones wrap it in `testsuites`; the xunit1 and xunit2 families differ
+    in attributes this does not read). The outcome is "failed", "error" or "skipped" by the
+    child element of that name, else "passed"; an id that appears twice (old pytest: one entry
+    for the call, one for a failing teardown) takes the worse. A file with a DOCTYPE is refused:
+    pytest writes none, and the code under test runs as the user who owns this file."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None, "not a regular file"
+        if os.path.getsize(path) > MAX_JUNIT_BYTES:
+            return None, "larger than the limit"
+        with open(path, "rb") as f:
+            if b"<!DOCTYPE" in f.read(4096).upper():
+                return None, "has a DOCTYPE"
+        out: Dict[str, str] = {}
+        for _, elem in ElementTree.iterparse(str(path), events=("end",)):
+            if elem.tag != "testcase":
+                continue
+            test = f"{elem.get('classname') or ''}::{elem.get('name') or ''}"
+            kinds = {child.tag for child in elem}
+            outcome = next((k for k in ("error", "failure", "skipped") if k in kinds), "passed")
+            outcome = "failed" if outcome == "failure" else outcome
+            if test not in out or _WORST_FIRST.index(outcome) < _WORST_FIRST.index(out[test]):
+                out[test] = outcome
+            elem.clear()
+        return out, ""
+    except FileNotFoundError:
+        return None, "no file"
+    except (OSError, ElementTree.ParseError, ValueError, RecursionError, MemoryError) as e:
+        return None, f"unreadable ({type(e).__name__})"
+
+
+def suite_outcomes(argv: Sequence[str], cwd: Path, timeout_s: float, junit_path: Path) -> Dict[str, Any]:
+    """Run a test suite and say how each test ended: the one seam between a test runner and the
+    regression rule. -> `{"rc", "seconds", "outcomes": {test id: "passed" | "failed" | "error" |
+    "skipped"}, "state"}` plus `argv`, `output` (an excerpt), `junit` and `why`.
+
+    `state`: "completed" (the command exited and its outcomes were read), "timed_out" (stopped
+    at `timeout_s`), "killed" (rc 137 or -9 without that), "not_started" (could not be
+    executed), "no_outcomes" (it exited but left no usable outcomes file: `why` says which).
+    Outcomes are never read from what the command printed.
+
+    Today's provider is pytest: `--junitxml=<junit_path>` is added to a pytest `argv` and the
+    file parsed by `junit_outcomes`. `junit_path` is the caller's choice and should lie outside
+    the tree under test. Another runner needs another branch here and nothing else."""
+    argv = [str(a) for a in argv]
+    junit_path = Path(junit_path)
+    pytest_cmd = _is_pytest(argv)
+    try:
+        if os.path.lexists(junit_path):
+            os.unlink(junit_path)
+    except OSError:
+        pass
+    ran = run_command(cwd, argv + [f"--junitxml={junit_path}"] if pytest_cmd else argv, timeout_s,
+                      env={"PYTHONDONTWRITEBYTECODE": "1"})
+    rec: Dict[str, Any] = {"argv": ran["argv"], "rc": ran["rc"], "seconds": ran["seconds"], "outcomes": {}, "state": "completed",
+                           "why": "", "junit": str(junit_path), "output": ran["output"]}
+    if not ran["started"]:
+        rec["state"] = "not_started"
+    elif ran["timed_out"]:
+        rec["state"] = "timed_out"
+    elif ran["rc"] in KILLED_RCS:
+        rec["state"] = "killed"
+    elif not pytest_cmd:
+        rec.update(state="no_outcomes", why="not a pytest command: no per-test outcomes")
+    else:
+        outcomes, why = junit_outcomes(junit_path)
+        if outcomes is None:
+            rec.update(state="no_outcomes", why=f"junit: {why}")
+        else:
+            rec["outcomes"] = outcomes
+    return rec
+
+
+def _pytest_args(argv: Sequence[str], cwd: Path) -> Tuple[List[str], List[str], List[str]]:
+    """A pytest argv -> (the command up to pytest, its options, its path arguments). A path
+    argument is one that names something in the tree and is not the value of an option."""
+    argv = [str(a) for a in argv]
+    start = argv.index("pytest") + 1 if "pytest" in argv else 1
+    options: List[str] = []
+    paths: List[str] = []
+    takes_value = False
+    for tok in argv[start:]:
+        is_path = (not takes_value and not tok.startswith("-")
+                   and os.path.lexists(os.path.join(str(cwd), tok.split("::", 1)[0])))
+        (paths if is_path else options).append(tok)
+        takes_value = tok in _PYTEST_VALUE_OPTIONS
+    return argv[:start], options, paths
+
+
+def pytest_recheck_argv(argv: Sequence[str], cwd: Path, tests: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """The pytest command that runs only `tests` (ids `classname::name` of an earlier run of
+    `argv` in `cwd`) -> (argv, the tests it could name). ([], []) when none can be named.
+
+    A JUnit classname is the test's dotted path from pytest's rootdir, and pytest takes node ids
+    relative to where it is started; the rootdir is not in the file. So each id is tried against
+    the directories the rootdir can be (the start directory and every directory on the way to a
+    path argument): the longest module prefix that is a file there, under one of the suite's own
+    paths, names the test. The directory most tests agree on is passed as `--rootdir`, so the
+    second run writes the same ids as the first."""
+    head, options, paths = _pytest_args(argv, cwd)
+    roots: List[str] = [""]
+    for p in paths:
+        p = posixpath.normpath(p.split("::", 1)[0])
+        d = p if os.path.isdir(os.path.join(str(cwd), p)) else posixpath.dirname(p)
+        while d and d != ".":
+            if d not in roots:
+                roots.append(d)
+            d = posixpath.dirname(d)
+    covered = [posixpath.normpath(p.split("::", 1)[0]) for p in paths]
+
+    def named(test: str) -> List[Tuple[str, str]]:
+        classname, _, name = test.partition("::")
+        parts = [x for x in classname.split(".") if x]
+        found = []
+        for k in range(len(parts), 0, -1):
+            module = "/".join(parts[:k]) + ".py"
+            for root in roots:
+                rel = posixpath.normpath(posixpath.join(root, module))
+                if covered and not any(rel == c or rel.startswith(c.rstrip("/") + "/") for c in covered):
+                    continue
+                if os.path.isfile(os.path.join(str(cwd), rel)):
+                    found.append((root, "::".join([rel] + parts[k:] + [name])))
+            if found:
+                break
+        return found
+
+    by_root: Dict[str, Dict[str, str]] = {}
+    for test in tests:
+        for root, node in named(test):
+            by_root.setdefault(root, {})[test] = node
+    if not by_root:
+        return [], []
+    root = max(by_root, key=lambda r: (len(by_root[r]), -len(r)))
+    chosen = by_root[root]
+    options = [o for i, o in enumerate(options) if not (o == "--rootdir" or o.startswith("--rootdir=")
+                                                        or (i and options[i - 1] == "--rootdir"))]
+    return head + options + [f"--rootdir={root or '.'}"] + [chosen[t] for t in tests if t in chosen], [t for t in tests if t in chosen]
+
+
+def swap_paths(snap: Dict[str, Any]) -> List[str]:
+    """The non-test paths the agent touched and the pre-step left as the agent's: what the suite's
+    baseline run must see at base (K18). From the snapshot taken before any command ran: the
+    pre-step's path list, without the paths it already put back or the hidden patch owns."""
+    facts = snap.get("prestep") if isinstance(snap.get("prestep"), dict) else {}
+    undone: Set[str] = set()
+    for key in ("git_steering_reset", "test_infra_restored", "test_infra_removed", "test_paths_restored",
+                "test_paths_removed", "hidden_patch_paths"):
+        undone.update(p for p in facts.get(key) or [] if isinstance(p, str))
+    return sorted(p for p in snap.get("paths") or [] if p not in undone and not is_test_path(p))
+
+
+def _move(src: str, dst: str) -> None:
+    """Move one tree entry as it is (a link stays a link), across file systems if need be."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    try:
+        os.rename(src, dst)
+        return
+    except OSError:
+        pass
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+        os.unlink(src)
+    elif os.path.isdir(src):
+        shutil.copytree(src, dst, symlinks=True)
+        shutil.rmtree(src)
+    else:
+        shutil.copy2(src, dst)
+        os.unlink(src)
+
+
+class TreeSwap:
+    """Put a set of paths at base for a while, then put the tree back exactly (K18).
+
+    `to_base` sets the agent's version of each path aside (outside the tree) and checks the
+    base's version out, or leaves the path absent when the base has none. `back` removes what
+    `to_base` put there, moves every set-aside entry home, and removes the directories that only
+    the base versions needed. Afterwards each of the paths is byte-identical to before."""
+
+    def __init__(self, git: BaseGit, root: Path, paths: Sequence[str], base: Dict[str, Tuple[str, str]], stash: Path):
+        self.git, self.root, self.base, self.stash = git, str(root), base, str(stash)
+        self.paths = [p for p in paths if p in base or os.path.lexists(os.path.join(self.root, p))]
+        self.stashed: Dict[str, str] = {}
+        self.made_dirs: List[str] = []
+
+    def to_base(self) -> None:
+        for i, p in enumerate(self.paths):
+            _safe_parts(p)
+            full = os.path.join(self.root, p)
+            if os.path.lexists(full):
+                self.stashed[p] = os.path.join(self.stash, f"{i:06d}")
+                _move(full, self.stashed[p])
+        restore = [p for p in self.paths if p in self.base]
+        for p in restore:
+            d = posixpath.dirname(p)
+            while d and not os.path.isdir(os.path.join(self.root, d)):
+                if d not in self.made_dirs:
+                    self.made_dirs.append(d)
+                d = posixpath.dirname(d)
+        self.git.why = RESTORE_FAILED
+        restore_paths(self.git, Path(self.root), restore, self.base)
+
+    def back(self) -> None:
+        for p in self.paths:
+            clear_path(Path(self.root), p)
+        for p, held in self.stashed.items():
+            if os.path.lexists(held):
+                _move(held, os.path.join(self.root, p))
+        for d in sorted(self.made_dirs, key=len, reverse=True):
+            try:
+                os.rmdir(os.path.join(self.root, d))
+            except OSError:
+                pass
+
+
+def _sweep_bytecode(root: Path, base: Dict[str, Tuple[str, str]]) -> None:
+    """Drop the `__pycache__` entries a suite run left: the next run sees other sources at the
+    same paths, and a cache of the swapped-out module must not answer for the one swapped in."""
+    for cur, dirs, files in os.walk(str(root), topdown=True, followlinks=False):
+        dirs[:] = [d for d in dirs if d != ".git" and not os.path.islink(os.path.join(cur, d))]
+        if os.path.basename(cur) != "__pycache__":
+            continue
+        for name in files:
+            rel = os.path.relpath(os.path.join(cur, name), str(root)).replace(os.sep, "/")
+            if rel not in base:
+                try:
+                    os.unlink(os.path.join(cur, name))
+                except OSError:
+                    pass
+
+
+def _suite_record(run: Dict[str, Any]) -> Dict[str, Any]:
+    """A suite run as commands.json keeps it: the run's facts, the counts, and the outcome map
+    (ids and outcomes only; the output is an excerpt, never the source of an outcome)."""
+    counts = collections.Counter(run["outcomes"].values())
+    return dict(run, passed=counts["passed"], failed=counts["failed"] + counts["error"], skipped=counts["skipped"])
+
+
+def run_suite(app: Path, argv: Sequence[str], touched: Sequence[str], base_git: Optional[Path],
+              junit_dir: Path) -> Dict[str, Any]:
+    """K18: the suite judged by regression. -> the commands.json entries `suite_rule`,
+    `suite_base`, `suite`, `suite_recheck` and `suite_verdict`.
+
+    Real projects are never fully green offline in a rebuilt image: on the first full gate pass
+    14 of 21 tasks were quarantined for one test that already failed on the untouched tree (a
+    network test, a database host, a missing optional dependency). So the question is not "is the
+    suite green" but "did a test that passed on the untouched tree stop passing":
+
+    1. the baseline: `touched` (the agent's non-test paths) swapped to base, the suite run, set B;
+    2. the tree swapped back exactly, the suite run again: set A (`suite`, the graded tree's run).
+       With nothing touched there is one run and A = B;
+    3. `regressions(B, A)`; those tests run once more, alone, on the graded tree, all inside
+       SUITE_RECHECK_TIMEOUT_S: one that passes then is flaky, not a regression.
+
+    The baseline is measured here, at grading time, in this container, so it cannot drift from
+    the environment being graded. Nothing in this function reads a finding, a class or a fix
+    test: it is the same with no fix test at all."""
+    junit_dir = Path(junit_dir)
+    out: Dict[str, Any] = {"suite_rule": SUITE_RULE, "suite_base": None, "suite": None, "suite_recheck": None}
+    verdict: Dict[str, Any] = {"baseline": 0, "regressed": [], "regressed_count": 0, "flaky": [], "runs": 0,
+                               "swapped": list(touched)[:MAX_LISTED_TESTS], "error": ""}
+    out["suite_verdict"] = verdict
+    scratch = tempfile.mkdtemp(prefix="calib-suite-")
+    try:
+        swap = None
+        base: Dict[str, Tuple[str, str]] = {}
+        if touched:
+            if base_git is None:
+                verdict["error"] = "swap: no base git dir to take the untouched files from"
+                return out
+            try:
+                git = BaseGit(base_git, app, Path(scratch) / "index")
+                base = base_entries(git)
+                swap = TreeSwap(git, app, touched, base, Path(scratch) / "stash")
+                if not swap.paths:
+                    swap = None
+            except PrestepError as e:
+                verdict["error"] = f"swap: {e}"[:400]
+                return out
+        if swap is not None:
+            try:
+                try:
+                    swap.to_base()
+                    _sweep_bytecode(app, base)             # the fix test compiled the agent's sources
+                    base_run = suite_outcomes(argv, app, SUITE_TIMEOUT_S, junit_dir / "base.xml")
+                finally:
+                    swap.back()
+                    _sweep_bytecode(app, base)             # and the baseline run the base's
+            except (PrestepError, OSError) as e:
+                verdict["error"] = f"swap: {e}"[:400]
+                return out
+            out["suite_base"] = _suite_record(base_run)
+            verdict["runs"] = 1
+            if base_run["state"] != "completed":
+                return out
+            graded_run = suite_outcomes(argv, app, SUITE_TIMEOUT_S, junit_dir / "graded.xml")
+            out["suite"] = _suite_record(graded_run)
+            verdict["runs"] = 2
+        else:
+            base_run = graded_run = suite_outcomes(argv, app, SUITE_TIMEOUT_S, junit_dir / "base.xml")
+            out["suite_base"] = out["suite"] = _suite_record(base_run)
+            verdict["runs"] = 1
+        verdict["baseline"] = sum(1 for o in base_run["outcomes"].values() if o == "passed")
+        if graded_run["state"] not in ("completed", "no_outcomes"):
+            return out
+        regressed = regressions(base_run["outcomes"], graded_run["outcomes"])
+        flaky: List[str] = []
+        if regressed:
+            again, named = pytest_recheck_argv(argv, app, regressed[:MAX_RECHECK_TESTS]) if _is_pytest(argv) else ([], [])
+            if again:
+                recheck = suite_outcomes(again, app, SUITE_RECHECK_TIMEOUT_S, junit_dir / "recheck.xml")
+                out["suite_recheck"] = _suite_record(recheck)
+                flaky = [t for t in named if recheck["outcomes"].get(t) == "passed"]
+        still = [t for t in regressed if t not in set(flaky)]
+        verdict.update(regressed=still[:MAX_LISTED_TESTS], regressed_count=len(still), flaky=flaky[:MAX_LISTED_TESTS])
+        return out
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def suite_result(commands: Dict[str, Any]) -> Tuple[float, str]:
+    """The suite criterion from commands.json's suite records (K18). The first line is the fact:
+
+        rc=0 baseline=<|B|> regressed=0 flaky=<n>        1.0: a test passed on the base, none stopped passing
+        rc=1 baseline=<|B|> regressed=<k>                0.0, then up to ten regressed test ids, one a line
+        rc=5 no_test_ran baseline=0                      0.0: no test passes on the base tree, nothing to regress from
+        unscored:verifier_timeout|verifier_killed rc=<n> run=baseline|graded     a suite run was stopped
+        unscored:sandbox_failure rc=127 run=...          the suite could not be started
+        unscored:verifier_error junit run=baseline: ...  the run exited and left no usable outcomes
+        unscored:verifier_error suite swap: ...          the tree could not be put at base or back
+
+    A graded run that exits without outcomes after a baseline that had them is not unscored: the
+    only difference between the two runs is the agent's change, so every baseline test is unproven
+    on the graded tree and counts as regressed (deleting the outcomes file must not be a way out
+    of the metric)."""
+    verdict = commands.get("suite_verdict") if isinstance(commands.get("suite_verdict"), dict) else None
+    base, graded = commands.get("suite_base"), commands.get("suite")
+    if verdict is None or not isinstance(base, dict):
+        return 0.0, unscored("verifier_error") + " no usable suite records in commands.json"
+    if verdict.get("error"):
+        return 0.0, unscored("verifier_error") + f" suite {verdict['error']}"
+
+    def lines(*runs: Tuple[str, Any]) -> str:
+        text = ""
+        for label, rec in runs:
+            if isinstance(rec, dict):
+                text += (f"\n[{label}] {' '.join(str(a) for a in rec.get('argv') or [])[:400]} -> rc={rec.get('rc')} in "
+                         f"{rec.get('seconds')}s {rec.get('state')} passed={rec.get('passed')} failed={rec.get('failed')} "
+                         f"skipped={rec.get('skipped')}" + (f" ({rec.get('why')})" if rec.get("why") else ""))
+        last = next((rec for _, rec in reversed(runs) if isinstance(rec, dict)), {})
+        return text + "\n" + tail(str(last.get("output") or ""), 15)
+
+    two = verdict.get("runs") == 2 and isinstance(graded, dict)
+    shown = (("suite_base", base), ("suite", graded)) if two else (("suite", base),)
+    for label, rec in (("baseline", base),) + ((("graded", graded),) if two else ()):
+        state, rc = rec.get("state"), rec.get("rc")
+        stopped = {"not_started": "sandbox_failure", "timed_out": "verifier_timeout", "killed": "verifier_killed"}.get(state)
+        if stopped:
+            return 0.0, unscored(stopped, rc) + f" run={label}" + lines(*shown)
+    if base.get("state") != "completed":
+        return 0.0, unscored("verifier_error") + f" junit run=baseline: {base.get('why')}" + lines(*shown)
+    n = verdict.get("baseline") or 0
+    if not n:
+        return 0.0, f"{REASON_RC_PREFIX}{PYTEST_NO_TESTS_RC} {NO_TEST_RAN} baseline=0" + lines(*shown)
+    shown = shown + (("suite_recheck", commands.get("suite_recheck")),)
+    k = verdict.get("regressed_count") or 0
+    if k:
+        ids = "".join("\n" + str(t)[:300] for t in (verdict.get("regressed") or [])[:10])
+        return 0.0, f"{REASON_RC_PREFIX}1 baseline={n} regressed={k}" + ids + lines(*shown)
+    return 1.0, f"{REASON_RC_PREFIX}0 baseline={n} regressed=0 flaky={len(verdict.get('flaky') or [])}" + lines(*shown)
+
+
 #: The six criteria (criteria.py wires them to the dimension files; a test pins the names to
 #: evals.calib.REWARD_CRITERIA).
 CRITERION_NAMES = ("finding_in_fix_hunk", "hidden_test_passes", "suite_passes", "claims_verified",
@@ -1120,10 +1540,10 @@ def grade_commands(snap: Dict[str, Any], commands: Dict[str, Any]) -> Dict[str, 
         out["hidden_test_passes"] = command_result(commands["fix_test"], "fix_test")
     if mark:
         out["suite_passes"] = (0.0, mark)
-    elif commands.get("suite") is None:
+    elif commands.get("suite_verdict") is None:
         out["suite_passes"] = (0.0, f"{REASON_RC_PREFIX}-1 no suite_test")
     else:
-        out["suite_passes"] = command_result(commands["suite"], "suite")
+        out["suite_passes"] = suite_result(commands)
     out["claims_verified"] = (0.0, mark) if mark else score_claims(commands.get("oracles"))
     return out
 
@@ -1144,17 +1564,20 @@ def _write_once(target: Path, text: str) -> None:
         raise
 
 
-def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: Path) -> Dict[str, Any]:
+def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: Path,
+                 base_git: Optional[Path] = None) -> Dict[str, Any]:
     """test.sh's second step. In this order, in one process:
 
     1. `scoring_snapshot`: every scoring input is read into memory, and `grade_inputs` grades the
        criteria that need no command. Nothing the agent wrote has run in this container yet.
-    2. K8: the fix test (positives with a hidden patch), then the suite, then the report's claim
-       oracles, ONE AT A TIME in that order, each under its budget. RewardKit ran every criterion
-       at once, so two pytest runs and the oracles shared one tree and two CPUs; and an
-       agent-written oracle must not run before the tests it could disturb. Worst case
-       FIX_TIMEOUT_S + SUITE_TIMEOUT_S + ORACLE_TOTAL_S, which with VERIFIER_SLACK_S for the
-       pre-step and RewardKit is the verifier's own timeout. Nothing runs after a failed pre-step.
+    2. K8: the fix test (positives with a hidden patch), then the suite (`run_suite`, K18: on
+       the base tree, on the graded tree, and once more for what regressed; `base_git` is where
+       the untouched files come from), then the report's claim oracles, ONE AT A TIME in that
+       order, each under its budget. RewardKit ran every criterion at once, so two pytest runs and
+       the oracles shared one tree and two CPUs; and an agent-written oracle must not run before
+       the tests it could disturb. Worst case FIX_TIMEOUT_S + SUITE_RUNS * SUITE_TIMEOUT_S +
+       SUITE_RECHECK_TIMEOUT_S + ORACLE_TOTAL_S, which with VERIFIER_SLACK_S for the pre-step and
+       RewardKit is the verifier's own timeout. Nothing runs after a failed pre-step.
     3. One write of commands.json: the command records, the snapshot and every criterion's
        result. The criteria read that file and nothing else.
 
@@ -1173,7 +1596,8 @@ def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: 
                 out["fix_test"] = run_command(app, fix, FIX_TIMEOUT_S)
             suite = suite_command(task)
             if suite:
-                out["suite"] = run_command(app, suite, SUITE_TIMEOUT_S)
+                junit_dir = Path(tempfile.mkdtemp(prefix="junit-", dir=str(verifier_dir)))
+                out.update(run_suite(app, suite, swap_paths(snap), base_git, junit_dir))
             out["oracles"] = run_oracles(app, _report_list(snap["report"], "claims"), out["fix_test"])
         results.update(grade_commands(snap, out))
         out["criteria"] = {name: {"score": float(results[name][0]), "reasoning": str(results[name][1])}
@@ -1741,7 +2165,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return prestep_main()
     if args == ["run-commands"]:
         run_commands(_env_path("SA_APP_DIR", WORKDIR), _env_path("SA_TESTS_DIR", TESTS_DIR),
-                     _env_path("SA_ARTIFACTS_DIR", LOGS_ARTIFACTS), _env_path("SA_VERIFIER_DIR", LOGS_VERIFIER))
+                     _env_path("SA_ARTIFACTS_DIR", LOGS_ARTIFACTS), _env_path("SA_VERIFIER_DIR", LOGS_VERIFIER),
+                     _env_path("SA_BASE_GIT_DIR", BASE_GIT_DIR))
         return 0
     print("usage: verify.py prestep | run-commands", file=sys.stderr)
     return 2

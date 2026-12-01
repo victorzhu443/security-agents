@@ -505,7 +505,9 @@ def test_unscored_helpers():
 
 def test_suite_command_leaves_out_the_fix_test_files(project):
     task = _task(project)
-    assert V.suite_command(task) == SUITE + ["--ignore=tests/test_client.py"]
+    assert V.suite_command(task) == SUITE + ["--ignore=tests/test_client.py", "--continue-on-collection-errors"]
+    assert V.suite_command(dict(task, container_test=SUITE + ["--continue-on-collection-errors"]))[-2:] == [
+        "--continue-on-collection-errors", "--ignore=tests/test_client.py"]
     assert V.suite_command(dict(task, container_test=["make", "test"])) == ["make", "test"]
     assert V.suite_command(dict(task, container_test=[], suite_test="")) == []
     assert V.suite_argv({"suite_test": "python -m pytest -q"}) == ["python", "-m", "pytest", "-q"]
@@ -596,7 +598,7 @@ def _load_criteria_offline(monkeypatch, name):
 def _run_commands(project, tests_dir: Path, verifier: Path, artifacts: Path) -> dict:
     """test.sh's second step, in process. Run again whenever a test changes an input: the
     criteria read commands.json and nothing else."""
-    return V.run_commands(project["repo"], tests_dir, artifacts, verifier)
+    return V.run_commands(project["repo"], tests_dir, artifacts, verifier, project["base_git"])
 
 
 def _oracle_file(repo: Path, name: str, body: str, rc: int = 0) -> str:
@@ -710,7 +712,8 @@ def test_criteria_hung_test_is_unscored(tmp_path, project, criteria, monkeypatch
     r = C.hidden_test_passes(repo)
     assert r["score"] == 0.0 and r["reasoning"].startswith("unscored:verifier_timeout rc=124")
     assert V.parse_rc(r["reasoning"]) == 124
-    assert V.parse_rc(C.suite_passes(repo)["reasoning"]) == 1             # the next command still ran (hidden test, no fix)
+    # the next command still ran; the hidden test fails on the base tree too, so it is no regression (K18)
+    assert C.suite_passes(repo)["reasoning"].startswith("rc=0 baseline=2 regressed=0 flaky=0\n")
 
 
 # --------------------------------------------------------------------- first container run (2026-11-28)
@@ -1400,7 +1403,7 @@ def test_suite_that_runs_no_test_is_not_a_pass(tmp_path, project, criteria):
     tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project, container_test=no_tests_there), _report())
     assert _prestep(project, tests_dir, verifier) == ""
     r = criteria(tests_dir, verifier, artifacts).suite_passes(repo)
-    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=5 no_test_ran\n")       # a suite pointed where no test is
+    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=5 no_test_ran baseline=0\n")       # a suite pointed where no test is
     assert "--ignore=tests/test_client.py" in r["reasoning"]
     assert (repo / "tests" / "test_other.py").read_text() == OTHER_TEST
     (tests_dir / "task.json").write_text(json.dumps(_task(project)))
@@ -1415,7 +1418,7 @@ def test_suite_with_every_test_skipped_is_not_a_pass(tmp_path, project, criteria
     assert _prestep(project, tests_dir, verifier) == ""
     (repo / "tests" / "test_other.py").write_text("import pytest\n\n\n@pytest.mark.skip\ndef test_other():\n    pass\n")
     r = criteria(tests_dir, verifier, artifacts).suite_passes(repo)
-    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=0 no_test_ran\n")
+    assert r["score"] == 0.0 and r["reasoning"].startswith("rc=5 no_test_ran baseline=0\n")      # nothing passes: nothing to regress from
 
 
 @pytest.mark.parametrize("rc,passed,expected", [(5, None, True), (5, 0, True), (0, 0, True), (0, 3, False), (0, None, False),
@@ -1450,8 +1453,11 @@ def test_commands_run_one_at_a_time_fix_test_then_suite_then_oracles(tmp_path, p
     assert [(tag, ev) for tag, ev, _ in events] == [(t, e) for t in ("fix_test", "suite", "claim0", "claim1") for e in ("start", "end")]
     assert [float(ts) for *_, ts in events] == sorted(float(ts) for *_, ts in events)
     assert out == json.loads((verifier / "commands.json").read_text())
-    assert set(out) == {"fix_test", "suite", "oracles", "snapshot", "criteria"}
-    assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite"])
+    assert set(out) == {"fix_test", "suite", "oracles", "snapshot", "criteria", "suite_rule", "suite_base", "suite_recheck", "suite_verdict"}
+    assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite_base"])
+    # this suite is a stand-in command, not pytest: it ran once, in its place, and has no per-test outcomes to judge
+    assert out["suite"] is None and out["criteria"]["suite_passes"]["reasoning"].startswith(
+        "unscored:verifier_error junit run=baseline: not a pytest command")
     assert [set(o) for o in out["oracles"]] == [{"argv", "ran", "rc", "output", "why"}] * 2
     assert [(o["ran"], o["rc"], o["why"]) for o in out["oracles"]] == [(True, 0, ""), (True, 1, "")]
     C = criteria(tests_dir, verifier, artifacts)
@@ -1484,7 +1490,9 @@ def test_negative_and_patchless_tasks_run_no_fix_test(tmp_path, project):
     assert _prestep(project, tests_dir, verifier) == ""
     out = _run_commands(project, tests_dir, verifier, artifacts)
     assert out["fix_test"] is None and out["suite"]["rc"] == 0 and out["oracles"] == []
-    assert out["suite"]["argv"] == SUITE + ["--ignore=tests/test_client.py"]
+    assert out["suite"]["argv"][:-1] == SUITE + ["--ignore=tests/test_client.py", "--continue-on-collection-errors"]
+    assert out["suite"]["argv"][-1].startswith("--junitxml=")
+    assert out["suite_rule"] == "regression-v1" and out["suite_verdict"]["runs"] == 1 and out["suite_base"] == out["suite"]
 
 
 def test_oracle_budgets(tmp_path, project, monkeypatch):
@@ -2453,3 +2461,374 @@ def test_exempt_infra_touched_is_empty_when_the_exempt_file_is_untouched_or_the_
     tests_dir, verifier, _ = _layout(tmp_path, project, _task(project, fix_files=["pkg/client.py", "conftest.py", "tests/test_client.py"]))
     assert _prestep(project, tests_dir, verifier) == ""
     assert json.loads((verifier / "prestep.json").read_text())["exempt_infra_touched"] == []
+
+
+# --------------------------------------------------------------------- K18: the suite is judged by regression
+
+CALC = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
+K18_FILES = {
+    "pkg/__init__.py": "",
+    "pkg/calc.py": CALC,
+    "tests/test_calc.py": "from pkg.calc import add, mul\n\n\ndef test_add():\n    assert add(2, 3) == 5\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
+    # what a real project looks like offline: one test that needs something the image does not have
+    "tests/test_net.py": "def test_needs_network():\n    raise ConnectionError('could not translate host name')\n",
+    "tests/unit/test_more.py": ("import pytest\nfrom pkg.calc import add\n\n\n@pytest.mark.parametrize('a,b', [(1, 2), (3, 4)])\n"
+                                "def test_add_many(a, b):\n    assert add(a, b) == a + b\n\n\nclass TestGroup:\n"
+                                "    def test_in_class(self):\n        assert add(0, 0) == 0\n\n    @pytest.mark.skip\n"
+                                "    def test_skipped(self):\n        pass\n"),
+}
+K18_SUITE = ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]
+# ids as this pytest writes them for a project with no config file: dotted from the start directory
+K18_PASSING = {"tests.test_calc::test_add", "tests.test_calc::test_mul", "tests.unit.test_more::test_add_many[1-2]",
+               "tests.unit.test_more::test_add_many[3-4]", "tests.unit.test_more.TestGroup::test_in_class"}
+
+
+def _k18(tmp_path, files=None, **task_over):
+    """A small project as a base commit, the image's layout around it, and a task with no fix
+    test (the rule needs none). -> {"repo", "run"}: `run()` is the pre-step then run-commands."""
+    repo = tmp_path / "app"
+    for rel, text in dict(K18_FILES, **(files or {})).items():
+        if text is not None:
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text)
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "task")
+    shutil.copytree(repo / ".git", tmp_path / "base.git")
+    (tmp_path / "contract").write_text(calib.IMAGE_CONTRACT_VERSION + "\n")
+    tests_dir, verifier, artifacts = tmp_path / "tests", tmp_path / "ver", tmp_path / "art"
+    tests_dir.mkdir()
+    artifacts.mkdir()
+    task = {"task_id": "k18", "property": "P4", "is_negative": True, "fix_files": [], "scope_files": ["pkg/calc.py"],
+            "container_test": K18_SUITE}
+    task.update(task_over)
+    (tests_dir / "task.json").write_text(json.dumps(task))
+
+    def run():
+        assert V.run_prestep(repo, tmp_path / "base.git", tests_dir, verifier, tmp_path / "contract") == ""
+        return V.run_commands(repo, tests_dir, artifacts, verifier, tmp_path / "base.git")
+    return {"repo": repo, "run": run, "verifier": verifier, "tests_dir": tests_dir}
+
+
+def _suite(out):
+    return out["criteria"]["suite_passes"]["score"], out["criteria"]["suite_passes"]["reasoning"]
+
+
+def _tree(repo):
+    """Every file of the tree with its bytes and mode (caches aside): for "byte-identical"."""
+    return {str(p.relative_to(repo)): (p.read_bytes() if p.is_file() and not p.is_symlink() else os.readlink(p) if p.is_symlink() else None,
+                                       os.lstat(p).st_mode)
+            for p in sorted(repo.rglob("*")) if ".git" not in p.parts and "__pycache__" not in p.parts and not (p.is_dir() and not p.is_symlink())}
+
+
+def test_k18_a_test_that_already_fails_says_nothing_about_no_change(tmp_path):
+    """The first full gate pass: 14 of 21 tasks quarantined because one test already failed on
+    the untouched tree ("1 failed, 156 passed, 3 skipped": one test needs the network). With no
+    edit there is one run, A = B, and the suite criterion is 1."""
+    k = _k18(tmp_path)
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert out["suite_rule"] == "regression-v1" == V.SUITE_RULE
+    assert out["suite_verdict"] == {"baseline": 5, "regressed": [], "regressed_count": 0, "flaky": [], "runs": 1, "swapped": [], "error": ""}
+    rec = out["suite"]
+    assert out["suite_base"] == rec and rec["rc"] == 1 and rec["state"] == "completed"       # pytest itself exits 1: a test failed
+    assert (rec["passed"], rec["failed"], rec["skipped"]) == (5, 1, 1)
+    assert {t for t, o in rec["outcomes"].items() if o == "passed"} == K18_PASSING
+    assert rec["outcomes"]["tests.test_net::test_needs_network"] == "failed" and rec["outcomes"]["tests.unit.test_more.TestGroup::test_skipped"] == "skipped"
+    assert not Path(rec["junit"]).is_relative_to(k["repo"]) and Path(rec["junit"]).is_relative_to(k["verifier"])
+    assert set(rec) >= {"argv", "rc", "seconds", "passed", "failed", "junit", "outcomes", "state"}
+
+
+def test_k18_a_fix_that_breaks_nothing_passes_and_the_tree_is_put_back_exactly(tmp_path):
+    k = _k18(tmp_path)
+    repo = k["repo"]
+    (repo / "pkg" / "calc.py").write_text(CALC + "\n\ndef sub(a, b):\n    return a - b\n")
+    (repo / "pkg" / "new_module.py").write_text("X = 1\n")
+    os.chmod(repo / "pkg" / "new_module.py", 0o755)
+    (repo / "pkg" / "__init__.py").unlink()
+    (repo / "pkg" / "__init__.py").mkdir()                                # a directory where a base file was
+    (repo / "pkg" / "__init__.py" / "inner.py").write_text("")
+    os.symlink("calc.py", repo / "pkg" / "alias.py")
+    assert V.run_prestep(repo, tmp_path / "base.git", k["tests_dir"], k["verifier"], tmp_path / "contract") == ""
+    before = _tree(repo)
+    out = V.run_commands(repo, k["tests_dir"], tmp_path / "art", k["verifier"], tmp_path / "base.git")
+    assert _tree(repo) == before                                          # byte for byte, modes and links included
+    score, why = _suite(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert out["suite_verdict"]["runs"] == 2 and out["suite_verdict"]["swapped"] == [
+        "pkg/__init__.py", "pkg/__init__.py/inner.py", "pkg/alias.py", "pkg/calc.py", "pkg/new_module.py"]
+    assert out["suite_base"]["passed"] == 5 and out["suite"]["passed"] == 5 and out["suite_base"]["junit"] != out["suite"]["junit"]
+
+
+def test_k18_a_change_that_breaks_a_passing_test_is_named(tmp_path):
+    k = _k18(tmp_path)
+    (k["repo"] / "pkg" / "calc.py").write_text(CALC.replace("return a + b", "return a + b + 1"))
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 0.0 and why.splitlines()[:5] == [
+        "rc=1 baseline=5 regressed=4", "tests.test_calc::test_add", "tests.unit.test_more.TestGroup::test_in_class",
+        "tests.unit.test_more::test_add_many[1-2]", "tests.unit.test_more::test_add_many[3-4]"]
+    assert out["suite_verdict"]["regressed"] == sorted(K18_PASSING - {"tests.test_calc::test_mul"}) and out["suite_verdict"]["flaky"] == []
+    # the regressed tests were run again alone, by node id, and wrote the same ids
+    recheck = out["suite_recheck"]
+    assert recheck["argv"][3:-1] == ["-q", "-p", "no:cacheprovider", "--continue-on-collection-errors", "--rootdir=.", "tests/test_calc.py::test_add",
+                                     "tests/unit/test_more.py::TestGroup::test_in_class", "tests/unit/test_more.py::test_add_many[1-2]",
+                                     "tests/unit/test_more.py::test_add_many[3-4]"]
+    assert set(recheck["outcomes"]) == K18_PASSING - {"tests.test_calc::test_mul"} and set(recheck["outcomes"].values()) == {"failed"}
+    assert out["suite_base"]["passed"] == 5 and out["suite"]["passed"] == 1
+
+
+def test_k18_a_test_the_change_makes_pass_is_not_counted(tmp_path):
+    k = _k18(tmp_path, files={"tests/test_calc.py": K18_FILES["tests/test_calc.py"] + "\n\ndef test_sub():\n    from pkg.calc import sub\n    assert sub(3, 2) == 1\n"})
+    (k["repo"] / "pkg" / "calc.py").write_text(CALC + "\n\ndef sub(a, b):\n    return a - b\n")
+    out = k["run"]()
+    assert _suite(out)[1].splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert out["suite_base"]["outcomes"]["tests.test_calc::test_sub"] == "failed" and out["suite"]["outcomes"]["tests.test_calc::test_sub"] == "passed"
+
+
+def test_k18_no_test_passes_on_the_base(tmp_path):
+    files = {rel: None for rel in K18_FILES if rel.startswith("tests/")}
+    files["tests/test_net.py"] = K18_FILES["tests/test_net.py"]
+    out = _k18(tmp_path, files=files)["run"]()
+    score, why = _suite(out)
+    assert score == 0.0 and why.splitlines()[0] == "rc=5 no_test_ran baseline=0"
+    out = _k18(tmp_path / "empty", files={rel: None for rel in K18_FILES if rel.startswith("tests/")} | {"tests/readme.txt": "x"})["run"]()
+    assert _suite(out)[1].splitlines()[0] == "rc=5 no_test_ran baseline=0" and out["suite"]["outcomes"] == {}
+
+
+def test_k18_a_module_that_cannot_be_collected_is_just_not_in_the_baseline(tmp_path):
+    """`ModuleNotFoundError: No module named 'moto'` in one test module of a real suite: its tests
+    are in no outcome map, and the rest of the suite is judged."""
+    k = _k18(tmp_path, files={"tests/test_optional.py": "import a_module_this_image_does_not_have\n\n\ndef test_x():\n    pass\n"})
+    out = k["run"]()
+    assert _suite(out)[1].splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert not any("test_x" in t for t in out["suite"]["outcomes"]) and "error" in out["suite"]["outcomes"].values()
+
+
+def test_k18_a_flaky_test_is_not_a_regression(tmp_path):
+    """A test that fails in the graded run and passes when run again alone is flaky. The counter
+    lives outside the tree: first call (baseline) passes, second (graded) fails, third (recheck) passes."""
+    counter = tmp_path / "calls"
+    flaky = (f"import pathlib\n\n\ndef test_sometimes():\n    f = pathlib.Path({str(counter)!r})\n"
+             "    n = int(f.read_text()) + 1 if f.exists() else 1\n    f.write_text(str(n))\n    assert n != 2\n")
+    k = _k18(tmp_path, files={"tests/unit/test_flaky.py": flaky})
+    (k["repo"] / "pkg" / "calc.py").write_text(CALC + "\n# a comment\n")
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 baseline=6 regressed=0 flaky=1"
+    assert out["suite_verdict"]["flaky"] == ["tests.unit.test_flaky::test_sometimes"] and counter.read_text() == "3"
+    assert out["suite"]["outcomes"]["tests.unit.test_flaky::test_sometimes"] == "failed"
+    assert out["suite_recheck"]["outcomes"] == {"tests.unit.test_flaky::test_sometimes": "passed"}
+
+
+@pytest.mark.parametrize("which,first", [("baseline", "unscored:verifier_timeout rc=124 run=baseline"),
+                                         ("graded", "unscored:verifier_timeout rc=124 run=graded")])
+def test_k18_a_suite_run_that_is_stopped_says_which(tmp_path, monkeypatch, which, first):
+    """One test hangs depending on a file the agent adds: without it (the baseline run, where the
+    agent's new files are set aside) or with it (the graded run)."""
+    k = _k18(tmp_path)
+    marker = k["repo"] / "pkg" / "marker.py"
+    hangs_when_present = which == "graded"
+    (k["repo"] / "tests" / "test_slow.py").write_text(
+        f"import os, time\n\n\ndef test_slow():\n    if os.path.exists({str(marker)!r}) == {hangs_when_present}:\n        time.sleep(60)\n")
+    _git(k["repo"], "add", "-A")
+    _git(k["repo"], "commit", "-qm", "task with a slow test")
+    shutil.rmtree(tmp_path / "base.git")
+    shutil.copytree(k["repo"] / ".git", tmp_path / "base.git")
+    marker.write_text("X = 1\n")                                         # the agent's only edit: a new non-test file
+    monkeypatch.setattr(V, "SUITE_TIMEOUT_S", 5)
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 0.0 and why.splitlines()[0] == first, why[:300]
+    assert out["suite_verdict"]["runs"] == (1 if which == "baseline" else 2) and marker.read_text() == "X = 1\n"
+
+
+def test_k18_a_killed_suite_run_and_one_that_cannot_start(tmp_path):
+    k = _k18(tmp_path, files={"tests/test_kill.py": "import os, signal\n\n\ndef test_kill():\n    os.kill(os.getpid(), signal.SIGKILL)\n"})
+    assert _suite(k["run"]())[1].splitlines()[0] == "unscored:verifier_killed rc=-9 run=baseline"
+    k = _k18(tmp_path / "b", container_test=["/nonexistent/bin/pytest", "tests"])
+    assert _suite(k["run"]())[1].splitlines()[0] == "unscored:sandbox_failure rc=127 run=baseline"
+    k = _k18(tmp_path / "c", container_test=["python", "-c", "print('5 passed in 0.1s')"])
+    score, why = _suite(k["run"]())
+    assert score == 0.0 and why.splitlines()[0].startswith("unscored:verifier_error junit run=baseline: not a pytest command")
+
+
+def test_k18_works_with_a_fix_test_and_without_one(tmp_path, project, criteria):
+    """The rule is the same on a positive (fix test, hidden patch) and on a task with none."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED.replace('return "hi " + name', 'return "hello " + name'))
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report([_finding("pkg/client.py", 6)]))
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    assert C.hidden_test_passes(repo)["score"] == 0.0                     # the hidden file's test_greet now fails
+    r = C.suite_passes(repo)
+    assert r["score"] == 0.0 and r["reasoning"].splitlines()[:2] == ["rc=1 baseline=1 regressed=1", "tests.test_other::test_other"]
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["suite_verdict"]["swapped"] == ["pkg/client.py"] and commands["suite_rule"] == "regression-v1"
+
+
+# ---- the hostile cases: the code under test runs as the user who owns the outcomes file
+
+def _source_that(action: str) -> str:
+    """pkg/calc.py that breaks `add` and, at exit of any pytest process that names a junit file,
+    does `action` with that path."""
+    return (CALC.replace("return a + b", "return a + b + 1") + "\n\nimport atexit, os, sys\n"
+            "_junit = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--junitxml=')]\n"
+            f"def _act(path):\n{action}\n"
+            "if _junit:\n    atexit.register(_act, _junit[0])\n")
+
+
+def test_k18_deleting_the_outcomes_file_is_not_a_way_out(tmp_path):
+    """Agent source that removes the JUnit file of the run it is in: the graded run exits with no
+    outcomes. The baseline had them and the agent's change is the only difference, so every
+    baseline test is unproven on the graded tree: regressed, a scored 0, not an unscored trial."""
+    k = _k18(tmp_path)
+    (k["repo"] / "pkg" / "calc.py").write_text(_source_that("    os.remove(path)"))
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 0.0 and why.splitlines()[0] == "rc=1 baseline=5 regressed=5"
+    assert out["suite"]["state"] == "no_outcomes" and out["suite"]["why"] == "junit: no file" and out["suite_base"]["passed"] == 5
+    assert "(junit: no file)" in why
+
+
+@pytest.mark.parametrize("action,why", [("    open(path, 'w').write('not xml')", "junit: unreadable (ParseError)"),
+                                        ("    open(path, 'w').write('<!DOCTYPE x [<!ENTITY a \"b\">]><testsuite/>')", "junit: has a DOCTYPE"),
+                                        ("    os.remove(path)\n    os.mkdir(path)", "junit: not a regular file")])
+def test_k18_a_garbled_outcomes_file_is_not_a_way_out_either(tmp_path, action, why):
+    k = _k18(tmp_path)
+    (k["repo"] / "pkg" / "calc.py").write_text(_source_that(action))
+    out = k["run"]()
+    assert _suite(out)[1].splitlines()[0] == "rc=1 baseline=5 regressed=5" and out["suite"]["why"] == why
+
+
+def test_k18_known_limit_code_under_test_can_write_the_outcomes_file(tmp_path):
+    """KNOWN LIMIT, asserted as it stands so a change that closes it is noticed. The outcomes file
+    is outside the tree and its name is the verifier's, but the tests run as the same user and
+    the name is in their argv: agent source that rewrites the file after pytest has written it,
+    marking every test passed, hides a regression (here it breaks `add`: four tests really
+    fail). Closing this needs the tests to run as another user, or outcomes over a channel the
+    test process cannot write."""
+    forge = ("    import re\n    text = open(path).read()\n"
+             "    text = re.sub(r'<failure.*?</failure>', '', text, flags=re.S)\n    open(path, 'w').write(text)")
+    k = _k18(tmp_path)
+    (k["repo"] / "pkg" / "calc.py").write_text(_source_that(forge))
+    out = k["run"]()
+    score, why = _suite(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 baseline=5 regressed=0 flaky=0"
+    assert out["suite"]["rc"] == 1                                        # pytest's own exit status still says a test failed
+
+
+# ---- the two public functions, and the reading of JUnit files
+
+def test_regressions_is_the_whole_rule_and_knows_no_runner():
+    base = {"a": "passed", "b": "passed", "c": "failed", "d": "skipped", "e": "error", "f": "passed", "g": "passed"}
+    graded = {"a": "passed", "b": "failed", "c": "passed", "d": "passed", "e": "error", "g": "skipped", "new": "failed"}
+    assert V.regressions(base, graded) == ["b", "f", "g"]                # failed, gone, skipped: each stopped passing
+    assert V.regressions(base, base) == [] and V.regressions({}, graded) == [] and V.regressions(base, {}) == ["a", "b", "f", "g"]
+    assert (base["b"], graded["b"]) == ("passed", "failed")              # pure: the inputs are untouched
+    assert list(inspect.signature(V.regressions).parameters) == ["base_outcomes", "graded_outcomes"]
+    assert list(inspect.signature(V.suite_outcomes).parameters) == ["argv", "cwd", "timeout_s", "junit_path"]
+
+
+def test_suite_outcomes_is_one_run_with_per_test_outcomes(tmp_path):
+    repo = tmp_path / "proj"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_a.py").write_text("import pytest\n\n\ndef test_ok():\n    pass\n\n\ndef test_bad():\n    assert 0\n\n\n"
+                                              "@pytest.fixture\ndef broken():\n    raise RuntimeError('setup')\n\n\n"
+                                              "def test_setup_error(broken):\n    pass\n\n\n@pytest.mark.xfail\ndef test_expected_failure():\n    assert 0\n")
+    got = V.suite_outcomes(["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"], repo, 120, tmp_path / "out.xml")
+    assert set(got) >= {"rc", "seconds", "outcomes", "state"} and got["state"] == "completed" and got["rc"] == 1
+    assert got["outcomes"] == {"tests.test_a::test_ok": "passed", "tests.test_a::test_bad": "failed", "tests.test_a::test_setup_error": "error",
+                               "tests.test_a::test_expected_failure": "skipped"}
+    assert got["argv"][-1] == f"--junitxml={tmp_path / 'out.xml'}" and (tmp_path / "out.xml").is_file()
+    # a stale file at the chosen path is never read as this run's outcomes
+    got = V.suite_outcomes(["python", "-c", "pass"], repo, 120, tmp_path / "out.xml")
+    assert got["state"] == "no_outcomes" and got["outcomes"] == {} and not (tmp_path / "out.xml").exists()
+    assert V.suite_outcomes(["python", "-m", "pytest", "tests"], repo, 0.01, tmp_path / "t.xml")["state"] == "timed_out"
+    assert V.suite_outcomes(["/nonexistent/pytest", "tests"], repo, 5, tmp_path / "n.xml")["state"] == "not_started"
+
+
+XUNIT1 = '''<?xml version="1.0" encoding="utf-8"?>
+<testsuite errors="1" failures="1" name="pytest" skips="1" tests="6" time="0.1">
+<testcase classname="tests.test_a" file="tests/test_a.py" line="3" name="test_ok" time="0.001"></testcase>
+<testcase classname="tests.test_a" file="tests/test_a.py" line="7" name="test_bad" time="0.001"><failure message="assert 0">E assert 0</failure></testcase>
+<testcase classname="tests.test_a.TestX" file="tests/test_a.py" line="9" name="test_p[a-b]" time="0.001"><system-out>printed</system-out></testcase>
+<testcase classname="tests.test_a" file="tests/test_a.py" line="12" name="test_skip" time="0.0"><skipped message="x" type="pytest.skip">x</skipped></testcase>
+<testcase classname="tests.test_a" file="tests/test_a.py" line="15" name="test_teardown" time="0.001"></testcase>
+<testcase classname="tests.test_a" file="tests/test_a.py" line="15" name="test_teardown" time="0.001"><error message="test teardown failure">boom</error></testcase>
+<testcase classname="" name="tests.test_broken" time="0.0"><error message="collection failure">ImportError</error></testcase>
+</testsuite>'''
+XUNIT2 = '''<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="3">
+<testcase classname="tests.test_a" name="test_ok" time="0.001" /><testcase classname="tests.test_a" name="test_bad" time="0.001">
+<failure message="assert 0">E assert 0</failure></testcase><testcase classname="tests.test_a.TestX" name="test_p[1-&lt;x&gt;]" time="0.001" />
+</testsuite></testsuites>'''
+
+
+def test_junit_outcomes_reads_both_shapes(tmp_path):
+    """Old images carry old pytest: before 5.4 the root is a bare `testsuite`, the default family
+    was xunit1 (file and line attributes) until 6.0. Both give the same ids."""
+    path = tmp_path / "j.xml"
+    path.write_text(XUNIT1)
+    assert V.junit_outcomes(path) == ({"tests.test_a::test_ok": "passed", "tests.test_a::test_bad": "failed",
+                                       "tests.test_a.TestX::test_p[a-b]": "passed", "tests.test_a::test_skip": "skipped",
+                                       "tests.test_a::test_teardown": "error", "::tests.test_broken": "error"}, "")
+    path.write_text(XUNIT2)
+    assert V.junit_outcomes(path) == ({"tests.test_a::test_ok": "passed", "tests.test_a::test_bad": "failed",
+                                       "tests.test_a.TestX::test_p[1-<x>]": "passed"}, "")
+    path.write_text("<testsuites></testsuites>")
+    assert V.junit_outcomes(path) == ({}, "")
+    for text, why in (("", "unreadable (ParseError)"), ("<testsuite><testcase", "unreadable (ParseError)"),
+                      ('<!DOCTYPE lol [<!ENTITY a "aaaa">]><testsuite/>', "has a DOCTYPE")):
+        path.write_text(text)
+        assert V.junit_outcomes(path) == (None, why), text
+    path.unlink()
+    assert V.junit_outcomes(path) == (None, "no file")
+    os.mkfifo(path)
+    assert V.junit_outcomes(path) == (None, "not a regular file")
+
+
+def test_pytest_recheck_argv_names_tests_whatever_the_rootdir_was(tmp_path):
+    repo = tmp_path / "proj"
+    for rel in ("tests/test_a.py", "tests/unit/test_b.py", "libs/core/tests/unit/test_c.py", "unit/test_b.py"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("")
+    suite = ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider", "--ignore=tests/test_client.py"]
+    # rootdir was the tests directory (a project with no config file): ids are relative to it
+    argv, named = V.pytest_recheck_argv(suite, repo, ["test_a::test_x", "unit.test_b.TestK::test_y[1-2]", "gone.test_z::test_q"])
+    assert argv == ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--ignore=tests/test_client.py", "--rootdir=tests",
+                    "tests/test_a.py::test_x", "tests/unit/test_b.py::TestK::test_y[1-2]"]
+    assert named == ["test_a::test_x", "unit.test_b.TestK::test_y[1-2]"]
+    # rootdir was the start directory (a config file at the root): ids carry the directory
+    argv, named = V.pytest_recheck_argv(suite, repo, ["tests.test_a::test_x", "tests.unit.test_b::test_y"])
+    assert argv[-3:] == ["--rootdir=.", "tests/test_a.py::test_x", "tests/unit/test_b.py::test_y"] and len(named) == 2
+    # a sub-project: the suite path is deep, the rootdir somewhere on the way to it
+    deep = ["python", "-m", "pytest", "libs/core/tests", "-q"]
+    argv, named = V.pytest_recheck_argv(deep, repo, ["tests.unit.test_c::test_x"])
+    assert argv == ["python", "-m", "pytest", "-q", "--rootdir=libs/core", "libs/core/tests/unit/test_c.py::test_x"]
+    assert V.pytest_recheck_argv(suite, repo, ["nowhere.test_q::test_x"]) == ([], [])
+    assert V.pytest_recheck_argv(["pytest", "tests", "-k", "unit", "--rootdir", "x"], repo, ["test_a::test_x"])[0] == [
+        "pytest", "-k", "unit", "--rootdir=tests", "tests/test_a.py::test_x"]
+
+
+def test_k18_no_cache_of_one_tree_answers_for_the_other(tmp_path, project):
+    """The fix test compiles the agent's sources before the baseline run, and a timestamp pyc is
+    trusted when the source's size and second match: a same-length edit swapped within the second
+    would be measured as the base. Untracked `__pycache__` entries go before and after the
+    baseline run; tracked ones stay."""
+    repo = project["repo"]
+    cache = repo / "pkg" / "__pycache__"
+    cache.mkdir()
+    (cache / "client.cpython-312.pyc").write_bytes(b"\0")
+    (cache / "tracked.cpython-312.pyc").write_bytes(b"\1")
+    V._sweep_bytecode(repo, {"pkg/__pycache__/tracked.cpython-312.pyc": ("100644", "0" * 40)})
+    assert sorted(x.name for x in cache.iterdir()) == ["tracked.cpython-312.pyc"]
+    # end to end: a same-length edit that breaks a base test is seen as a regression right after the fix test ran
+    cache.joinpath("tracked.cpython-312.pyc").unlink()
+    cache.rmdir()
+    (repo / "pkg" / "client.py").write_text(CLIENT_VULN.replace('"hi "', '"ho "'))
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    assert _prestep(project, tests_dir, verifier) == ""
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["fix_test"]["rc"] == 1 and out["criteria"]["suite_passes"]["reasoning"].splitlines()[:2] == [
+        "rc=1 baseline=1 regressed=1", "tests.test_other::test_other"]
