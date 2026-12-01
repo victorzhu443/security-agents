@@ -1276,7 +1276,12 @@ EVIDENCE_FILE = "evidence.jsonl"
 #: The build cache is cleared only above this size. Cleared before every batch, no two builds
 #: shared a layer or a download; never cleared, it reached 20 GB of the 40 GB VM disk and later
 #: builds failed.
-BUILD_CACHE_LIMIT_GB = 10.0
+BUILD_CACHE_LIMIT_GB = 6.0
+
+#: What a build says when the VM disk is full. Four large images building at once, on top of
+#: 11 GB of cache, filled a 40 GB disk and one build died with this (gradio, 2026-11-30). A full
+#: disk says nothing about the image: the cache is cleared and that build is tried once more, alone.
+NO_SPACE = "no space left on device"
 
 
 def task_key(task_dir: Path) -> str:
@@ -1538,6 +1543,18 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
                         build_failed[tid] = err
                     if log:
                         log(f"image {tid}: {'built' if ok else 'BUILD FAILED'} ({secs}s)")
+            out_of_disk = [t for t in chunk if NO_SPACE in build_failed.get(t, "").lower()]
+            if out_of_disk:
+                runner(PRUNE_BUILD_CACHE, check=False, capture_output=True)
+                for tid in out_of_disk:                   # one at a time: the parallel pass is what filled the disk
+                    _, ok, err, secs = build(tid)
+                    images[tid] = {"tag": tags[tid], "ok": ok, "seconds": images[tid]["seconds"] + secs, "retried": "no_space"}
+                    if ok:
+                        build_failed.pop(tid)
+                    else:
+                        build_failed[tid] = err
+                    if log:
+                        log(f"image {tid}: {'built' if ok else 'BUILD FAILED'} on retry after clearing the cache ({secs}s)")
             built = [t for t in chunk if t not in build_failed]
         batch_recs: Dict[str, Dict[str, Dict]] = {"nop": {}, "oracle": {}}
         for pb, leg, job, leg_ids in plan:

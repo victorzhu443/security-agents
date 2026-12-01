@@ -2083,3 +2083,33 @@ def test_preflight_counts_only_what_an_editable_install_installs():
     seen = R._editable_installs(py)
     assert "django>=4" in seen and "pytest-mock" in seen and "pytest-django" not in seen
     assert R._editable_installs("not [ toml") == "not [ toml"
+
+
+def test_a_build_that_ran_out_of_disk_is_retried_once_after_clearing_the_cache(tmp_path: Path):
+    """Real canary: gradio's build died with "no space left on device" while four large images
+    built at once on a 40 GB disk, and the task was reported `image_build_failed`. A full disk is
+    not a verdict on the image."""
+    import subprocess as sp
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    inner, calls = _harbor027(_good)
+    failed = {"P4-t1": 0, "P4-t2": 0}
+
+    def fake(argv, **kw):
+        if argv[:2] == ["docker", "build"]:
+            tid = Path(argv[-1]).parent.name
+            if tid in failed:
+                failed[tid] += 1
+                if tid == "P4-t2" or failed[tid] == 1:    # t1: full disk once; t2: full disk every time
+                    calls.append(list(argv))
+                    return sp.CompletedProcess(argv, 1, "", "#17 ERROR: failed to extract layer sha256:d1af: write /var/lib/x: no space left on device")
+        return inner(argv, **kw)
+
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake, prebuilt=True)
+    doc = json.loads((Path(res["run_dir"]) / "validity.json").read_text())
+    by = {r["task_id"]: r for r in doc["results"]}
+    assert by["P4-t1"]["valid"] and doc["images"]["P4-t1"]["retried"] == "no_space"       # the retry built it
+    assert by["P4-t2"]["reason"] == "image_build_failed" and failed == {"P4-t1": 2, "P4-t2": 2}   # once more, not forever
+    builds = [i for i, c in enumerate(calls) if c[:2] == ["docker", "build"]]
+    prunes = [i for i, c in enumerate(calls) if c == R.PRUNE_BUILD_CACHE]
+    assert any(builds[0] < p < builds[-1] for p in prunes)                # the cache is cleared before the retry
+    assert ("nop", ["P4-neg-n0", "P4-t0", "P4-t1"]) in _named(calls)       # t1 is gated, t2 is not
