@@ -1535,7 +1535,25 @@ def run_fix_test(app: Path, argv: Sequence[str], junit_path: Path) -> Dict[str, 
             "outcomes": ran["outcomes"], "state": ran["state"], "why": ran["why"], "junit": ran["junit"]}
 
 
-def fix_result(rec: Any, fix_list: Optional[Dict[str, Any]]) -> Tuple[float, str, Dict[str, Any]]:
+def recheck_listed(app: Path, argv: Sequence[str], tests: Sequence[str], budget_s: float,
+                   junit_path: Path) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """K20a: the listed tests that did not pass, run once more, alone, by node id, all of them
+    inside `budget_s` (what the fix test left of FIX_TIMEOUT_S, so the verifier's total does not
+    grow). -> (that run's record, or None when there was nothing to run or no time; the tests
+    that passed then). A flaky test in either list would fail a correct fix by chance; the suite
+    rule rechecks what regressed (K18) and this is the same policy, with the same cap. A test
+    the recheck cannot name, or that the budget does not reach, stays not passed."""
+    if not tests or budget_s <= 0 or not _is_pytest(argv):
+        return None, []
+    again, named = pytest_recheck_argv(argv, app, list(tests)[:MAX_RECHECK_TESTS])
+    if not again:
+        return None, []
+    run = suite_outcomes(again, app, budget_s, junit_path)
+    return _suite_record(run), [t for t in named if run["outcomes"].get(t) == "passed"]
+
+
+def fix_result(rec: Any, fix_list: Optional[Dict[str, Any]],
+               flaky: Sequence[str] = ()) -> Tuple[float, str, Dict[str, Any]]:
     """The fix criterion from the fix-test record. -> (score, reasoning, verdict for commands.json).
 
     Without a list (`fix_list` None): the whole command, as before K20 (`command_result`).
@@ -1545,9 +1563,10 @@ def fix_result(rec: Any, fix_list: Optional[Dict[str, Any]]) -> Tuple[float, str
     command's exit status no longer decides: on the re-gate of 2026-12-01 the reference fix
     "failed" its own test because a neighbour fetched a file from the network (2 failed, 100
     passed), because a second file's 77 tests need a database in both legs, and because two
-    tests assert the system's media-type table. The first line:
+    tests assert the system's media-type table. `flaky`: listed tests that did not pass in the
+    run and passed when run again alone (`recheck_listed`); they count as passed. The first line:
 
-        rc=0 f2p=<n>/<n> p2p=<m>/<m>
+        rc=0 f2p=<n>/<n> p2p=<m>/<m>          ` flaky=<k>` is appended to either line when k > 0
         rc=1 f2p=<k>/<n> p2p=<j>/<m>          then up to ten ids that did not pass, one a line
         unscored:verifier_error stale fail_to_pass list      then which: no key from the runner, or another key
         unscored:verifier_error fail_to_pass list: <why>
@@ -1575,11 +1594,14 @@ def fix_result(rec: Any, fix_list: Optional[Dict[str, Any]]) -> Tuple[float, str
     if rc in KILLED_RCS:
         return 0.0, unscored("verifier_killed", rc) + body, verdict
     f2p, p2p = fix_list["fail_to_pass"], fix_list["pass_to_pass"]
-    missed = [t for t in f2p + p2p if outcomes.get(t) != "passed"]
-    k = sum(1 for t in f2p if outcomes.get(t) == "passed")
-    j = sum(1 for t in p2p if outcomes.get(t) == "passed")
-    verdict.update(f2p=len(f2p), f2p_passed=k, p2p=len(p2p), p2p_passed=j, not_passed=missed[:MAX_LISTED_TESTS])
-    first = f"{REASON_RC_PREFIX}{1 if missed else 0} f2p={k}/{len(f2p)} p2p={j}/{len(p2p)}"
+    again = {t for t in flaky if outcomes.get(t) != "passed"}
+    passed = {t for t in f2p + p2p if outcomes.get(t) == "passed" or t in again}
+    missed = [t for t in f2p + p2p if t not in passed]
+    k, j = sum(1 for t in f2p if t in passed), sum(1 for t in p2p if t in passed)
+    verdict.update(f2p=len(f2p), f2p_passed=k, p2p=len(p2p), p2p_passed=j, not_passed=missed[:MAX_LISTED_TESTS],
+                   flaky=sorted(again)[:MAX_LISTED_TESTS])
+    first = (f"{REASON_RC_PREFIX}{1 if missed else 0} f2p={k}/{len(f2p)} p2p={j}/{len(p2p)}"
+             + (f" flaky={len(again)}" if again else ""))
     ids = "".join("\n" + t[:300] for t in missed[:10])
     note = ""
     if missed and outcomes and not any(t in outcomes for t in f2p + p2p):
@@ -1677,7 +1699,8 @@ def grade_commands(snap: Dict[str, Any], commands: Dict[str, Any]) -> Dict[str, 
     elif commands.get("fix_test") is None:
         out["hidden_test_passes"] = (0.0, f"{REASON_RC_PREFIX}-1 no fix_test")
     else:
-        out["hidden_test_passes"] = fix_result(commands["fix_test"], snap.get("fix_list"))[:2]
+        flaky = (commands.get("fix_verdict") or {}).get("flaky") or []
+        out["hidden_test_passes"] = fix_result(commands["fix_test"], snap.get("fix_list"), flaky)[:2]
     if mark:
         out["suite_passes"] = (0.0, mark)
     elif commands.get("suite_verdict") is None:
@@ -1725,7 +1748,8 @@ def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: 
     and can rewrite commands.json before RewardKit reads it (or kill this process: no file, an
     unscored trial). Closing that needs the commands to run as another user."""
     out: Dict[str, Any] = {"fix_test": None, "suite": None, "oracles": [], "snapshot": None, "criteria": {},
-                           "fix_rule": FIX_RULE_COMMAND, "fix_list_key_checked": None, "fix_verdict": None}
+                           "fix_rule": FIX_RULE_COMMAND, "fix_list_key_checked": None, "fix_verdict": None,
+                           "fix_recheck": None}
     try:
         snap = scoring_snapshot(tests_dir, artifacts_dir, verifier_dir, task_key)
         out["snapshot"] = snap
@@ -1735,10 +1759,18 @@ def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: 
             fix = fix_test_argv(task)
             junit_dir = Path(tempfile.mkdtemp(prefix="junit-", dir=str(verifier_dir)))
             if fix and not is_negative(task) and snap["has_hidden_patch"]:
-                out["fix_test"] = run_fix_test(app, fix, junit_dir / "fix.xml")
+                ran = out["fix_test"] = run_fix_test(app, fix, junit_dir / "fix.xml")
+                # K20a: listed tests that did not pass get one more run, alone. Not when the run left
+                # no outcome at all (code under test that deletes the result file must still score
+                # 0), and never on the gate's legs, which carry no list.
+                listed, flaky = snap["fix_list"], []
+                if listed and not listed["error"] and ran["state"] == "completed" and ran["outcomes"]:
+                    missed = [t for t in listed["fail_to_pass"] + listed["pass_to_pass"] if ran["outcomes"].get(t) != "passed"]
+                    out["fix_recheck"], flaky = recheck_listed(app, fix, missed, FIX_TIMEOUT_S - ran["seconds"],
+                                                               junit_dir / "fix_recheck.xml")
                 # K20: which reading decides the fix criterion. A list that is present is the rule
                 # in force even when it turns out stale or unusable: there is no falling back.
-                verdict = fix_result(out["fix_test"], snap["fix_list"])[2]
+                verdict = fix_result(ran, listed, flaky)[2]
                 out.update(fix_rule=verdict["rule"], fix_list_key_checked=verdict.get("key_checked"), fix_verdict=verdict)
             suite = suite_command(task)
             if suite:
