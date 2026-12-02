@@ -1177,8 +1177,13 @@ source broken at import on a leg and in an answer). 15 gave the same score, firs
   the predictions held: compliance-trestle valid and recall-only (f2p 100), lemur valid (f2p 4,
   p2p 12), the media-type task valid (f2p 12, p2p 23), unstructured valid and recall-only
   (f2p 148), the control and the tasks valid before still valid.
-- **Open, on record.** (1) A flaky test in either list fails a correct fix by chance; the
-  suite rule has a recheck and this rule gets the same (round 6). (2) A fix command of several
+- **Recheck (round 6, then narrowed by the governor).** A pass-to-pass test that does not pass
+  in the graded run is run once more, alone; one that passes then counts and is named flaky.
+  Fail-to-pass tests are not rechecked: they are the tests of the bug and pass in the run itself
+  or not at all. Rechecking them let code that behaves only when pytest is started on a single
+  test score a fix, and would also have hidden a mismatch of test ids as "flaky".
+- **Open, on record.** (1) A flaky fail-to-pass test fails a correct fix by chance, and a test
+  that failed on the no-change leg by chance enters the list; the gate runs each leg once. (2) A fix command of several
   files stops at the first file that cannot be collected, on both legs; then no test of the
   other files runs and the task stays out. `--continue-on-collection-errors` would help but
   turns exit 2 into exit 1, which K16's trigger reads; K16 would need a per-test trigger.

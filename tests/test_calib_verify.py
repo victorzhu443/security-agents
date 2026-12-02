@@ -3294,21 +3294,22 @@ def test_k20_ids_are_the_same_in_the_gates_runs_and_the_graded_run(tmp_path):
     and the project's config files. All three are the same: one function runs the fix test for
     every leg (`run_fix_test`), from the tree's root, and the pre-step puts every pytest config
     file back to base first. An answer that drops in a config file to move the rootdir changes
-    nothing; and if ids ever did differ, the recheck is their second chance, and where it cannot
-    name them no listed test passes (0, said in the reasoning)."""
+    nothing; and if ids ever did differ, no listed test passes (0, said in the reasoning): a
+    fail-to-pass test gets no second chance under another name."""
     k = _K20(tmp_path)
     lists, nop, ref = k.gate_lists()
     moved = k.leg({"pkg/guard.py": GUARD_FIXED, "tests/pytest.ini": "[pytest]\n", "pytest.ini": "[pytest]\nrootdir = tests\n",
                    "tests/tox.ini": "[pytest]\n"}, lists=lists)
     assert _fix(moved)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1"
     assert set(moved["fix_test"]["outcomes"]) == set(ref["fix_test"]["outcomes"]) == set(nop["fix_test"]["outcomes"])
-    # ids measured under another rootdir (here: from tests/): none is in the run's outcomes. The
-    # recheck (K20a) names each by node id and passes that rootdir, so they run and are found:
-    # counted, and visible as `flaky=3`, every fail-to-pass test at once.
+    # ids measured under another rootdir (here: from tests/): none is in the run's outcomes, and
+    # the fail-to-pass tests are not rechecked (K20a), so the mismatch shows as a 0 with its reason
+    # and is not papered over as "flaky"
     other = dict(lists, fail_to_pass=[t.replace("tests.", "", 1) for t in lists["fail_to_pass"]], pass_to_pass=[])
     out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=other)
-    assert _fix(out)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=0/0 flaky=3"
-    assert "--rootdir=tests" in out["fix_recheck"]["argv"]
+    score, why = _fix(out)
+    assert score == 0.0 and why.splitlines()[0] == "rc=1 f2p=0/3 p2p=0/0" and "none of the listed ids is in this run's outcomes" in why
+    assert out["fix_recheck"] is None
     # ids no run of this command can produce: no listed test passes, and the reasoning says why
     nowhere = dict(lists, fail_to_pass=["elsewhere." + t for t in lists["fail_to_pass"]], pass_to_pass=[])
     out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=nowhere)
@@ -3499,8 +3500,8 @@ def test_k20a_a_test_that_truly_fails_still_fails_alone(tmp_path):
     out = _flaky_leg(k, None, lists)                                      # no fix, and the flaky test fails once
     score, why = _fix(out)
     assert score == 0.0 and why.splitlines()[:4] == ["rc=1 f2p=0/3 p2p=2/2 flaky=1"] + K20_F2P
-    assert set(out["fix_recheck"]["outcomes"]) == set(K20_F2P) | {"tests.test_guard::test_sometimes"}
-    assert [out["fix_recheck"]["outcomes"][t] for t in K20_F2P] == ["failed"] * 3
+    assert set(out["fix_recheck"]["outcomes"]) == {"tests.test_guard::test_sometimes"}     # only the pass-to-pass test is rerun
+    assert [out["fix_test"]["outcomes"][t] for t in K20_F2P] == ["failed"] * 3
     assert out["fix_verdict"]["flaky"] == ["tests.test_guard::test_sometimes"] and out["fix_verdict"]["not_passed"] == K20_F2P
 
 
@@ -3525,17 +3526,17 @@ def test_k20a_no_recheck_without_outcomes_without_a_list_or_without_time(tmp_pat
     assert _fix(out)[1].splitlines()[0] == "unscored:verifier_timeout rc=124" and out["fix_recheck"] is None
 
 
-def test_k20a_known_limit_code_that_behaves_only_when_a_single_test_runs(tmp_path, k20_lists):
-    """KNOWN LIMIT, asserted as it stands so a change that closes it is noticed (the suite's
-    recheck, K18, has the same exposure). The recheck names tests by node id, and the code under
-    test can see that: vulnerable code that does the right thing only when pytest was started on
-    single tests fails every fail-to-pass test in the run and passes each one alone, so it scores
-    fix 1. What shows it: `flaky=3`, every fail-to-pass test "flaky" at once; the runner can
-    flag an answer whose fail-to-pass tests passed only on the recheck."""
+def test_k20a_code_that_behaves_only_when_a_single_test_runs_gets_no_second_chance(tmp_path, k20_lists):
+    """The recheck names tests by node id, and the code under test can see that. Vulnerable code
+    that does the right thing only when pytest was started on single tests fails every
+    fail-to-pass test in the run and would pass each one alone. With a recheck of every listed
+    test it scored fix 1 (`rc=0 f2p=3/3 p2p=1/1 flaky=3`). The fail-to-pass tests are the tests of
+    the bug: they pass in the run itself or not at all; only pass-to-pass tests are rechecked."""
     two_faced = (GUARD_FIXED.replace("return normalise(host) not in BLOCKED",
                                      "return normalise(host) not in BLOCKED if _ALONE else True")
                  + "\n\nimport sys\n_ALONE = any('::' in a for a in sys.argv)\n")
     out = _K20(tmp_path).leg({"pkg/guard.py": two_faced}, lists=k20_lists)
     score, why = _fix(out)
-    assert score == 1.0 and why.splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1 flaky=3"
-    assert out["fix_verdict"]["flaky"] == K20_F2P and [out["fix_test"]["outcomes"][t] for t in K20_F2P] == ["failed"] * 3
+    assert score == 0.0 and why.splitlines()[0] == "rc=1 f2p=0/3 p2p=1/1"
+    assert out["fix_verdict"]["flaky"] == [] and out["fix_recheck"] is None
+    assert [out["fix_test"]["outcomes"][t] for t in K20_F2P] == ["failed"] * 3

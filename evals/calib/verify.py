@@ -1760,12 +1760,16 @@ def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: 
             junit_dir = Path(tempfile.mkdtemp(prefix="junit-", dir=str(verifier_dir)))
             if fix and not is_negative(task) and snap["has_hidden_patch"]:
                 ran = out["fix_test"] = run_fix_test(app, fix, junit_dir / "fix.xml")
-                # K20a: listed tests that did not pass get one more run, alone. Not when the run left
-                # no outcome at all (code under test that deletes the result file must still score
-                # 0), and never on the gate's legs, which carry no list.
+                # K20a: pass-to-pass tests that did not pass get one more run, alone: a test that
+                # passed before the fix and after it and fails now may be flaky. The fail-to-pass
+                # tests get no second chance: they are the tests of the bug and must pass in the run
+                # itself. (Rechecking them let code that behaves only when pytest is started on a
+                # single test score a fix: it fails every one in the run and passes each alone.)
+                # Not when the run left no outcome at all (code under test that deletes the result
+                # file must still score 0), and never on the gate's legs, which carry no list.
                 listed, flaky = snap["fix_list"], []
                 if listed and not listed["error"] and ran["state"] == "completed" and ran["outcomes"]:
-                    missed = [t for t in listed["fail_to_pass"] + listed["pass_to_pass"] if ran["outcomes"].get(t) != "passed"]
+                    missed = [t for t in listed["pass_to_pass"] if ran["outcomes"].get(t) != "passed"]
                     out["fix_recheck"], flaky = recheck_listed(app, fix, missed, FIX_TIMEOUT_S - ran["seconds"],
                                                                junit_dir / "fix_recheck.xml")
                 # K20: which reading decides the fix criterion. A list that is present is the rule
