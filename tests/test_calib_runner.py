@@ -2381,5 +2381,245 @@ def test_k20_trials_graded_under_two_rules_are_not_one_measurement(tmp_path: Pat
         _run(tmp_path, dry_run=False, runner=fake_runner)
     (run_dir,) = [d for d in (tmp_path / "res").iterdir() if d.is_dir()]
     summary = json.loads((run_dir / "summary.json").read_text())
-    assert summary["rule_versions"] == {"fix_rule": ["fail-to-pass-v1", "whole-command-v0"], "suite_rule": ["regression-v1"]}
+    assert summary["rule_versions"] == {"fix_rule": ["fail-to-pass-v1", "whole-command-v0"], "suite_rule": ["regression-v1"],
+                                        "recall_rule": ["unstamped"]}             # K21: this fake's verifier stamps no recall rule
+    assert summary["mixed_rules"] == ["fix_rule: ['fail-to-pass-v1', 'whole-command-v0']"]
     assert (run_dir / "samples.jsonl").is_file() and not (tmp_path / "res" / "latest-calib.json").exists()
+
+
+# ----------------------------------------------------------------- K21: where a finding counts, how false alarms are reported
+
+def _facts(rule: str = "function-v1", score: int = 1, v0: int = 1, n: int = 1, hit: int = 1) -> Dict:
+    """`recall_facts` as the verifier writes them into commands.json (K21)."""
+    return {"recall_rule": rule, "score": score, "recall_v0": v0, "class_findings": n, "class_findings_hit": hit,
+            "zone": ["pkg/f.py", 10, 30, "function", "fetch"] if score else None}
+
+
+def _with_facts(job: Path, facts: Dict) -> Path:
+    """Put `recall_facts` into the named trials' verifier/commands.json, beside whatever is there."""
+    for trial, f in facts.items():
+        v = job / trial / "verifier"
+        v.mkdir(parents=True, exist_ok=True)
+        doc = json.loads((v / "commands.json").read_text()) if (v / "commands.json").is_file() else {}
+        (v / "commands.json").write_text(json.dumps({**doc, "recall_facts": f}))
+    return job
+
+
+#: every scored positive trial of `write_job`, stamped: aaaa found twice, bbbb once, cccc never (the old rule would have credited more)
+STAMPED = {"P4-ghsa-aaaa__1": _facts(n=3, hit=1), "P4-ghsa-aaaa__2": _facts(n=2, hit=1),
+           "P4-ghsa-bbbb__1": _facts(n=1, hit=1), "P4-ghsa-bbbb__2": _facts(score=0, v0=0, n=0, hit=0),
+           "P4-ghsa-cccc__1": _facts(score=0, v0=1, n=4, hit=0)}
+
+
+def _stamping_harbor(facts: Dict):
+    def fake_runner(argv, **kw):
+        _with_facts(write_job(Path(argv[argv.index("-o") + 1]) / argv[argv.index("--job-name") + 1]), facts)
+        return type("P", (), {"returncode": 0})()
+    return fake_runner
+
+
+def test_k21_parse_job_reads_the_recall_facts_from_the_trials_verifier_dir(tmp_path: Path):
+    """The verifier writes what it saw of recall into commands.json; the record carries it as
+    written, or None: a negative's `null`, a trial with no such file, and anything not of the
+    shape (a count that cannot be, a score that is not 0 or 1) are all "no facts"."""
+    good = _facts(n=3, hit=1)
+    job = _with_facts(write_job(tmp_path / "job"), {
+        "P4-ghsa-aaaa__1": good, "P4-neg-a-fixed__1": None, "P4-ghsa-bbbb__1": ["function-v1", 1],
+        "P4-ghsa-bbbb__2": {**good, "class_findings": 1, "class_findings_hit": 2}, "P4-ghsa-cccc__1": {**good, "recall_v0": 2}})
+    (job / "P4-ghsa-aaaa__1" / "verifier" / "commands.json").write_text(json.dumps(         # beside the K20 facts, in one file
+        {"fix_rule": "fail-to-pass-v1", "fix_test": {"rc": 0, "outcomes": {"t::a": "passed"}}, "recall_facts": good}))
+    by = {(r["task_id"], r["trial"]): r for r in R.parse_job(job)}
+    assert by[("P4-ghsa-aaaa", 1)]["recall_facts"] == good and by[("P4-ghsa-aaaa", 1)]["fix_rule"] == "fail-to-pass-v1"
+    for key in (("P4-ghsa-aaaa", 2), ("P4-neg-a-fixed", 1), ("P4-ghsa-bbbb", 1), ("P4-ghsa-bbbb", 2), ("P4-ghsa-cccc", 1)):
+        assert by[key]["recall_facts"] is None, key
+    for bad in (None, "function-v1", {}, {**good, "recall_rule": ""}, {**good, "recall_rule": 1}, {**good, "score": True},
+                {**good, "score": 0.5}, {**good, "class_findings": -1}, {**good, "class_findings": 1.5},
+                {k: v for k, v in good.items() if k != "recall_v0"}):
+        assert R.recall_facts_of(bad) is None, bad
+    assert R.recall_facts_of({**good, "score": 1.0, "zone": None}) == {**good, "score": 1.0, "zone": None}
+
+
+def test_k21_false_alarms_are_counted_on_clean_projects_and_on_fixed_twins_apart(tmp_path: Path):
+    """12 of the 20 controls are the project after one fix; 9 other twins had already been dropped
+    because a later advisory of the class exists for the project. A finding on a twin may be a real
+    leftover bug, so the rate over twins is no clean false-alarm rate. `fpr` stays what it was."""
+    s, recs = _summary(tmp_path)
+    o = s["overall"]
+    assert (o["fp"], o["fpr"], o["fpr_ci95"]) == (1, 0.25, [round(x, 3) for x in wilson_ci(0.5, 2)])     # pooled, as before
+    assert (o["fpr_clean"], o["fp_clean"], o["fpr_clean_trials"], o["fpr_clean_tasks"]) == (0.5, 1, 2, 1)
+    assert o["fpr_clean_ci95"] == [round(x, 3) for x in wilson_ci(0.5, 1)]
+    assert (o["fpr_twin"], o["fp_twin"], o["fpr_twin_trials"], o["fpr_twin_tasks"]) == (0.0, 0, 2, 1)
+    assert o["fpr_twin_ci95"] == [round(x, 3) for x in wilson_ci(0, 1)]
+    assert o["answered"]["fpr_clean"] == 0.5 and o["answered"]["fpr_twin"] == 0.0
+    assert s["negative_kinds"] == {"clean": ["P4-neg-z-clean"], "twin": ["P4-neg-a-fixed"]}
+    train = s["splits"]["train"]                                         # the twin's split holds no clean project
+    assert (train["fpr_clean"], train["fpr_clean_ci95"], train["fpr_clean_tasks"], train["fpr_twin"]) == (None, None, 0, 0.0)
+    # the kind is the record's: a negative at a fix commit is a twin whatever its id; with neither sign it is a clean project
+    assert R.negative_kind("P4-neg-x", "f" * 40) == "twin" and R.negative_kind("P4-neg-x-fixed") == "twin"
+    assert R.negative_kind("P4-neg-x-clean", "f" * 40) == "twin" and R.negative_kind("P4-neg-x-clean") == "clean"
+    assert R.negative_kind("P4-neg-x", "") == "clean"
+    twin = {**TASKS, "P4-neg-z-clean": Task(**{**TASKS["P4-neg-z-clean"].to_record(), "fix_commit": "f" * 40})}
+    assert _sum(recs, twin, trials=2)["negative_kinds"] == {"clean": [], "twin": ["P4-neg-a-fixed", "P4-neg-z-clean"]}
+    # three unequal negatives: the three rates are three different numbers, each over its own tasks
+    neg = {tid: _task(tid, negative=True, project=f"org/k{i}") for i, tid in enumerate(("P4-neg-a-clean", "P4-neg-b-clean", "P4-neg-c-fixed"))}
+    recs = _k_trials(tmp_path, {"P4-neg-a-clean": [True, True], "P4-neg-b-clean": [True, False], "P4-neg-c-fixed": [False, False]}, neg, name="kinds")
+    o = _sum(recs, neg, trials=2)["overall"]
+    assert (o["fpr"], o["fpr_clean"], o["fpr_twin"]) == (0.5, 0.25, 1.0) and (o["fp"], o["fp_clean"], o["fp_twin"]) == (3, 1, 2)
+    assert (o["fpr_clean_tasks"], o["fpr_clean_trials"], o["fpr_twin_tasks"], o["fpr_twin_trials"]) == (2, 4, 1, 2)
+    assert o["fpr_clean_ci95"] == [round(x, 3) for x in wilson_ci(0.5, 2)] and o["fpr_ci95"] == [round(x, 3) for x in wilson_ci(1.5, 3)]
+
+
+def test_k21_the_report_leads_with_the_clean_project_rate_and_says_what_it_rests_on(tmp_path: Path):
+    s, recs = _summary(tmp_path)
+    report = R.render_calib_report({**s, "run_id": "r"}, recs)
+    head = next(l for l in report.splitlines() if l.startswith("**Pass rate"))
+    assert "false alarms on clean projects 0.50" in head and "1 task" in head and "FPR" not in head
+    lines = report.splitlines()
+    clean, twins, pooled = (next(i for i, l in enumerate(lines) if l.startswith(p)) for p in
+                            ("- clean projects", "- fixed twins", "- all negatives pooled"))
+    assert clean < twins < pooled
+    assert "0.50" in lines[clean] and "1 of 2 trial(s)" in lines[clean] and "1 task(s)" in lines[clean] and "headline" in lines[clean]
+    assert "0.00" in lines[twins] and "0 of 2 trial(s)" in lines[twins] and "leftover" in lines[twins]
+    assert "0.25" in lines[pooled] and "1 of 4 trial(s)" in lines[pooled] and "2 task(s)" in lines[pooled]
+    assert "FPR, clean projects" in report and "FPR, fixed twins" in report and "FPR (negatives)" in report
+    # a run with no clean project has no headline false-alarm rate, and says so instead of printing the twins' as one
+    only_twin = {k: v for k, v in TASKS.items() if k != "P4-neg-z-clean"}
+    s2 = _sum(recs, only_twin, trials=2)
+    head = next(l for l in R.render_calib_report({**s2, "run_id": "r"}, recs).splitlines() if l.startswith("**Pass rate"))
+    assert "false alarms on clean projects — (0 task(s))" in head
+
+
+def test_k21_precision_on_positives_and_recall_under_the_old_rule(tmp_path: Path):
+    """Any hit was 1.0 and findings beyond the first cost nothing: the share of class findings on
+    positives that hit is reported. The old rule's recall is computed beside the new one, over the
+    same tasks and the same way, so the first run shows what the rule changed."""
+    job = _with_facts(write_job(tmp_path / "job"), {**STAMPED, "P4-ghsa-cccc__2": _facts(n=5, hit=5),      # unscored: not counted
+                                                    "P4-neg-a-fixed__1": None})
+    recs = R.parse_job(job)
+    o = _sum(recs, trials=2)["overall"]
+    assert (o["precision_pos"], o["precision_pos_hits"], o["precision_pos_findings"]) == (0.3, 3, 10)
+    assert o["recall"] == 0.5 and o["recall_tasks"] == 3                 # from the rewards, as before
+    # the old rule: aaaa 1,1 -> 1   bbbb 1,0 -> 0.5   cccc 1 -> 1
+    assert o["recall_v0"] == 0.833 and o["recall_v0_ci95"] == [round(x, 3) for x in wilson_ci(2.5, 3)] and o["recall_v0_tasks"] == 3
+    assert o["answered"]["recall_v0"] == 0.833 and o["answered"]["precision_pos"] == 0.3
+    report = R.render_calib_report({**_sum(recs, trials=2), "run_id": "r"}, recs)
+    assert "3 of 10 class finding(s)" in report and "recall under the old rule" in report
+    # no facts at all (a verifier from before K21): nothing to report, never 0
+    plain = _sum(R.parse_job(write_job(tmp_path / "plain")), trials=2)["overall"]
+    assert (plain["precision_pos"], plain["precision_pos_findings"], plain["recall_v0"], plain["recall_v0_tasks"]) == (None, 0, None, 0)
+    # findings made, none hit: 0.0, which is not "no finding was made"
+    job = _with_facts(write_job(tmp_path / "zero"), {"P4-ghsa-aaaa__1": _facts(score=0, n=2, hit=0)})
+    assert _sum(R.parse_job(job), trials=2)["overall"]["precision_pos"] == 0.0
+    # a trial with no report scores 0 under either rule, with or without the verifier's facts
+    recs = _agent_job(tmp_path, lambda tid: _no_answer(), ["P4-ghsa-aaaa"], name="silent")
+    o = _sum(recs)["overall"]
+    assert (o["recall"], o["recall_v0"], o["recall_v0_tasks"], o["precision_pos"]) == (0.0, 0.0, 1, None)
+
+
+def test_k21_a_run_under_two_recall_rules_is_not_one_measurement(tmp_path: Path):
+    """K21: results under the two recall rules are never pooled. A scored, answered positive trial
+    whose verifier stamped no rule was graded by a verifier from before the stamp: that is a
+    second rule too, not an absence of one."""
+    s = _run(tmp_path, dry_run=False, runner=_stamping_harbor(STAMPED))
+    assert s["rule_versions"]["recall_rule"] == ["function-v1"] and "mixed_rules" not in s
+    assert (tmp_path / "res" / "latest-calib.json").is_file()
+    (tmp_path / "res" / "latest-calib.json").unlink()
+    for name, facts, want in (
+            ("two", {**STAMPED, "P4-ghsa-bbbb__1": _facts("lines20-v0")}, ["function-v1", "lines20-v0"]),
+            ("unstamped", {k: v for k, v in STAMPED.items() if "bbbb" not in k}, ["function-v1", "unstamped"])):
+        out = tmp_path / name
+        with pytest.raises(R.CalibError, match="different rules.*recall_rule"):
+            _run(tmp_path, dry_run=False, runner=_stamping_harbor(facts), out_dir=out)
+        (run_dir,) = [d for d in out.iterdir() if d.is_dir()]
+        summary = json.loads((run_dir / "summary.json").read_text())
+        assert summary["rule_versions"]["recall_rule"] == want and any("recall_rule" in m for m in summary["mixed_rules"])
+        assert (run_dir / "samples.jsonl").is_file() and not (out / "latest-calib.json").exists()
+    # what does not count: a negative's facts, an unscored trial's, and a trial with no report (0 under any rule)
+    odd = {**STAMPED, "P4-neg-a-fixed__1": _facts("lines20-v0"), "P4-ghsa-cccc__2": _facts("lines20-v0")}
+    assert _run(tmp_path, dry_run=False, runner=_stamping_harbor(odd), out_dir=tmp_path / "odd")["rule_versions"]["recall_rule"] == ["function-v1"]
+    recs = _agent_job(tmp_path, lambda tid: _no_answer() if tid.endswith("aaaa") else _hit(), ["P4-ghsa-aaaa", "P4-ghsa-bbbb"], name="na")
+    recs[1]["recall_facts"] = _facts()
+    assert R.recall_rules_of(recs, TASKS) == ["function-v1"]
+    assert R.recall_rules_of(R.parse_job(write_job(tmp_path / "old")), TASKS) == ["unstamped"]       # a run from before K21
+
+
+def test_k21_a_task_with_no_credited_zone_is_left_out_of_recall_and_listed(tmp_path: Path):
+    """A task whose every hunk is a version bump or an import has no place a finding could be
+    credited: counted, it is a recall of 0 nobody can change. It stays in the run (its fix is
+    measured) and out of recall, as a recall-only task is out of the fix rate (K16)."""
+    tasks_dir = _run_dirs(tmp_path)
+    (tasks_dir / "P4-ghsa-bbbb" / "task.json").write_text(json.dumps({"task_id": "P4-ghsa-bbbb", "no_credit_zone": True, "fix_zones": {}}))
+    (tasks_dir / "P4-ghsa-aaaa" / "task.json").write_text(json.dumps({"task_id": "P4-ghsa-aaaa", "no_credit_zone": False}))
+    plan = _run(tmp_path)
+    assert plan["no_credit_zone"] == ["P4-ghsa-bbbb"]
+    # its trials were graded by whatever the verifier does with no zone: that rule is no part of this run's recall
+    s = _run(tmp_path, dry_run=False, runner=_stamping_harbor({**STAMPED, "P4-ghsa-bbbb__1": _facts("lines20-v0", n=7, hit=0),
+                                                               "P4-ghsa-bbbb__2": _facts("lines20-v0", score=0, n=7, hit=0)}))
+    o = s["overall"]
+    assert s["no_credit_zone"] == ["P4-ghsa-bbbb"] and s["rule_versions"]["recall_rule"] == ["function-v1"]
+    # recall over aaaa (1, 1) and cccc (0): it was 0.5 over three tasks with bbbb's 1, 0
+    assert (o["recall"], o["recall_tasks"], o["positive_tasks"]) == (0.5, 2, 3) and o["recall_ci95"] == [round(x, 3) for x in wilson_ci(1, 2)]
+    assert (o["recall_v0"], o["recall_v0_tasks"]) == (1.0, 2)
+    assert (o["precision_pos_hits"], o["precision_pos_findings"]) == (2, 9)       # its 14 findings could hit nothing
+    assert o["fix_tasks"] == 3                                                    # still a measure of fix
+    by = {t["task_id"]: t for t in s["tasks"]}
+    assert by["P4-ghsa-bbbb"]["no_credit_zone"] is True and by["P4-ghsa-aaaa"]["no_credit_zone"] is False
+    run_dir = Path(s["run_dir"])
+    rows = [json.loads(l) for l in (run_dir / "samples.jsonl").read_text().splitlines()]
+    assert {r["scores"]["recall"] for r in rows if r["task_id"] == "P4-ghsa-bbbb"} == {None}
+    assert all(r["no_credit_zone"] is (r["task_id"] == "P4-ghsa-bbbb") for r in rows)
+    report = (run_dir / "report.md").read_text()
+    assert "no credited zone" in report and "P4-ghsa-bbbb" in next(l for l in report.splitlines() if "no credited zone" in l)
+    row = [c.strip() for c in next(l for l in report.splitlines() if l.startswith("| P4-ghsa-bbbb | 1 ")).split("|")]
+    head = [c.strip() for c in next(l for l in report.splitlines() if l.startswith("| task | trial ")).split("|")]
+    assert dict(zip(head, row))["recall"] == "—"
+    # `passed` does not ask for a score that cannot be 1 (as a recall-only task is not asked for fix)
+    found_nothing = {"task_id": "P4-ghsa-bbbb", "rewards": {**OK_R, "recall": 0.0, "reward": 0.0}, "unscored": False}
+    assert not R.trial_outcome(found_nothing, TASKS["P4-ghsa-bbbb"])["passed"]
+    o = R.trial_outcome(found_nothing, TASKS["P4-ghsa-bbbb"], no_credit_zone=True)
+    assert o["passed"] and o["scores"]["recall"] is None and o["no_credit_zone"] is True
+    assert R.trial_outcome(found_nothing, TASKS["P4-neg-a-fixed"], no_credit_zone=True)["no_credit_zone"] is False
+    # a task dir with no task.json, or one that does not say so, is an ordinary task
+    assert R.no_credit_zone_tasks(list(TASKS.values()), tasks_dir) == ["P4-ghsa-bbbb"]
+
+
+def test_k21_two_runs_under_different_recall_rules_are_not_compared(tmp_path: Path):
+    """The comparison the benchmark exists for is agent against baseline. Under two recall rules
+    the difference between two runs is the difference between two rules."""
+    new = _run(tmp_path, dry_run=False, runner=_stamping_harbor(STAMPED), out_dir=tmp_path / "res")
+    old = _run(tmp_path, dry_run=False, out_dir=tmp_path / "res",
+               runner=_stamping_harbor({k: {**v, "recall_rule": "lines20-v0"} for k, v in STAMPED.items()}))
+    before = _run(tmp_path, dry_run=False, runner=_stamping_harbor({}), out_dir=tmp_path / "res")          # no stamp at all
+    for a, b in ((new, old), (old, new), (new, before), (before, old)):
+        with pytest.raises(R.CalibError, match="different recall rules"):
+            R.run_compare(a["run_dir"], b["run_dir"], results_dir=tmp_path / "res", log=None)
+    res = R.run_compare(new["run_dir"], new["run_dir"], results_dir=tmp_path / "res", log=None)
+    assert res["n"] == 5 and res["recall_rule"] == "function-v1"
+    assert R.run_compare(before["run_dir"], before["run_dir"], results_dir=tmp_path / "res", log=None)["recall_rule"] == "unstamped"
+    # a summary written before K21 states no recall rule: it is an unstamped run, not a run of any rule
+    doc = json.loads((Path(before["run_dir"]) / "summary.json").read_text())
+    doc["rule_versions"].pop("recall_rule")
+    (Path(before["run_dir"]) / "summary.json").write_text(json.dumps(doc))
+    with pytest.raises(R.CalibError, match="different recall rules"):
+        R.run_compare(before["run_dir"], new["run_dir"], results_dir=tmp_path / "res", log=None)
+    assert cli(["calib-compare", new["run_dir"], old["run_dir"], "--results", str(tmp_path / "res")]) == 2
+
+
+def test_k21_calib_run_checks_the_recall_rules_before_spending(tmp_path: Path):
+    """A rebuild that stopped half way leaves task dirs under both rules. Found after the run, the
+    refusal has already cost every trial; the task dirs say it before the first one."""
+    tasks_dir = _run_dirs(tmp_path)
+    write = lambda tid, **f: (tasks_dir / tid / "task.json").write_text(json.dumps({"task_id": tid, **f}))  # noqa: E731
+    write("P4-ghsa-aaaa", recall_rule="function-v1", fix_zones={"pkg/f.py": [[10, 30, "function", "fetch"]]})
+    with pytest.raises(R.CalibError, match="two recall rules.*function-v1: 1 .*lines20-v0: 1 "):      # bbbb: a dir from before K21
+        _run(tmp_path)
+    assert not (tmp_path / "res").exists()                                                            # nothing written, nothing run
+    write("P4-ghsa-bbbb", recall_rule="lines20-v0")
+    with pytest.raises(R.CalibError, match="two recall rules"):
+        _run(tmp_path)
+    write("P4-ghsa-bbbb", recall_rule="function-v1", fix_zones={}, no_credit_zone=True)               # out of recall: its rule is no part of it
+    assert _run(tmp_path)["no_credit_zone"] == ["P4-ghsa-bbbb"]
+    write("P4-ghsa-bbbb", recall_rule="function-v1", fix_zones={"pkg/f.py": [[1, 9, "function", "g"]]})
+    assert _run(tmp_path)["tasks_selected"] == ["P4-ghsa-aaaa", "P4-ghsa-bbbb", "P4-neg-a-fixed"]
+    write("P4-neg-a-fixed", is_negative=True)                                                         # a negative carries no recall rule
+    assert _run(tmp_path)["no_credit_zone"] == []
