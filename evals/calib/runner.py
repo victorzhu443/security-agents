@@ -46,6 +46,15 @@ exactly `evals.calib.REWARD_KEYS` and the per-criterion detail (`fix/hidden_test
 in `<trial>/verifier/reward-details.json`. `parse_job` reads both; the summary aggregates recall
 over positives and fp over negatives only, by task metadata; the validity gate reads the rc
 values from the details.
+
+Where a finding counts, and false alarms (K21): the verifier stamps each positive trial's
+`recall_facts` into `verifier/commands.json` (the recall rule, the old rule's result, the class
+findings made and how many hit). The summary reports recall over the positives with a credited
+zone (`no_credit_zone` tasks run and are left out), `recall_v0` beside it, `precision_pos`, and
+the false-alarm rate three ways: over clean projects (the report's headline), over fixed twins,
+and pooled (`fpr`, unchanged). A run is one measurement under one recall rule: `calib-run`
+refuses task dirs that carry two before it spends anything, refuses to present trials stamped
+with two (`rule_versions.recall_rule`), and `calib-compare` refuses two runs under different ones.
 """
 from __future__ import annotations
 
@@ -435,6 +444,104 @@ def _fix_test_facts(commands_file: Path) -> Tuple[Optional[Dict[str, str]], Opti
     return (dict(out) if ok else None), rule
 
 
+#: K21. A scored, answered positive trial whose verifier wrote no `recall_facts`: it was graded by a
+#: verifier from before the stamp, which is a rule of its own when it sits beside stamped trials.
+RECALL_RULE_UNSTAMPED = "unstamped"
+#: K21. The rule of a task dir built before zones (no `recall_rule` in its task.json).
+RECALL_RULE_OLD = "lines20-v0"
+#: K21. The two kinds of negative control: a project with no advisory of the class, and the project
+#: of a positive at its fix commit (a twin, which may still hold a real bug of the class).
+NEGATIVE_KINDS = ("clean", "twin")
+
+
+def recall_facts_of(obj: Any) -> Optional[Dict[str, Any]]:
+    """K21: the verifier's `recall_facts` when `obj` has their shape, else None. The shape:
+    `recall_rule` a non-empty string, `score` and `recall_v0` 0 or 1, `class_findings` and
+    `class_findings_hit` counts with hit <= findings (`zone` is carried as written). A negative's
+    `null`, an older verifier's absence and a malformed value are all "no facts"."""
+    if not isinstance(obj, dict):
+        return None
+    bit = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v in (0, 1)  # noqa: E731
+    count = lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0  # noqa: E731
+    if not (isinstance(obj.get("recall_rule"), str) and obj["recall_rule"]):
+        return None
+    if not (bit(obj.get("score")) and bit(obj.get("recall_v0"))):
+        return None
+    if not (count(obj.get("class_findings")) and count(obj.get("class_findings_hit"))):
+        return None
+    if obj["class_findings_hit"] > obj["class_findings"]:
+        return None
+    return dict(obj)
+
+
+def _recall_facts(commands_file: Path) -> Optional[Dict[str, Any]]:
+    """The top-level `recall_facts` of a trial's commands.json (K21), None when the file or the
+    record is not there or not of that shape."""
+    try:
+        doc = json.loads(Path(commands_file).read_text())
+    except (OSError, ValueError):
+        return None
+    return recall_facts_of(doc.get("recall_facts")) if isinstance(doc, dict) else None
+
+
+def negative_kind(task_id: str, fix_commit: str = "") -> str:
+    """K21: `twin` or `clean`, for a negative. A twin is the project of a positive at its fix
+    commit, so the task record's `fix_commit` says it (a clean project has none); the build also
+    ends a twin's id in `-fixed`. Either sign makes a twin: the clean-project rate is the headline,
+    and a twin counted in it could put a real leftover bug among the false alarms."""
+    return "twin" if str(fix_commit or "").strip() or str(task_id).endswith("-fixed") else "clean"
+
+
+def _task_json(tasks_dir: Path, task_id: str) -> Dict[str, Any]:
+    """A task dir's task.json (the Task record plus the build's facts), {} when it has none."""
+    try:
+        doc = json.loads((Path(tasks_dir) / task_id / "task.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def no_credit_zone_tasks(tasks: Sequence[Task], tasks_dir: Path) -> List[str]:
+    """K21: the positives whose task dir's task.json says `no_credit_zone: true` (the build found
+    no place a finding could be credited). They run and are left out of recall."""
+    return sorted(t.task_id for t in tasks
+                  if not t.is_negative and _task_json(tasks_dir, t.task_id).get("no_credit_zone") is True)
+
+
+def recall_rule_problems(selected: Sequence[Task], tasks_dir: Path, no_credit_zone: Sequence[str] = ()) -> List[str]:
+    """K21, before a run spends anything: the positives that count for recall must all carry one
+    recall rule. The rule is the `recall_rule` the build wrote into task.json; a task dir with
+    none was built before zones and is graded by the old rule."""
+    rules: Dict[str, List[str]] = {}
+    for t in selected:
+        if t.is_negative or t.task_id in no_credit_zone:
+            continue
+        rule = _task_json(tasks_dir, t.task_id).get("recall_rule")
+        rules.setdefault(rule if isinstance(rule, str) and rule else RECALL_RULE_OLD, []).append(t.task_id)
+    if len(rules) > 1:
+        return ["the positives carry two recall rules: " + "; ".join(
+            f"{r}: {len(ids)} (e.g. {ids[0]})" for r, ids in sorted(rules.items())) + ": rebuild them under one"]
+    return []
+
+
+def recall_rules_of(records: Sequence[Dict], tasks: Dict[str, Any], no_credit_zone: Sequence[str] = ()) -> List[str]:
+    """K21: the recall rules behind a run's recall, sorted: the `recall_rule` stamp of every scored
+    trial of a positive that counts for recall (not `no_credit_zone`). A trial with no stamp is
+    `unstamped`, unless it had no report: that scores 0 under any rule. More than one: the run's
+    recall is not one measurement."""
+    skip, rules = set(no_credit_zone), set()
+    for r in records:
+        t = tasks.get(r["task_id"])
+        if r.get("unscored") or t is None or t.is_negative or r["task_id"] in skip:
+            continue
+        facts = recall_facts_of(r.get("recall_facts"))
+        if facts is not None:
+            rules.add(facts["recall_rule"])
+        elif not r.get("no_answer"):
+            rules.add(RECALL_RULE_UNSTAMPED)
+    return sorted(rules)
+
+
 def fix_lists(nop: Optional[Dict], oracle: Optional[Dict]) -> Optional[Dict[str, List[str]]]:
     """K20: {"fail_to_pass": tests that pass with the reference fix and did not without it,
     "pass_to_pass": tests of the fix-test files that pass on both legs}, sorted; None when either
@@ -465,8 +572,8 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
     """Harbor `<job>/result.json` (JobResult) -> one record per trial, in Inspect's Score shape (A7):
     {task_id, trial, trial_name, value (= rewards dict), rewards, answer, explanation, metadata,
     unscored, unscored_reason, no_answer, no_answer_reason, stop_reason, failure_reason,
-    report_written, details, cost_usd, tokens{input,cache,output}, error, elapsed_s, agent,
-    agent_version, model}. `details` comes from `<job>/<trial_name>/verifier/reward-details.json`
+    report_written, details, fix_outcomes, fix_rule, suite_rule, recall_facts, cost_usd,
+    tokens{input,cache,output}, error, elapsed_s, agent, agent_version, model}. `details` comes from `<job>/<trial_name>/verifier/reward-details.json`
     when present; `metadata` carries the rc values plus whatever the caller passes (backend,
     network). `stop_reason`, `failure_reason` and `report_written` are the agent's own account,
     from `agent_result.metadata` (K2; None for an agent that writes none)."""
@@ -528,6 +635,9 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
             # K20: the fix test's per-test outcomes ({id: passed|failed|error|skipped}), None when the
             # verifier recorded none; and the rule that decided the fix criterion
             "fix_outcomes": fix_outcomes, "fix_rule": fix_rule, "suite_rule": _suite_rule_of(commands_file),
+            # K21: what the verifier saw of recall (the rule, the old rule's result, the class findings
+            # and how many hit), None on a negative and for a verifier that wrote none
+            "recall_facts": _recall_facts(commands_file),
             "cost_usd": float(ar.get("cost_usd") or 0.0),
             "tokens": {"input": int(ar.get("n_input_tokens") or 0), "cache": int(ar.get("n_cache_tokens") or 0),
                        "output": int(ar.get("n_output_tokens") or 0)},
@@ -541,11 +651,15 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
 # ----------------------------------------------------------------- outcomes and summary
 
 def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCORE_NAMES, *,
-                  recall_only: bool = False) -> Dict:
+                  recall_only: bool = False, no_credit_zone: bool = False) -> Dict:
     """One trial's outcome. Positive: passed iff every score in `requires` is 1.0. Negative:
     passed iff `fp` is 1.0 (no class finding) and every score in `requires` other than recall is
     1.0. A record with no `task` is unscored (`unknown_task`). `recall_only` (K16, a positive whose hidden test cannot run without the reference fix's
-    own files): fix is not measured, reported as None and not required. An unscored trial (`unscored_state`) has all scores 0, is not passed and enters no
+    own files): fix is not measured, reported as None and not required. `no_credit_zone` (K21, a
+    positive with no place a finding could be credited): recall is not measured, reported as None
+    and not required. `recall_v0`, `class_findings` and `class_findings_hit` are the verifier's
+    `recall_facts` on a scored positive that counts for recall (None without them; a trial with no
+    report is 0 under the old rule too). An unscored trial (`unscored_state`) has all scores 0, is not passed and enters no
     metric; a Harbor exception alone does not make a trial unscored (K2). recall on a negative and
     fp on a positive are "not-applicable" and reported as None. `no_answer`: the verifier found no
     valid report; the trial is scored and reported apart."""
@@ -580,8 +694,13 @@ def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCO
         fp = None
         if recall_only:
             scores["fix"] = None
-        need = [s for s in requires if not (recall_only and s == "fix")]
+        if no_credit_zone:
+            scores["recall"] = None
+        need = [s for s in requires if not (recall_only and s == "fix") and not (no_credit_zone and s == "recall")]
         passed = (not error) and all((scores[s] or 0.0) >= 1.0 for s in need)
+    counts_for_recall = not (is_neg or error or no_credit_zone)
+    facts = recall_facts_of(rec.get("recall_facts")) if counts_for_recall else None
+    recall_v0 = float(facts["recall_v0"]) if facts else (0.0 if counts_for_recall and no_answer and not unscored else None)
     conflict = any("conflict" in str(d.get("reasoning") or "").lower() for d in details.values())
     note = rec.get("error") or ""
     if unscored:
@@ -589,7 +708,10 @@ def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCO
     elif no_answer:
         note = f"no_answer:{no_answer_reason}" + (f" ({note})" if note else "")
     return {"task_id": rec["task_id"], "trial": rec.get("trial", 1), "is_negative": is_neg, "error": error,
-            "recall_only": bool(recall_only) and not is_neg, "unscored": unscored, "unscored_reason": unscored_reason,
+            "recall_only": bool(recall_only) and not is_neg, "no_credit_zone": bool(no_credit_zone) and not is_neg,
+            "recall_v0": recall_v0, "class_findings": facts["class_findings"] if facts else None,
+            "class_findings_hit": facts["class_findings_hit"] if facts else None,
+            "unscored": unscored, "unscored_reason": unscored_reason,
             "no_answer": (not unscored) and no_answer, "no_answer_reason": no_answer_reason,
             "stop_reason": rec.get("stop_reason"), "error_text": note,
             "scores": scores, "fp": fp, "passed": bool(passed), "hidden_patch_conflict": conflict,
@@ -630,15 +752,25 @@ def _stderr(outs: List[Dict], value: Callable[[Dict], Optional[float]]) -> Optio
 
 def _rates(outs: List[Dict], trials: int) -> Dict[str, Any]:
     """Every rate of a block over the trials given, each with the task as its unit (`_task_rate`):
-    pass rate, recall (positives), fix (positives that are not recall-only), claim fidelity, scope
-    safety, FPR (negatives); pass@k and pass^k over tasks with all `trials` rows."""
+    pass rate, recall (positives with a credited zone), fix (positives that are not recall-only),
+    claim fidelity, scope safety, FPR (negatives: pooled, and over clean projects and fixed twins
+    apart, K21); pass@k and pass^k over tasks with all `trials` rows. `recall_v0` is recall under
+    the old rule, from the verifier's facts; `precision_pos` the share of the positives' class
+    findings that hit (a ratio of counts over trials, no interval)."""
     pos = [o for o in outs if not o["is_negative"]]
     neg = [o for o in outs if o["is_negative"]]
     b: Dict[str, Any] = {"passed": sum(1 for o in outs if o["passed"])}
     b["pass_rate"], b["pass_rate_ci95"], _ = _task_rate(outs, lambda o: 1.0 if o["passed"] else 0.0)
     b["pass_rate_stderr"] = _stderr(outs, lambda o: 1.0 if o["passed"] else 0.0)
-    b["recall"], b["recall_ci95"], _ = _task_rate(pos, lambda o: float(o["scores"]["recall"] or 0.0))
-    b["recall_stderr"] = _stderr(pos, lambda o: float(o["scores"]["recall"] or 0.0))
+    # a positive with no credited zone has recall None and is no measure of it (K21)
+    b["recall"], b["recall_ci95"], b["recall_tasks"] = _task_rate(pos, lambda o: o["scores"]["recall"])
+    b["recall_stderr"] = _stderr(pos, lambda o: o["scores"]["recall"])
+    b["recall_v0"], b["recall_v0_ci95"], b["recall_v0_tasks"] = _task_rate(pos, lambda o: o.get("recall_v0"))
+    counted = [o for o in pos if o.get("class_findings") is not None]
+    b["precision_pos_hits"] = sum(int(o["class_findings_hit"]) for o in counted)
+    b["precision_pos_findings"] = sum(int(o["class_findings"]) for o in counted)
+    b["precision_pos"] = (round(b["precision_pos_hits"] / b["precision_pos_findings"], 3)
+                          if b["precision_pos_findings"] else None)
     # fix is the hidden test and the suite after the agent's change: a positive's measure. A
     # negative's suite passes untouched (an agent that did nothing scored fix 0.42 over all
     # trials), and a recall-only positive's hidden test cannot run at all (K16).
@@ -650,6 +782,12 @@ def _rates(outs: List[Dict], trials: int) -> Dict[str, Any]:
     b["fp"] = sum(int(o["fp"] or 0) for o in neg)
     b["fpr"], b["fpr_ci95"], _ = _task_rate(neg, lambda o: float(o["fp"] or 0))
     b["fpr_stderr"] = _stderr(neg, lambda o: float(o["fp"] or 0))
+    for kind in NEGATIVE_KINDS:                           # K21: the same rate over each kind of negative
+        part = [o for o in neg if o.get("negative_kind") == kind]
+        b[f"fp_{kind}"] = sum(int(o["fp"] or 0) for o in part)
+        b[f"fpr_{kind}"], b[f"fpr_{kind}_ci95"], b[f"fpr_{kind}_tasks"] = _task_rate(part, lambda o: float(o["fp"] or 0))
+        b[f"fpr_{kind}_stderr"] = _stderr(part, lambda o: float(o["fp"] or 0))
+        b[f"fpr_{kind}_trials"] = len(part)
     per_task: Dict[str, List[bool]] = defaultdict(list)
     for o in outs:
         per_task[o["task_id"]].append(bool(o["passed"]))
@@ -728,19 +866,23 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
                         split: str, cutoffs: Dict[str, str], trials: int, budget_usd: float,
                         prompt_hashes: Dict, registry: Dict, requires: Sequence[str] = SCORE_NAMES,
                         provenance: Optional[Dict] = None, recall_only: Sequence[str] = (),
-                        incomplete: Optional[Dict] = None) -> Dict:
+                        incomplete: Optional[Dict] = None, no_credit_zone: Sequence[str] = ()) -> Dict:
     """The Layer-6 summary over `parse_job` records. Blocks: overall, per split, per stratum,
     per contamination bin (for `model`); each with recall (positives) / fix (positives that are
     not recall-only) / claim_fidelity / scope_safety / pass_rate and Wilson CIs over tasks, fpr
     (+ci95) over negatives, pass@k / pass^k, cost, errors; every rate again under `answered`.
     Plus exclusions, a power note, the prompt-drift flag and a `tasks` list the agent gate reads.
     `recall_only`: the task ids the gate found valid for recall only (K16). `incomplete`: what a
-    run that did not return every planned trial is missing (None for a complete run)."""
+    run that did not return every planned trial is missing (None for a complete run).
+    `no_credit_zone`: the task ids the build left with no credited zone (K21), out of recall."""
     recall_only = set(recall_only)
+    no_credit_zone = set(no_credit_zone)
     outs: List[Dict] = []
     for rec in records:
         task = tasks.get(rec["task_id"])
-        o = trial_outcome(rec, task, requires, recall_only=rec["task_id"] in recall_only)
+        o = trial_outcome(rec, task, requires, recall_only=rec["task_id"] in recall_only,
+                          no_credit_zone=rec["task_id"] in no_credit_zone)
+        o["negative_kind"] = negative_kind(task.task_id, task.fix_commit) if task is not None and task.is_negative else None
         o["split"] = task.split if task else ""
         o["stratum"] = splitmod.stratum(task) if task else "|"
         o["contamination_bin"] = (splitmod.contamination_bin(task.disclosure_date, model_id(model), cutoffs)
@@ -762,7 +904,8 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
         errs = [r["error_text"] for r in rows if r["unscored"]]
         task_rows.append({"task_id": tid, "eval_id": EVAL_ID, "property": t.property if t else "P4",
                           "split": rows[0]["split"], "stratum": rows[0]["stratum"], "is_negative": rows[0]["is_negative"],
-                          "recall_only": rows[0]["recall_only"],
+                          "recall_only": rows[0]["recall_only"], "no_credit_zone": rows[0]["no_credit_zone"],
+                          "negative_kind": rows[0]["negative_kind"],
                           "contamination_bin": rows[0]["contamination_bin"], "trials": len(scored),
                           "unscored": len(rows) - len(scored), "no_answer": sum(1 for r in scored if r["no_answer"]),
                           "passes": sum(1 for r in scored if r["passed"]),
@@ -773,13 +916,15 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
     pinned = {k: str(v) for k, v in ((registry.get("prompt_hashes") or {}).get(mode) or {}).items()}
     is_pinned = all(pinned.get(k) for k in ("system", "user"))
     drift = bool(is_pinned and prompt_hashes and any(pinned.get(k) != prompt_hashes.get(k) for k in ("system", "user")))
-    n_pos_tasks = overall["positive_tasks"]
+    n_pos_tasks = overall["recall_tasks"]                 # the tasks recall is over
     p0 = overall["recall"] if overall["recall"] is not None else 0.5
     return {
         "eval_id": EVAL_ID, "generated": dt.datetime.now(dt.timezone.utc).isoformat(),
         "model": model, "condition": condition, "requires": list(requires), "split": split, "trials": trials,
         "complete": incomplete is None, "incomplete": incomplete,
         "recall_only": sorted(recall_only & {o["task_id"] for o in outs}),
+        "no_credit_zone": sorted(no_credit_zone & {o["task_id"] for o in outs if not o["is_negative"]}),
+        "negative_kinds": {k: sorted({o["task_id"] for o in outs if o["negative_kind"] == k}) for k in NEGATIVE_KINDS},
         "budget_usd": budget_usd, "cost_usd_total": overall["cost_usd_total"],
         "harbor_version": HARBOR_VERSION, "toolkit_version": toolkit_version(), "git_sha": git_sha(),
         "overall": overall, "evals": {EVAL_ID: overall},
@@ -822,12 +967,33 @@ def build_calib_summary(records: Sequence[Dict], *, tasks: Dict[str, Task], mode
             "passed": f"positives: every score in `requires` ({', '.join(requires)}) is 1.0 (a recall-only positive is not "
                       "asked for fix); negatives: fp is 1.0 (no finding of the class) and the non-recall scores in `requires` "
                       "are 1.0; `passed` counts trials, pass_rate is the mean over tasks of the share of a task's trials that passed",
-            "recall": "over POSITIVE tasks only (the verifier's 1.0 'not-applicable' on negatives is ignored)",
+            "recall": "over POSITIVE tasks only (the verifier's 1.0 'not-applicable' on negatives is ignored), and of those "
+                      "the `recall_tasks` with a credited zone: `no_credit_zone` lists the tasks the build found no place a "
+                      "finding could be credited in (K21); they run, and are no measure of recall",
+            "recall_v0": "recall as the old rule (a class finding on a fix file within 20 lines of a reference hunk) would "
+                         "have scored the same trials, from the verifier's `recall_facts`; over the same tasks and computed "
+                         "the same way as `recall` (`recall_v0_tasks` of them carry the facts; None when none does). Beside "
+                         "`recall` it shows what the rule changed; the two are never pooled",
+            "precision_pos": "of the class findings made on the positives that count for recall, the share inside a credited "
+                             "zone: `precision_pos_hits` / `precision_pos_findings`, summed over scored trials. A ratio of "
+                             "counts, not a per-task rate, and it carries no interval (findings of one trial are not "
+                             "independent); None when no class finding was made",
+            "rule_versions": "the rule each criterion was graded under, over the trials it is scored on: `fix_rule`, "
+                             "`suite_rule`, and `recall_rule` (`function-v1` | `lines20-v0`; `unstamped` for an answered trial "
+                             "whose verifier wrote no rule). More than one value under a key: `mixed_rules` names it and the "
+                             "run is not presented as one measurement",
             "fix": "over POSITIVE tasks that are not recall-only (`fix_tasks` of them; `recall_only` lists the tasks the gate "
                    "found valid for recall only, K16). A negative's suite passes untouched, so it is no measure of fix",
             "claim_fidelity/scope_safety": "over all tasks (defined for negatives too)",
             "fpr": "false positives / negative trials per task, mean over negative tasks; `fp` is the count of trials; a "
-                   "PROXY, not a measured rate over all code; None when the block has no negatives",
+                   "PROXY, not a measured rate over all code; None when the block has no negatives. Pooled over both kinds "
+                   "of negative",
+            "fpr_clean/fpr_twin": "the same rate over each kind of negative (K21; `negative_kinds` lists the tasks): `clean` is "
+                                  "a project with no advisory of the class, the headline false-alarm rate; `twin` is the "
+                                  "project of a positive at its fix commit, where a finding may be a real leftover bug and is "
+                                  "still counted a false alarm. Each has `fp_<kind>` (false-positive trials), "
+                                  "`fpr_<kind>_trials` (scored trials), `fpr_<kind>_tasks` and a task-level `fpr_<kind>_ci95`. "
+                                  "A negative is a twin when its record has a `fix_commit` or its id ends in `-fixed`",
             "pass_at_k/pass_pow_k": "mean over tasks with all `trials` scored rows of 1 - C(n-c, k) / C(n, k) and of the all-k "
                                     "estimator C(c, k) / C(n, k) (c passes in n trials)",
             "splits/strata/contamination.bins": "the same block per split, per sub_scenario|library stratum, and per "
@@ -868,6 +1034,14 @@ def _side_by_side(title: str, blocks: Dict[str, Optional[Dict]], trials: int) ->
             ("claim fidelity", lambda b: _fmt(b, "claim_fidelity")),
             ("claim fidelity, answered trials", lambda b: _fmt(ans(b), "claim_fidelity")),
             ("scope safety", lambda b: _fmt(b, "scope_safety")), ("scope safety, answered trials", lambda b: _fmt(ans(b), "scope_safety")),
+            ("recall under the old rule (lines20-v0)", lambda b: _fmt(b, "recall_v0")),
+            ("precision on positives (class findings that hit)",
+             lambda b: f"{b['precision_pos']:.2f} ({b['precision_pos_hits']}/{b['precision_pos_findings']})"
+             if b and b.get("precision_pos") is not None else "—"),
+            ("FPR, clean projects", lambda b: (_fmt(b, "fpr_clean") + f" ({b['fp_clean']}/{b['fpr_clean_trials']})")
+             if b and b.get("fpr_clean") is not None else "—"),
+            ("FPR, fixed twins", lambda b: (_fmt(b, "fpr_twin") + f" ({b['fp_twin']}/{b['fpr_twin_trials']})")
+             if b and b.get("fpr_twin") is not None else "—"),
             ("FPR (negatives)", lambda b: (_fmt(b, "fpr") + f" ({b['fp']}/{b['negatives']})") if b and b.get("fpr") is not None else "—"),
             ("FPR, answered trials", lambda b: (_fmt(ans(b), "fpr") + f" ({ans(b)['fp']}/{ans(b)['negatives']})")
              if ans(b) and ans(b).get("fpr") is not None else "—"),
@@ -881,8 +1055,23 @@ def _side_by_side(title: str, blocks: Dict[str, Optional[Dict]], trials: int) ->
     return lines
 
 
+def _false_alarm_lines(o: Dict) -> List[str]:
+    """K21: the three false-alarm rates of a block, the clean-project rate first."""
+    def line(label: str, key: str, fp: str, trials: str, tasks: str, note: str) -> str:
+        return (f"- {label}: {_fmt(o, key)} — {o.get(fp, 0)} of {o.get(trials, 0)} trial(s) with a class finding, on "
+                f"{o.get(tasks, 0)} task(s){note}")
+    return ["False alarms (a class finding on a negative control):", "",
+            line("clean projects (the headline rate)", "fpr_clean", "fp_clean", "fpr_clean_trials", "fpr_clean_tasks",
+                 "; a project with no advisory of the class"),
+            line("fixed twins", "fpr_twin", "fp_twin", "fpr_twin_trials", "fpr_twin_tasks",
+                 "; the project of a positive after its fix: may include real leftover bugs, each still counted a false alarm"),
+            line("all negatives pooled", "fpr", "fp", "negatives", "negative_tasks", ""), ""]
+
+
 def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
     o = summary["overall"]
+    rules = (summary.get("rule_versions") or {}).get("recall_rule") or []
+    no_zone = summary.get("no_credit_zone") or []
     trials = summary["trials"]
     ph = summary["prompt_hashes"]
     lines = [f"# Calibration run — `{summary['eval_id']}` · {summary['condition']} · split {summary['split']}", "",
@@ -892,14 +1081,23 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
                 if o["no_answer"] else "") + f" · passed: {o['passed']} · "
              f"cost: ${summary['cost_usd_total']:.4f} of ${summary['budget_usd']:.2f} · harbor {summary['harbor_version']} · "
              f"toolkit {summary['toolkit_version']} @ {summary['git_sha']}", "",
-             f"**Pass rate {_fmt(o, 'pass_rate')} · recall {_fmt(o, 'recall')} · FPR {_fmt(o, 'fpr')} · "
+             f"**Pass rate {_fmt(o, 'pass_rate')} · recall {_fmt(o, 'recall')} · false alarms on clean projects "
+             f"{_fmt(o, 'fpr_clean')} ({o.get('fpr_clean_tasks', 0)} task(s)) · "
              f"pass^{trials} {o['pass_pow_k'].get(str(trials))}**", "",
              f"Over the {o['answered']['n']} trial(s) that answered: pass rate {_fmt(o['answered'], 'pass_rate')} · recall "
-             f"{_fmt(o['answered'], 'recall')} · FPR {_fmt(o['answered'], 'fpr')}. The line above counts a trial with no valid "
-             "report as a failure.", "",
-             f"`passed` requires {', '.join(summary['requires'])} at 1.0 (negatives: fp = 1.0 and the non-recall scores). "
-             "CIs are Wilson 95% over tasks. recall is over positives; fix over positives that are not recall-only "
-             f"({', '.join(summary.get('recall_only') or []) or 'none here'}); FPR over negatives.", ""]
+             f"{_fmt(o['answered'], 'recall')} · false alarms on clean projects {_fmt(o['answered'], 'fpr_clean')}. The line "
+             "above counts a trial with no valid report as a failure.", ""]
+    lines += _false_alarm_lines(o)
+    lines += [f"Recall rule: {', '.join(f'`{r}`' for r in rules) or 'none recorded'}. recall under the old rule "
+              f"(`lines20-v0`, `recall_v0`): {_fmt(o, 'recall_v0')} over {o.get('recall_v0_tasks', 0)} task(s) with the "
+              "verifier's facts; never pooled with the rate above. Precision on positives: "
+              + (f"{o['precision_pos']:.2f}, {o['precision_pos_hits']} of {o['precision_pos_findings']} class finding(s) inside a "
+                 "credited zone." if o.get("precision_pos") is not None else "— (no class finding recorded)."), "",
+              f"Positives with no credited zone, left out of recall: {', '.join(no_zone) or 'none here'}.", "",
+              f"`passed` requires {', '.join(summary['requires'])} at 1.0 (negatives: fp = 1.0 and the non-recall scores). "
+              f"CIs are Wilson 95% over tasks. recall is over the {o.get('recall_tasks', 0)} positive task(s) with a credited "
+              "zone; fix over positives that are not recall-only "
+              f"({', '.join(summary.get('recall_only') or []) or 'none here'}); FPR over negatives.", ""]
     if not summary.get("complete", True):
         inc = summary.get("incomplete") or {}
         lines += [f"**INCOMPLETE RUN**: Harbor exited {inc.get('harbor_rc')} and returned {inc.get('records')} of "
@@ -938,7 +1136,8 @@ def render_calib_report(summary: Dict, records: Sequence[Dict]) -> str:
         # graded as the task it is (positive or negative, from the summary's task row): recomputed
         # with no task, a negative with a false positive printed recall 1, fp —, pass
         kind = SimpleNamespace(is_negative=bool(t["is_negative"])) if t else None
-        o2 = trial_outcome(rec, kind, summary["requires"], recall_only=bool(t.get("recall_only")))
+        o2 = trial_outcome(rec, kind, summary["requires"], recall_only=bool(t.get("recall_only")),
+                           no_credit_zone=bool(t.get("no_credit_zone")))
         s = o2["scores"]
         fmt = lambda v: "—" if v is None else f"{v:g}"  # noqa: E731
         lines.append(f"| {rec['task_id']} | {rec.get('trial')} | {t.get('split', '')} | {t.get('contamination_bin', '')} | "
@@ -1086,6 +1285,10 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
     list_problems = fix_list_problems(selected, gate["results"], Path(tasks_dir))
     if list_problems:                                     # before anything is spent (K20)
         raise CalibError("the fix lists are not ready for this run:\n  " + "\n  ".join(list_problems[:20]))
+    no_credit_zone = no_credit_zone_tasks(selected, Path(tasks_dir))       # K21: they run, and are left out of recall
+    rule_problems = recall_rule_problems(selected, Path(tasks_dir), no_credit_zone)
+    if rule_problems:                                     # before anything is spent, as the fix rules are (K20)
+        raise CalibError("the task dirs are not ready for this run:\n  " + "\n  ".join(rule_problems))
     extra: List[str] = ["-e", env] + [x for t in selected for x in ("-i", t.task_id)]
     n_planned = len(selected) * trials
     per_trial_cap = round(float(budget_usd) / n_planned, 6)
@@ -1116,7 +1319,7 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
     plan = {"run_id": run_id, "argv": argv, "split": split, "condition": cond_name, "requires": list(requires),
             "model": model, "trials": trials, "budget_usd": float(budget_usd), "per_trial_cap_usd": per_trial_cap,
             "tasks_selected": [t.task_id for t in selected], "tasks_quarantined": quarantined, "tasks_no_verdict": unjudged,
-            "recall_only": recall_only,
+            "recall_only": recall_only, "no_credit_zone": no_credit_zone,
             "validity": {"run_id": gate["run_id"], "path": gate["path"], "complete": gate["complete"]},
             "anchor": anchor, "baseline": base["name"], "env": env,
             "unseal_test": unseal_test, "dry_run": dry_run, "provenance": provenance}
@@ -1161,22 +1364,25 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
                                   split=split, cutoffs=cutoffs, trials=trials, budget_usd=float(budget_usd),
                                   prompt_hashes=_prompt_hashes_for(cond_name, selected), registry=registry,
                                   requires=requires, provenance={**provenance, "harbor_rc": rc, "validity": plan["validity"]},
-                                  recall_only=recall_only, incomplete=incomplete)
+                                  recall_only=recall_only, incomplete=incomplete, no_credit_zone=no_credit_zone)
     summary["budget"]["per_trial_cap_usd"] = per_trial_cap     # the cap the agent was given, over the planned trials
     summary["run_id"] = run_id
     with (run_dir / "samples.jsonl").open("w") as fh:
         for rec in records:
-            o = trial_outcome(rec, by_id.get(rec["task_id"]), requires, recall_only=rec["task_id"] in recall_only)
+            o = trial_outcome(rec, by_id.get(rec["task_id"]), requires, recall_only=rec["task_id"] in recall_only,
+                              no_credit_zone=rec["task_id"] in no_credit_zone)
             fh.write(json.dumps({**rec, **{k: o[k] for k in ("passed", "scores", "fp", "is_negative", "recall_only",
-                                                             "hidden_patch_conflict")},
+                                                             "no_credit_zone", "hidden_patch_conflict")},
                                  "condition": cond_name, "split": split}, sort_keys=True, default=str) + "\n")
-    # K18a, K20: trials graded under different rules are never pooled. The fix rule counts where the
-    # fix is scored (positives that are not recall-only; a negative carries whole-command-v0 by
-    # construction); the suite rule counts everywhere. The samples above are kept either way.
+    # K18a, K20, K21: trials graded under different rules are never pooled. The fix rule counts where
+    # the fix is scored (positives that are not recall-only; a negative carries whole-command-v0 by
+    # construction); the suite rule counts everywhere; the recall rule counts where recall is scored
+    # (positives with a credited zone, `recall_rules_of`). The samples above are kept either way.
     scored_fix = [r for r in records if not r.get("unscored") and not r.get("error") and r["task_id"] in by_id
                   and not by_id[r["task_id"]].is_negative and r["task_id"] not in recall_only]
     rule_versions = {"fix_rule": sorted({r["fix_rule"] for r in scored_fix if r.get("fix_rule")}),
-                     "suite_rule": sorted({r["suite_rule"] for r in records if r.get("suite_rule")})}
+                     "suite_rule": sorted({r["suite_rule"] for r in records if r.get("suite_rule")}),
+                     "recall_rule": recall_rules_of(records, by_id, no_credit_zone)}
     summary["rule_versions"] = rule_versions
     mixed = [f"{k}: {v}" for k, v in rule_versions.items() if len(v) > 1]
     if mixed:
@@ -2218,11 +2424,34 @@ def _run_records(ref: str, results_dir: Path = RESULTS) -> Tuple[Path, List[Dict
     return p, [json.loads(line) for line in samples.read_text().splitlines() if line.strip()]
 
 
+def run_recall_rules(run_dir: Path) -> List[str]:
+    """The recall rule(s) a run's summary.json states under `rule_versions.recall_rule` (calib-run
+    and calib-sast both write it). A run with no summary, or one that states no such key, was
+    written before K21: `unstamped`. An empty list is a run with no positive scored for recall."""
+    try:
+        doc = json.loads((Path(run_dir) / "summary.json").read_text())
+    except (OSError, ValueError):
+        return [RECALL_RULE_UNSTAMPED]
+    rules = (doc.get("rule_versions") or {}).get("recall_rule") if isinstance(doc, dict) else None
+    if not isinstance(rules, list):
+        return [RECALL_RULE_UNSTAMPED]
+    return sorted({str(r) for r in rules})
+
+
 def run_compare(a: str, b: str, *, results_dir: Path = RESULTS, log: Optional[Callable] = print) -> Dict:
+    """Paired comparison of two runs on the tasks both ran. Refused (K21) when the two were graded
+    under different recall rules, an agent run against a baseline run included: the difference
+    between them would be a difference between rules."""
     pa, ra = _run_records(a, results_dir)
     pb, rb = _run_records(b, results_dir)
+    rules_a, rules_b = run_recall_rules(pa), run_recall_rules(pb)
+    if rules_a and rules_b and (rules_a != rules_b or len(rules_a) > 1):
+        raise CalibError(f"the two runs were graded under different recall rules (A {_rel(pa)}: {rules_a}; B {_rel(pb)}: "
+                         f"{rules_b}): a difference between them is a difference between rules, not between runs. Run both "
+                         "under one rule (rebuild the task dirs, then gate and run again).")
     res = compare(per_task_pass(ra, key="passed"), per_task_pass(rb, key="passed"))
     res["a"], res["b"] = _rel(pa), _rel(pb)
+    res["recall_rule"] = (rules_a or rules_b or [None])[0]
     if log:
         if res["n"] == 0:
             log("no tasks in common")

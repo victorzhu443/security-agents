@@ -22,9 +22,10 @@ def _proj(split: str, tag: str) -> str:
     return next(f"org/{tag}{i}" for i in range(300) if calib.split_of(f"org/{tag}{i}", REG_SEED) == split)
 
 
-def _world(tmp_path: Path, ids, *, split="train", quarantined=(), no_verdict=(), no_clone=(), complete=True):
+def _world(tmp_path: Path, ids, *, split="train", quarantined=(), no_verdict=(), no_clone=(), complete=True, extra=None):
     """tasks.jsonl + task dirs (task.json with the hunks) + clones + a gate run, for `ids`; an id
-    starting with N- is a negative. Every task is in `split` unless given as {id: split}."""
+    starting with N- is a negative. Every task is in `split` unless given as {id: split}. `extra`:
+    {id: fields} written into that task's task.json only, as the build's facts are (K21)."""
     tasks, work, rows = tmp_path / "tasks", tmp_path / "work", []
     splits = ids if isinstance(ids, dict) else {tid: split for tid in ids}
     for n, (tid, sp_) in enumerate(splits.items()):
@@ -35,7 +36,8 @@ def _world(tmp_path: Path, ids, *, split="train", quarantined=(), no_verdict=(),
                "fix_test": ["python", "-m", "pytest", "t.py"], "split": "", "contamination": {}}
         rows.append(rec)
         (tasks / tid).mkdir(parents=True, exist_ok=True)
-        (tasks / tid / "task.json").write_text(json.dumps({**rec, "fix_hunks": {} if neg else {"pkg/fetch.py": [[40, 45]]}}))
+        (tasks / tid / "task.json").write_text(json.dumps({**rec, "fix_hunks": {} if neg else {"pkg/fetch.py": [[40, 45]]},
+                                                           **((extra or {}).get(tid) or {})}))
         if tid not in no_clone:
             (work / tid / ".git").mkdir(parents=True, exist_ok=True)
     jl = tmp_path / "tasks.jsonl"
@@ -225,3 +227,164 @@ def test_cli_refuses_when_the_tool_is_not_installed_and_needs_a_split(tmp_path: 
     assert cli(["calib-sast", "--tool", "bandit", "--work", str(tmp_path), "--split", "train",
                 "--validity", str(tmp_path / "nowhere")]) == 2
     assert "no validity.json" in capsys.readouterr().err
+
+
+# ----------------------------------------------------------------- K21: the baselines are credited by the rule the task carries
+
+#: the function that encloses the fix hunk [40, 45]; line 60 is outside it and inside the old rule's 45 + 20
+ZONES = {"fix_zones": {"pkg/fetch.py": [[38, 47, "function", "fetch"]]}, "recall_rule": "function-v1"}
+ZONE_NAMES = ("zones_from_task", "recall_facts")
+
+
+@pytest.fixture
+def zone_verifier(monkeypatch):
+    """The verifier's zone functions (K21, W-Verify): `zones_from_task(task)`, `grade_recall(...,
+    zones=...)`, `recall_facts(report, task)`. A checkout whose verify.py has them is tested with
+    them as they are; one that does not yet gets stand-ins of the same names and shapes, so what
+    is tested there is how the scorer uses them."""
+    V = H.verify
+    if all(hasattr(V, n) for n in ZONE_NAMES):
+        return V
+    old = V.grade_recall
+
+    def zones_from_task(task):
+        raw = task.get("fix_zones")
+        return {f: [(int(z[0]), int(z[1])) for z in zs] for f, zs in raw.items()} if isinstance(raw, dict) else None
+
+    def grade_recall(report, task, *, hunks, zones=None, **kw):
+        return old(report, task, hunks=hunks, **kw) if zones is None else old(report, task, hunks=zones, span=0, **kw)
+
+    def recall_facts(report, task):
+        if V.is_negative(task):
+            return None
+        zones, hunks = zones_from_task(task), V.hunks_from_task(task)
+        one = lambda f, **kw: int(old({**report, "findings": [f]}, task, **kw)[0])  # noqa: E731
+        counted = V.class_findings(report, task)
+        v0 = [one(f, hunks=hunks) for f in counted]
+        new = v0 if zones is None else [one(f, hunks=zones, span=0) for f in counted]
+        return {"recall_rule": "lines20-v0" if zones is None else "function-v1", "score": int(any(new)),
+                "recall_v0": int(any(v0)), "zone": None, "class_findings": len(counted), "class_findings_hit": sum(new)}
+
+    for name, fn in (("zones_from_task", zones_from_task), ("grade_recall", grade_recall), ("recall_facts", recall_facts)):
+        monkeypatch.setattr(V, name, fn, raising=False)
+    return V
+
+
+def _summary_of(run_dir: Path):
+    return json.loads((run_dir / "summary.json").read_text())
+
+
+def test_k21_a_baseline_is_credited_inside_the_tasks_zones_like_the_agent(tmp_path: Path, zone_verifier):
+    """Impact row of K21: left alone, the agent is scored by zones and Bandit and Semgrep by plus
+    or minus 20 lines, and the comparison the benchmark exists for is between two rules."""
+    ids = ["P4-in", "P4-near", "P4-far", "P4-nozone", "N-clean", "N-twin"]
+    kw = _world(tmp_path, ids, extra={"P4-in": ZONES, "P4-near": ZONES, "P4-far": ZONES, "N-clean": {"fix_commit": ""},
+                                      "P4-nozone": {"recall_rule": "function-v1", "fix_zones": {}, "no_credit_zone": True}})
+    outputs = {"P4-in": (0, _bandit(("pkg/fetch.py", 44), ("pkg/fetch.py", 300))),      # one of two findings is in the function
+               "P4-near": (0, _bandit(("pkg/fetch.py", 60))),                           # beside it: the old rule's hit
+               "P4-far": (0, _bandit(("pkg/fetch.py", 200))),
+               "N-clean": (0, _bandit()), "N-twin": (0, _bandit(("pkg/fetch.py", 3)))}   # P4-nozone: scanning it is a KeyError
+    calls = []
+    run_dir = H.run_sast(tool="bandit", binary="/x/bandit", runner=_fake(outputs, calls), **kw)
+    rows = _rows(run_dir)
+    got = {tid: (r["score"], r["recall_rule"], r["recall_v0"], r["class_findings"], r["class_findings_hit"]) for tid, r in rows.items()}
+    assert got["P4-in"] == (1.0, "function-v1", 1, 2, 1)
+    assert got["P4-near"] == (0.0, "function-v1", 1, 1, 0)               # it was 1.0: 60 is within 45 + 20
+    assert got["P4-far"] == (0.0, "function-v1", 0, 1, 0)
+    assert got["N-clean"] == (1.0, None, None, None, None) and rows["N-clean"]["negative_kind"] == "clean"
+    assert rows["N-twin"]["negative_kind"] == "twin" and rows["P4-in"]["negative_kind"] is None
+    # no credited zone: not scanned, no score, no error, left out of recall and listed
+    nz = rows["P4-nozone"]
+    assert (nz["score"], nz["error"], nz["no_credit_zone"]) == (None, "", True) and "no_credit_zone" in nz["evidence"]
+    assert "P4-nozone" not in {Path(c).name for a, c in calls if c and a[0] == "/x/bandit"}
+    s = _summary_of(run_dir)
+    assert (s["positives"], s["recall"], s["recall_rule"], s["rule_versions"]) == (3, 1 / 3, "function-v1", {"recall_rule": ["function-v1"]})
+    assert s["recall_v0"] == 2 / 3 and s["recall_v0_ci95"] == list(H.wilson_ci(2, 3))
+    assert (s["precision_pos"], s["precision_pos_hits"], s["precision_pos_findings"]) == (0.25, 1, 4)
+    assert s["no_credit_zone"] == ["P4-nozone"] and s["complete"] is True and "mixed_rules" not in s
+    # false alarms: pooled as before, and over each kind of negative
+    assert (s["negatives"], s["fpr"], s["fpr_ci95"]) == (2, 0.5, list(H.wilson_ci(1, 2)))
+    assert (s["fpr_clean"], s["fp_clean"], s["fpr_clean_tasks"], s["fpr_clean_ci95"]) == (0.0, 0, 1, list(H.wilson_ci(0, 1)))
+    assert (s["fpr_twin"], s["fp_twin"], s["fpr_twin_tasks"]) == (1.0, 1, 1)
+    lines = (run_dir / "report.md").read_text().splitlines()
+    assert any(l.startswith("- recall rule: function-v1") for l in lines)
+    assert any("old rule" in l and "0.67" in l for l in lines) and any("no credited zone" in l and "P4-nozone" in l for l in lines)
+    clean, twin, pooled = (next(i for i, l in enumerate(lines) if l.startswith(p)) for p in
+                           ("- false alarms on clean projects", "- false alarms on fixed twins", "- false-positive rate on negatives"))
+    assert clean < twin < pooled and "n=1" in lines[clean] and "leftover" in lines[twin] and "n=2" in lines[pooled]
+
+
+def test_k21_a_task_dir_without_zones_is_graded_by_the_old_rule_and_says_so(tmp_path: Path):
+    """Whatever verifier this checkout has: a task dir built before K21 carries no zones, is
+    credited within 20 lines of a hunk as before, and the result is stamped with that rule."""
+    kw = _world(tmp_path, ["P4-near", "P4-far", "N-a"])
+    outputs = {"P4-near": (0, _bandit(("pkg/fetch.py", 60))), "P4-far": (0, _bandit(("pkg/fetch.py", 200))), "N-a": (0, _bandit())}
+    run_dir = H.run_sast(tool="bandit", binary="/x/bandit", runner=_fake(outputs, []), **kw)
+    rows = _rows(run_dir)
+    assert (rows["P4-near"]["score"], rows["P4-near"]["recall_rule"], rows["P4-near"]["recall_v0"]) == (1.0, "lines20-v0", 1)
+    assert (rows["P4-far"]["score"], rows["P4-far"]["recall_rule"], rows["P4-far"]["recall_v0"]) == (0.0, "lines20-v0", 0)
+    s = _summary_of(run_dir)
+    assert (s["recall"], s["recall_v0"], s["recall_rule"], s["rule_versions"]) == (0.5, 0.5, "lines20-v0", {"recall_rule": ["lines20-v0"]})
+    assert s["no_credit_zone"] == []
+
+
+def test_k21_one_baseline_run_under_two_recall_rules_is_refused(tmp_path: Path, zone_verifier):
+    """Task dirs of both kinds in one split (a rebuild that stopped half way): the run's recall
+    would pool two rules. The rows are kept; the run is refused."""
+    kw = _world(tmp_path, ["P4-new", "P4-old", "N-a"], extra={"P4-new": ZONES})
+    outputs = {"P4-new": (0, _bandit(("pkg/fetch.py", 44))), "P4-old": (0, _bandit(("pkg/fetch.py", 60))), "N-a": (0, _bandit())}
+    with pytest.raises(R.CalibError, match="different rules.*recall_rule"):
+        H.run_sast(tool="bandit", binary="/x/bandit", runner=_fake(outputs, []), **kw)
+    (run_dir,) = [d for d in kw["out"].iterdir() if d.is_dir()]
+    s = _summary_of(run_dir)
+    assert s["rule_versions"] == {"recall_rule": ["function-v1", "lines20-v0"]} and s["recall_rule"] is None
+    assert s["mixed_rules"] == ["recall_rule: ['function-v1', 'lines20-v0']"] and len(_rows(run_dir)) == 3
+    assert "TWO RECALL RULES" in (run_dir / "report.md").read_text()
+
+
+def test_k21_a_task_with_zones_is_never_graded_by_a_verifier_that_has_none(tmp_path: Path, monkeypatch, zone_verifier):
+    """The scorer uses the verifier's zone functions. Where they are missing, or do not agree with
+    the task or with each other, the task is an error: falling back to plus or minus 20 lines would
+    score the baseline by another rule than the task carries, under the new rule's name."""
+    kw = _world(tmp_path, ["P4-zoned", "P4-claims-zones", "P4-old"],
+                extra={"P4-zoned": ZONES, "P4-claims-zones": {"recall_rule": "function-v1"}})
+    outputs = {tid: (0, _bandit(("pkg/fetch.py", 44))) for tid in ("P4-zoned", "P4-claims-zones", "P4-old")}
+    task = lambda tid: json.loads((kw["tasks_dir"] / tid / "task.json").read_text())  # noqa: E731
+    scan = lambda tid: H.scan_task(task(tid), tool="bandit", work=kw["work"], binary="/x/bandit", runner=_fake(outputs, []))  # noqa: E731
+    assert scan("P4-zoned")["score"] == 1.0
+    # the task says function-v1 and has no zones: the verifier grades it by the old rule, which is not the rule it carries
+    row = scan("P4-claims-zones")
+    assert row["score"] is None and row["error"].startswith("recall_rule_mismatch") and "lines20-v0" in row["error"]
+    # the verifier's two accounts of one report disagree
+    real = H.verify.recall_facts
+    monkeypatch.setattr(H.verify, "recall_facts", lambda report, t: {**real(report, t), "score": 0, "class_findings_hit": 0})
+    row = scan("P4-zoned")
+    assert row["score"] is None and row["error"].startswith("recall_graders_disagree")
+    monkeypatch.setattr(H.verify, "recall_facts", lambda report, t: {"recall_rule": "function-v1"})
+    assert scan("P4-zoned")["error"].startswith("recall_facts_unusable")
+    # a verifier from before K21
+    for name in ZONE_NAMES:
+        monkeypatch.delattr(H.verify, name)
+    row = scan("P4-zoned")
+    assert row["score"] is None and row["error"].startswith("zone_rule_unavailable") and row["recall_rule"] is None
+    row = scan("P4-old")
+    assert (row["score"], row["recall_rule"], row["recall_v0"], row["error"]) == (1.0, "lines20-v0", 1, "")
+
+
+def test_k21_an_agent_run_and_a_baseline_run_under_different_recall_rules_are_not_compared(tmp_path: Path):
+    """calib-compare reads each run's `rule_versions.recall_rule`, which calib-sast writes too."""
+    kw = _world(tmp_path, ["P4-a", "N-a"])
+    run_dir = H.run_sast(tool="bandit", binary="/x/bandit", runner=_fake({"P4-a": (0, _bandit()), "N-a": (0, _bandit())}, []), **kw)
+    assert R.run_recall_rules(run_dir) == ["lines20-v0"]
+
+    def agent_run(name: str, rule: str) -> Path:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "samples.jsonl").write_text(json.dumps({"task_id": "P4-a", "passed": True}) + "\n")
+        (d / "summary.json").write_text(json.dumps({"rule_versions": {"fix_rule": ["fail-to-pass-v1"], "recall_rule": [rule]}}))
+        return d
+
+    with pytest.raises(R.CalibError, match="different recall rules"):
+        R.run_compare(str(agent_run("agent-zones", "function-v1")), str(run_dir), log=None)
+    res = R.run_compare(str(agent_run("agent-old", "lines20-v0")), str(run_dir), log=None)
+    assert res["n"] == 1 and res["recall_rule"] == "lines20-v0"
