@@ -73,7 +73,7 @@ from ..metrics import fmt_ci, pass_all_k, pass_at_k, wilson_ci
 from ..registry import canary as registry_canary
 from ..run import RESULTS, git_sha, make_run_id, toolkit_version
 from . import UNSCORED_REASONS as VERIFIER_UNSCORED_REASONS
-from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, EVAL_ID, HARBOR_VERSION, NO_ANSWER_PREFIX, NO_TEST_RAN,
+from . import (CALIB_DIR, CANDIDATES_FILE, CLASS_NAME, COMMANDS_JSON, EVAL_ID, HARBOR_VERSION, NO_ANSWER_PREFIX, NO_TEST_RAN,
                NOT_APPLICABLE, REASON_RC_PREFIX, REGISTRY_FILE, REPO, REWARD_DIMENSIONS, SELECTION_FILE, TASKS_DIR,
                TASKS_JSONL, UNSCORED_PREFIX)
 from . import split as splitmod
@@ -370,6 +370,58 @@ def _answer_from_report(trial_dir: Path) -> Optional[Dict]:
     return None
 
 
+#: K20. The lists the gate measures for a positive, kept in the task dir for the verifier that
+#: grades an answer; `task_key` leaves this one file out, so writing it does not make the evidence
+#: that produced it stale.
+FIX_LISTS_FILE = "tests/fail_to_pass.json"
+FIX_RULE = "fail-to-pass-v1"
+#: The task's current evidence key, written into a run copy of the task so the verifier can refuse
+#: a list measured on other files (test.sh reads it into SA_TASK_KEY).
+TASK_KEY_FILE = "tests/task_key"
+
+
+def _fix_test_facts(commands_file: Path) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """(`fix_test.outcomes`, `fix_rule`) from a trial's commands.json; (None, None) when the file
+    or the record is not there or not of that shape (an older verifier, a negative)."""
+    try:
+        doc = json.loads(Path(commands_file).read_text())
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(doc, dict):
+        return None, None
+    rec = doc.get("fix_test")
+    out = rec.get("outcomes") if isinstance(rec, dict) else None
+    ok = isinstance(out, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in out.items())
+    rule = doc.get("fix_rule") if isinstance(doc.get("fix_rule"), str) else None
+    return (dict(out) if ok else None), rule
+
+
+def fix_lists(nop: Optional[Dict], oracle: Optional[Dict]) -> Optional[Dict[str, List[str]]]:
+    """K20: {"fail_to_pass": tests that pass with the reference fix and did not without it,
+    "pass_to_pass": tests of the fix-test files that pass on both legs}, sorted; None when either
+    leg recorded no per-test outcomes (then the whole-command rules still judge the task)."""
+    a, b = (nop or {}).get("fix_outcomes"), (oracle or {}).get("fix_outcomes")
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return None
+    p_nop = {t for t, v in a.items() if v == "passed"}
+    p_or = {t for t, v in b.items() if v == "passed"}
+    return {"fail_to_pass": sorted(p_or - p_nop), "pass_to_pass": sorted(p_or & p_nop)}
+
+
+def write_fix_lists(task_dir: Path, key: str, lists: Optional[Dict[str, List[str]]]) -> str:
+    """Write (or, for `lists` None, remove) the task's fail_to_pass.json -> its sha256, "" when
+    removed. The file names the evidence key the legs ran under."""
+    path = Path(task_dir) / FIX_LISTS_FILE
+    if lists is None:
+        path.unlink(missing_ok=True)
+        return ""
+    text = json.dumps({"version": 1, "rule": FIX_RULE, "task_key": key, "fail_to_pass": lists["fail_to_pass"],
+                       "pass_to_pass": lists["pass_to_pass"]}, indent=1, sort_keys=True) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> List[Dict]:
     """Harbor `<job>/result.json` (JobResult) -> one record per trial, in Inspect's Score shape (A7):
     {task_id, trial, trial_name, value (= rewards dict), rewards, answer, explanation, metadata,
@@ -417,6 +469,7 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
         no_answer, no_answer_reason = no_answer_state(details)
         info = tr.get("agent_info") or {}
         diff_file = job_dir / trial_name / "verifier" / "agent.diff"
+        fix_outcomes, fix_rule = _fix_test_facts(job_dir / trial_name / "verifier" / COMMANDS_JSON)
         out.append({
             "task_id": task_id, "trial": counter[task_id], "trial_name": trial_name,
             "value": rewards, "rewards": rewards,
@@ -431,6 +484,9 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
             "details": details,
             # bytes of the diff the verifier captured (K4), None when Harbor kept no such file
             "agent_diff_bytes": diff_file.stat().st_size if diff_file.is_file() else None,
+            # K20: the fix test's per-test outcomes ({id: passed|failed|error|skipped}), None when the
+            # verifier recorded none; and the rule that decided the fix criterion
+            "fix_outcomes": fix_outcomes, "fix_rule": fix_rule,
             "cost_usd": float(ar.get("cost_usd") or 0.0),
             "tokens": {"input": int(ar.get("n_input_tokens") or 0), "cache": int(ar.get("n_cache_tokens") or 0),
                        "output": int(ar.get("n_output_tokens") or 0)},
@@ -1228,10 +1284,32 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
                             "reference_scope": criterion_fact(o, "diff_in_scope")["score"]})
             ref_fix = ref["score"]
             reasons += _leg_reasons(o, "oracle", t.is_negative, False)[0]
+        lists = fix_lists(n, o) if not t.is_negative else None
+        if lists is not None:
+            # K20: the fix part is judged per test. The whole-command reasons give way to the lists;
+            # stopped runs, harness reasons and everything about the suite stay as they are.
+            reasons = [r for r in reasons if r not in _WHOLE_COMMAND_REASONS]
+            details.pop("recall_only", None)
+            details.update({"f2p": len(lists["fail_to_pass"]), "p2p": len(lists["pass_to_pass"]), "fix_rule": FIX_RULE})
+            h = criterion_fact(n, "hidden_test_passes")
+            if lists["fail_to_pass"]:
+                if h["state"] == "ran" and h["rc"] not in (0, 1):      # K16: could not be collected before the fix
+                    details["recall_only"] = True
+            elif lists["pass_to_pass"]:
+                reasons.append("noop_passes")                          # what passes with the fix passed without it
+            elif o.get("fix_outcomes"):
+                reasons.append("reference_fails")                      # tests ran with the fix; none of them passed
+            else:
+                reasons.append("no_test_ran")
         out.append(ValidityResult(task_id=t.task_id, eval_id=t.eval_id, valid=not reasons, noop_fix=noop_fix,
                                   reference_fix=ref_fix, reason=",".join(dict.fromkeys(reasons)), mode="harbor",
                                   details=details))
     return out
+
+
+#: The reasons the whole fix-test command gave before K20; with per-test outcomes on both legs the
+#: lists decide in their place.
+_WHOLE_COMMAND_REASONS = frozenset({"noop_passes", "reference_fails", "noop_collection_error", "no_test_ran"})
 
 
 #: Docker's build cache outlives Harbor's `down --rmi local` (which removes only the task image):
@@ -1309,6 +1387,8 @@ def task_key(task_dir: Path) -> str:
     root, h = Path(task_dir), hashlib.sha256()
     for f in sorted(x for x in root.rglob("*") if x.is_file()):
         if "__pycache__" in f.parts or f.suffix == ".pyc":
+            continue
+        if f.relative_to(root).as_posix() in (FIX_LISTS_FILE, TASK_KEY_FILE):   # K20: derived from the evidence, not an input to it
             continue
         data = f.read_bytes()
         h.update(f"{f.relative_to(root).as_posix()}\0{len(data)}\0".encode())
@@ -1544,6 +1624,7 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
             for tid in chunk:
                 src, dst = Path(tasks_dir) / tid, dataset / tid
                 shutil.copytree(src, dst, dirs_exist_ok=True)
+                (dst / FIX_LISTS_FILE).unlink(missing_ok=True)   # K20: the gate measures the lists; its legs never grade by them
                 tags[tid] = image_tag(src)
                 (dst / "task.toml").write_text(with_docker_image((src / "task.toml").read_text(), tags[tid]))
 
@@ -1588,6 +1669,8 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
         with evidence_path.open("a") as fh:               # after every batch: a stopped run keeps it
             for tid in chunk:
                 nop, ora = batch_recs["nop"].get(tid), batch_recs["oracle"].get(tid)
+                if not by_id[tid].is_negative and (Path(tasks_dir) / tid).is_dir():   # K20: measured, so kept with the task
+                    write_fix_lists(Path(tasks_dir) / tid, keys[tid], fix_lists(nop, ora))
                 # the key was taken before the batch: a dir edited while it ran is evidence of neither version
                 unchanged = task_key(Path(tasks_dir) / tid) == keys[tid]
                 fh.write(json.dumps({"task_id": tid, "key": keys[tid], "run_id": run_id, "at": now, "nop": nop,

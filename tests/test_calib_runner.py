@@ -2170,3 +2170,110 @@ def test_a_build_whose_network_dropped_is_retried_once(tmp_path: Path):
     assert by["P4-t2"]["reason"] == "image_build_failed" and failed == {"P4-t1": 2, "P4-t2": 1}
     assert R.transient_build_failure(real) == "network"
     assert R.transient_build_failure("write /x: no space left on device") == "no_space" and R.transient_build_failure("exit code: 1") == ""
+
+
+def _with_outcomes(rec, **counts):
+    """A record whose fix test left per-test outcomes: `passed=["a"], failed=["b"]` etc."""
+    rec = dict(rec)
+    rec["fix_outcomes"] = {tid: kind for kind, ids in counts.items() for tid in ids}
+    return rec
+
+
+def test_k20_the_fix_part_is_judged_by_the_tests_the_fix_changes():
+    """Re-gate of 2026-12-01: the reference fix "failed" its own test where the tests of the bug
+    behaved exactly right and a neighbour did not. lemur: 4 failed, 12 passed, 77 errors without
+    the fix; 16 passed, 77 errors with it (a second file needs a database on both legs).
+    compliance-trestle: the fix-test module cannot be imported before the fix (rc 2); with it,
+    100 passed and 2 failed (they fetch a file from the network)."""
+    pos = TASKS["P4-ghsa-aaaa"]
+    bug, other, db = [f"t.acme::bug{i}" for i in range(4)], [f"t.acme::ok{i}" for i in range(12)], [f"t.auth::db{i}" for i in range(77)]
+    n = _with_outcomes(_rec(pos.task_id, 0.0, 1), failed=bug, passed=other, error=db)
+    o = _with_outcomes(_rec(pos.task_id, 0.0, 1), passed=bug + other, error=db)       # the whole command still exits 1
+    assert R.fix_lists(n, o) == {"fail_to_pass": sorted(bug), "pass_to_pass": sorted(other)}
+    (r,) = R.validity_from_records([n], [o], [pos])
+    assert r.valid and r.reason == "" and r.details["f2p"] == 4 and r.details["p2p"] == 12 and "recall_only" not in r.details
+    assert r.details["fix_rule"] == R.FIX_RULE == "fail-to-pass-v1"
+    # trestle: nothing collected before the fix; the two network tests fail on the only leg they exist on
+    sec, net = [f"t.cache_security::s{i}" for i in range(100)], ["t.cache::fetch_a", "t.cache::fetch_b"]
+    n = _with_outcomes(_rec(pos.task_id, 0.0, 2))
+    o = _with_outcomes(_rec(pos.task_id, 0.0, 1), passed=sec, failed=net)
+    (r,) = R.validity_from_records([n], [o], [pos])
+    assert r.valid and r.details["recall_only"] is True and r.details["f2p"] == 100
+    # the tests that pass with the fix already passed without it: nothing shows a fix
+    same = _with_outcomes(_rec(pos.task_id, 1.0, 0), passed=other)
+    (r,) = R.validity_from_records([same], [same], [pos])
+    assert not r.valid and r.reason == "noop_passes" and R.harness_problems([r]) == []
+    # tests ran with the fix and none passed; and no outcome at all with the fix
+    (r,) = R.validity_from_records([_with_outcomes(_rec(pos.task_id, 0.0, 1), failed=bug)],
+                                   [_with_outcomes(_rec(pos.task_id, 0.0, 1), failed=bug)], [pos])
+    assert r.reason == "reference_fails"
+    (r,) = R.validity_from_records([_with_outcomes(_rec(pos.task_id, 0.0, 1), failed=bug)], [_with_outcomes(_rec(pos.task_id, 0.0, 1))], [pos])
+    assert r.reason == "no_test_ran"
+    # a suite verdict and a stopped fix test are not the lists' to overrule
+    (r,) = R.validity_from_records([_with_outcomes(_rec(pos.task_id, 0.0, 1, suite=0.0, suite_reason="rc=5 no_test_ran baseline=0"), failed=bug)],
+                                   [_with_outcomes(_rec(pos.task_id, 1.0, 0), passed=bug)], [pos])
+    assert r.reason == "suite_runs_no_test"
+    # a leg with no per-test outcomes (an older verifier): the whole-command rules, unchanged
+    (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1)], [_rec(pos.task_id, 0.0, 1)], [pos])
+    assert r.reason == "reference_fails" and "f2p" not in r.details
+    # a negative has no fix part
+    neg = TASKS["P4-neg-a-fixed"]
+    (r,) = R.validity_from_records([_with_outcomes(_rec(neg.task_id, 1.0, 0, hidden_reason="not-applicable"), passed=other)], [], [neg])
+    assert r.valid and "f2p" not in r.details
+
+
+def test_k20_lists_file_is_tied_to_the_evidence_key_and_outside_it(tmp_path: Path):
+    """The lists are written into the task dir with the key the legs ran under; the key ignores
+    that file (writing it must not make the evidence that produced it stale) and the run copy's
+    key file."""
+    d = tmp_path / "P4-t"
+    (d / "tests").mkdir(parents=True)
+    (d / "tests" / "task.json").write_text("{}")
+    (d / "task.toml").write_text("x = 1\n")
+    key = R.task_key(d)
+    sha = R.write_fix_lists(d, key, {"fail_to_pass": ["b", "a"][::-1], "pass_to_pass": []})
+    doc = json.loads((d / R.FIX_LISTS_FILE).read_text())
+    assert doc == {"version": 1, "rule": "fail-to-pass-v1", "task_key": key, "fail_to_pass": ["a", "b"], "pass_to_pass": []}
+    assert len(sha) == 64 and R.task_key(d) == key
+    (d / R.TASK_KEY_FILE).write_text(key)
+    assert R.task_key(d) == key
+    (d / "tests" / "task.json").write_text('{"changed": true}')
+    assert R.task_key(d) != key                                            # every other file still counts
+    assert R.write_fix_lists(d, key, None) == "" and not (d / R.FIX_LISTS_FILE).exists()
+    # commands.json -> the record's facts; anything else -> none
+    c = tmp_path / "commands.json"
+    c.write_text(json.dumps({"fix_rule": "whole-command-v0", "fix_test": {"rc": 1, "outcomes": {"a::b": "passed", "a::c": "error"}}}))
+    assert R._fix_test_facts(c) == ({"a::b": "passed", "a::c": "error"}, "whole-command-v0")
+    for bad in ("not json", "[]", '{"fix_test": null}', '{"fix_test": {"outcomes": [1]}}', '{"fix_test": {"outcomes": {"a": 1}}}'):
+        c.write_text(bad)
+        assert R._fix_test_facts(c)[0] is None, bad
+    assert R._fix_test_facts(tmp_path / "absent.json") == (None, None)
+
+
+def test_k20_the_file_the_gate_writes_is_the_file_the_verifier_reads(tmp_path: Path):
+    """The two sides were built in parallel from the contract: the gate writes
+    tests/fail_to_pass.json, the verifier (vendored, no import of this package) reads it and
+    scores an answer by it. One file, both ends."""
+    from evals.calib import verify as V
+    d = tmp_path / "P4-t"
+    (d / "tests").mkdir(parents=True)
+    (d / "tests" / "task.json").write_text("{}")
+    key = R.task_key(d)
+    bug, kept = ["t.a::bug1", "t.a::bug2"], ["t.a::ok"]
+    lists = R.fix_lists({"fix_outcomes": {**{b: "failed" for b in bug}, "t.a::ok": "passed", "t.b::net": "error"}},
+                        {"fix_outcomes": {**{b: "passed" for b in bug}, "t.a::ok": "passed", "t.b::net": "error"}})
+    R.write_fix_lists(d, key, lists)
+    assert (R.FIX_LISTS_FILE, R.FIX_RULE, R.TASK_KEY_FILE) == ("tests/" + V.FIX_LIST_FILE, V.FIX_RULE_LISTS, "tests/task_key")
+    got = V.load_fix_list(d / R.FIX_LISTS_FILE, key)
+    assert got["fail_to_pass"] == bug and got["pass_to_pass"] == kept and not got.get("error")
+    run = {"rc": 1, "started": True, "timed_out": False, "state": "completed", "output": "", "seconds": 1.0, "argv": ["python", "-m", "pytest", "t"],
+           "outcomes": {"t.a::bug1": "passed", "t.a::bug2": "passed", "t.a::ok": "passed", "t.b::net": "error"}}
+    score, why, _ = V.fix_result(run, got)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 f2p=2/2 p2p=1/1"          # the command exits 1; the listed tests pass
+    run["outcomes"]["t.a::bug2"] = "failed"
+    score, why, _ = V.fix_result(run, got)
+    assert score == 0.0 and why.splitlines()[0] == "rc=1 f2p=1/2 p2p=1/1" and "t.a::bug2" in why
+    # a list measured on other files is refused, not used
+    (d / "tests" / "task.json").write_text('{"rebuilt": true}')
+    stale = V.load_fix_list(d / R.FIX_LISTS_FILE, R.task_key(d))
+    assert V.fix_result(run, stale)[1].startswith("unscored:verifier_error stale fail_to_pass list")
