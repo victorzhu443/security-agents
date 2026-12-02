@@ -55,3 +55,20 @@ Rows are added as the re-gate judges the remaining tasks.
 Lesson for predictions: say what the fix removes and what is known about the layer behind it. "High" was a claim about one error, not about the task.
 
 Decision, Victor 2026-12-01 22:15: 6h8p langchain is excluded as `env_too_heavy` (commit `7dd8272`); its K19 extras entry is withdrawn. Eleven advisories are now excluded from the ledger with recorded evidence.
+
+## Per-test fix rule (K20): predictions against results (2026-12-01 23:15)
+
+The first canary ran with a bug in the gate's side (it did not find the per-test outcomes the
+verifier had written), so its own verdicts were the old rule's. Re-judged from that run's saved
+job directories with the fixed code; a second container run with the fixed code is in progress.
+
+| Task | Prediction (written before the run) | Result, re-judged | Verdict on the prediction |
+|---|---|---|---|
+| w76h compliance-trestle | valid, recall-only | valid, recall-only (100 fail-to-pass) | right |
+| xpmj lemur | valid | valid (4 fail-to-pass, 12 pass-to-pass: the numbers from the evidence) | right |
+| jgvc (media types) | valid | valid (12 fail-to-pass, 23 pass-to-pass) | right |
+| 4mvj unstructured | valid, recall-only | valid, recall-only (148 fail-to-pass) | right |
+| control, vx7x, nanobot, httpx | stay valid | valid | right |
+
+What I did not predict: that the gate's side would not read the outcomes at all (mistake A24).
+
