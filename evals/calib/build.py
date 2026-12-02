@@ -5,7 +5,7 @@ One candidate (a W-A `Candidate.to_record()` dict, co-selected at step 2) become
     evals/calib/egress/tasks/<task_id>/
     ├── instruction.md            the one generic review text (class-blind by construction)
     ├── task.toml                 Harbor schema 1.4; [metadata] = the task record + build facts
-    ├── task.json                 the Task record + fix_hunks / dependency_cutoff (also under tests/)
+    ├── task.json                 the Task record + fix_hunks / fix_zones / dependency_cutoff (also under tests/)
     ├── environment/Dockerfile    python:<minor>-slim; clone at vuln_commit at BUILD time; date-pinned
     │                             `uv pip install --system --exclude-newer=<fix-commit date>`; RewardKit in
     │                             its own venv (/opt/rewardkit); then a FRESH single-commit history
@@ -47,10 +47,12 @@ candidate's `repo_url` (tests use fake repos in tmp). Never imports `harbor`.
 """
 from __future__ import annotations
 
+import ast
 import configparser
 import dataclasses
 import datetime as dt
 import base64
+import io
 import json
 import os
 import re
@@ -58,7 +60,9 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tokenize
 import tomllib
+import warnings
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -105,6 +109,7 @@ __all__ = ["resolve_commits", "changed_files", "detect_library", "hidden_patch",
            "fix_test_argv", "fix_test_modules", "fix_tests_dir", "suite_has_tests", "suite_test_argv", "python_requires", "image_recipe", "dockerfile",
            "task_toml", "instruction_text", "build_task", "build_all", "write_tasks_jsonl",
            "load_calib_repos", "load_base_digests", "write_base_digests", "is_test_path", "parse_hunks", "fix_hunks", "commit_date",
+           "parse_patch", "fix_changes", "file_zones", "merge_zones", "credit_zones", "RECALL_RULE",
            "verifier_vendored", "APT_LINE", "task_record", "write_task_dir", "fix_refs_of", "resolve_fix_refs",
            "fix_span", "resolve_fix_span", "clone_candidate", "Excluded", "CloneFailed", "FixUnmerged", "FixAmbiguous"]
 
@@ -499,51 +504,331 @@ def reference_patch(repo: Path, vuln: str, fix: str, fix_files: Sequence[str]) -
     return _diff(repo, vuln, fix, fix_files)
 
 
-_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
-def parse_hunks(patch: str) -> Dict[str, List[List[int]]]:
-    """{path at the vulnerable commit: [[start, end], ...]} from the `@@ -a,b +c,d @@` headers of
-    a unified diff: OLD-side ranges, 1-based and inclusive, the lines of the tree the agent sees
-    (CONTRACTS.md K5). A pure insertion after line `a` (`b == 0`) is `[max(a, 1), max(a, 1)]`; a
-    file the diff creates has no entry; a renamed file is keyed by its old path. The new side was
-    recorded until 2026-11-30: lines added above a hunk moved its range, and a finding at the
-    centre of a real fix hunk was a miss for 19 of 480 hunks."""
-    out: Dict[str, List[List[int]]] = {}
+def parse_patch(patch: str) -> Dict[str, List[Dict[str, Any]]]:
+    """{path at the vulnerable commit: [hunk, ...]} of a unified diff, hunks in the diff's order.
+    A hunk is `{"range": [start, end], "new_path": str, "runs": [run, ...]}`:
+
+    - `range`: the OLD-side range of its `@@ -a,b +c,d @@` header, 1-based and inclusive, the
+      lines of the tree the agent sees, context lines included (CONTRACTS.md K5). A pure
+      insertion after line `a` (`b == 0`) is `[max(a, 1), max(a, 1)]`.
+    - `new_path`: the file's path once the fix is in ("" when the fix deletes it).
+    - a `run` is one block of changed lines, `{"after": n, "old": [[line, text], ...], "new":
+      [[line, text], ...]}`: the removed lines by their number in the old file, the added lines
+      by their number in the new one, and `after`, the old line the block follows (0 at the top
+      of the file). An insertion has an empty `old`.
+
+    A file the diff creates has no entry; a renamed file is keyed by its old path. The new side
+    was recorded as the range until 2026-11-30: lines added above a hunk moved it, and a finding
+    at the centre of a real fix hunk was a miss for 19 of 480 hunks."""
+    out: Dict[str, List[Dict[str, Any]]] = {}
     current: Optional[str] = None
+    new_path = ""
+    runs: Optional[List[Dict[str, Any]]] = None   # of the current hunk; None for a file with no old path
+    run: Optional[Dict[str, Any]] = None
     old_left = new_left = 0                       # lines of the current hunk still to come
+    old_no = new_no = 0                           # the number the next old / new line has
     for line in patch.split("\n"):
         if old_left > 0 or new_left > 0:          # hunk content: `--- a/x` here is a removed line
-            if line.startswith("-"):
-                old_left -= 1
-            elif line.startswith("+"):
-                new_left -= 1
-            elif not line.startswith("\\"):       # "\ No newline at end of file" counts for neither
-                old_left, new_left = old_left - 1, new_left - 1
+            if line.startswith("\\"):             # "\ No newline at end of file" counts for neither
+                continue
+            if line.startswith("-") or line.startswith("+"):
+                if run is None:
+                    run = {"after": old_no - 1, "old": [], "new": []}
+                    if runs is not None:
+                        runs.append(run)
+                if line.startswith("-"):
+                    run["old"].append([old_no, line[1:]])
+                    old_left, old_no = old_left - 1, old_no + 1
+                else:
+                    run["new"].append([new_no, line[1:]])
+                    new_left, new_no = new_left - 1, new_no + 1
+            else:
+                run = None
+                old_left, new_left, old_no, new_no = old_left - 1, new_left - 1, old_no + 1, new_no + 1
             continue
         if line.startswith("diff --git "):
-            current = None
+            current, new_path = None, ""
         elif line.startswith("--- "):
             name = line[4:].split("\t", 1)[0]
             current = name[2:] if name.startswith("a/") else None      # /dev/null: the fix creates the file
+        elif line.startswith("+++ "):
+            name = line[4:].split("\t", 1)[0]
+            new_path = name[2:] if name.startswith("b/") else ""       # /dev/null: the fix deletes the file
         else:
             m = _HUNK.match(line)
             if m:
-                start = int(m.group(1))
+                start, new_start = int(m.group(1)), int(m.group(3))
                 old_left = int(m.group(2)) if m.group(2) is not None else 1
-                new_left = int(m.group(3)) if m.group(3) is not None else 1
+                new_left = int(m.group(4)) if m.group(4) is not None else 1
+                # `-a,0` and `+c,0` name the line BEFORE the place: the next line is one further
+                old_no = start if old_left else start + 1
+                new_no = new_start if new_left else new_start + 1
+                run, runs = None, None
                 if current is not None:
                     first = max(start, 1)
-                    out.setdefault(current, []).append([first, first + max(old_left, 1) - 1])
+                    runs = []
+                    out.setdefault(current, []).append({"range": [first, first + max(old_left, 1) - 1],
+                                                        "new_path": new_path, "runs": runs})
     return out
 
 
-def fix_hunks(repo: Path, vuln: str, fix: str, paths: Sequence[str]) -> Dict[str, List[List[int]]]:
-    """`parse_hunks` of `git diff --find-renames <vuln> <fix> -- <paths>`. `paths` holds both
+def parse_hunks(patch: str) -> Dict[str, List[List[int]]]:
+    """{path at the vulnerable commit: [[start, end], ...]}: the old-side ranges of `parse_patch`,
+    the one parser (CONTRACTS.md K5)."""
+    return {f: [list(h["range"]) for h in hunks] for f, hunks in parse_patch(patch).items()}
+
+
+def fix_changes(repo: Path, vuln: str, fix: str, paths: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """`parse_patch` of `git diff --find-renames <vuln> <fix> -- <paths>`. `paths` holds both
     names of a renamed file, so the pair is found and its hunks are the changed lines under the
     old name; without detection the old file is one whole-file deletion and every line of it
     would be a hit."""
-    return parse_hunks(_diff(repo, vuln, fix, paths, renames=True))
+    return parse_patch(_diff(repo, vuln, fix, paths, renames=True))
+
+
+def fix_hunks(repo: Path, vuln: str, fix: str, paths: Sequence[str]) -> Dict[str, List[List[int]]]:
+    """The old-side ranges of `fix_changes`: `task.json` `fix_hunks` (K5)."""
+    return {f: [list(h["range"]) for h in hunks] for f, hunks in fix_changes(repo, vuln, fix, paths).items()}
+
+
+# --------------------------------------------------------------------- where a finding counts (K21)
+
+#: The name of the rule that turns the reference fix into the place a finding is credited. The
+#: rule before it, every hunk of `fix_hunks` plus or minus 20 lines, is `lines20-v0` (K21).
+RECALL_RULE = "function-v1"
+#: Lines each side of a change that no function encloses; of a hunk in a file `ast` cannot parse.
+ZONE_LINES_PAD = 5
+ZONE_FALLBACK_PAD = 20
+#: A file with one of these names holds a version string: none of its hunks is the bug.
+VERSION_FILES = ("__version__.py", "_version.py", "version.py")
+UNCREDITED_REASONS = ("version_file", "init_imports_only", "whitespace_comment_or_import_only")
+#: A merged zone has the least exact kind of its parts.
+_ZONE_KINDS = ("fallback", "lines", "function")
+_IMPORT_LINE = re.compile(r"^(import\s+\S|from\s+\S+\s+import\s)")
+
+
+def _show_bytes(repo: Path, commit: str, path: str) -> Optional[bytes]:
+    """The file as stored: `ast` reads the encoding line itself, and a file that is not UTF-8
+    must not stop the build."""
+    r = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=str(repo), capture_output=True, timeout=600)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _parse_python(data: Optional[bytes]) -> Optional[ast.AST]:
+    """`ast.parse` of a file's bytes; None when the Python that builds cannot parse it (Python 2
+    source, a newer syntax, a template). The file is read, never run."""
+    if data is None:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")       # the project's SyntaxWarnings are not the build's to print
+            return ast.parse(data)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+def _def_spans(tree: ast.AST) -> List[Tuple[int, int, str]]:
+    """(first line, last line, qualified name) of every `def` and `async def`, decorators
+    included. Names are Python's own: `Outer.Inner.method`, `outer.<locals>.inner`."""
+    out: List[Tuple[int, int, str]] = []
+    stack: List[Tuple[ast.AST, str]] = [(tree, "")]
+    while stack:                                  # no recursion: a deep expression must not end the build
+        node, prefix = stack.pop()
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = prefix + child.name
+                first = min([child.lineno] + [d.lineno for d in child.decorator_list])
+                out.append((first, child.end_lineno or child.lineno, name))
+                stack.append((child, name + ".<locals>."))
+            elif isinstance(child, ast.ClassDef):
+                stack.append((child, prefix + child.name + "."))
+            else:
+                stack.append((child, prefix))
+    return out
+
+
+def _assigns_all(node: ast.AST) -> bool:
+    """A module-level statement that sets or extends `__all__`."""
+    is_all = lambda t: isinstance(t, ast.Name) and t.id == "__all__"       # noqa: E731
+    if isinstance(node, ast.Assign):
+        return any(is_all(t) for t in node.targets)
+    if isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+        return is_all(node.target)
+    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute):
+        return is_all(node.value.func.value)                               # __all__.append(...), .extend(...)
+    return False
+
+
+class _Side:
+    """What the lines of one side of a diff are, for the not-credited rules: part of an import
+    statement, part of an `__all__` statement, and where a comment starts. Read from the whole
+    file (`ast`, `tokenize`), so the middle line of a parenthesised import is an import; a side
+    that does not parse is judged line by line from its text."""
+
+    def __init__(self, data: Optional[bytes], tree: Optional[ast.AST]):
+        self.parsed = tree is not None and data is not None
+        self.imports: set = set()
+        self.exports: set = set()
+        self.comments: Dict[int, int] = {}
+        if not self.parsed:
+            return
+        other: set = set()                        # lines of simple statements that are not imports
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                self.imports.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+            elif isinstance(node, ast.stmt) and not hasattr(node, "body") and not hasattr(node, "cases"):
+                other.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+        self.imports -= other                     # `import os; os.umask(0)` is code
+        for node in getattr(tree, "body", []):
+            if _assigns_all(node):
+                self.exports.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+        try:
+            for tok in tokenize.tokenize(io.BytesIO(data).readline):
+                if tok.type == tokenize.COMMENT:
+                    self.comments[tok.start[0]] = tok.start[1]
+        except (tokenize.TokenError, SyntaxError, ValueError):
+            pass
+
+    def reexport(self, n: int, text: str) -> bool:
+        """Line `n` is an import or an `__all__` line."""
+        if self.parsed:
+            return n in self.imports or n in self.exports
+        s = text.strip()
+        return bool(_IMPORT_LINE.match(s)) or s.startswith("__all__")
+
+    def code(self, n: int, text: str, *, init: bool = False) -> str:
+        """Line `n` without what the rules do not count: "" for an import, a comment or a blank
+        line (and, with `init`, an `__all__` line); else the line less its comment and trailing
+        space. Leading space stays: indentation is code."""
+        if self.parsed:
+            if n in self.imports or (init and n in self.exports):
+                return ""
+            col = self.comments.get(n)
+            return (text if col is None else text[:col]).rstrip()
+        s = text.strip()
+        if not s or s.startswith("#") or _IMPORT_LINE.match(s) or (init and s.startswith("__all__")):
+            return ""
+        return text.rstrip()
+
+
+def _changes_code(hunk: Dict[str, Any], old: _Side, new: _Side, *, init: bool = False) -> bool:
+    """Some block of the hunk's changed lines differs between the two sides once imports,
+    comments, blank lines and trailing space are set aside."""
+    for run in hunk["runs"]:
+        before = [c for c in (old.code(n, t, init=init) for n, t in run["old"]) if c]
+        after = [c for c in (new.code(n, t, init=init) for n, t in run["new"]) if c]
+        if before != after:
+            return True
+    return False
+
+
+def _uncredited_reason(path: str, hunk: Dict[str, Any], old: _Side, new: _Side) -> str:
+    """Why the hunk is no place for a finding ("" when it is one), K21: every hunk of a version
+    file; a hunk of an `__init__.py` that changes only imports, `__all__` or blank lines; any
+    hunk that changes only whitespace, comments or imports."""
+    base = PurePosixPath(path).name
+    if base in VERSION_FILES:
+        return "version_file"
+    init = base == "__init__.py"
+    if not _changes_code(hunk, old, new):
+        reexports = init and any(side.reexport(n, t) for run in hunk["runs"]
+                                 for side, lines in ((old, run["old"]), (new, run["new"])) for n, t in lines)
+        return "init_imports_only" if reexports else "whitespace_comment_or_import_only"
+    if init and not _changes_code(hunk, old, new, init=True):
+        return "init_imports_only"
+    return ""
+
+
+def merge_zones(zones: Iterable[Sequence[Any]]) -> List[List[Any]]:
+    """`[start, end, kind, name]` zones sorted by line, with zones that overlap or touch (one
+    ends on the line before the next starts) made one: the lines of both, the least exact kind
+    of the two (`fallback`, `lines`, `function`), and the function names joined with `+`. A
+    function inside a function already named adds no name: the outer one is credited whole."""
+    out: List[List[Any]] = []                     # [start, end, kind, [names], last line of its functions]
+    for start, end, kind, name in sorted(zones, key=lambda z: (z[0], -z[1], z[2], z[3])):
+        fn_end = end if kind == "function" else 0
+        if out and start <= out[-1][1] + 1:
+            cur = out[-1]
+            if name and name not in cur[3] and not (kind == "function" and end <= cur[4]):
+                cur[3].append(name)
+            cur[1], cur[4] = max(cur[1], end), max(cur[4], fn_end)
+            cur[2] = min(cur[2], kind, key=_ZONE_KINDS.index)
+        else:
+            out.append([start, end, kind, [name] if name else [], fn_end])
+    return [[s, e, k, "+".join(names)] for s, e, k, names, _ in out]
+
+
+def _window(first: int, last: int, pad: int, n_lines: Optional[int]) -> List[int]:
+    """[first - pad, last + pad] kept inside a file of `n_lines` lines (None: length unknown)."""
+    start = max(first - pad, 1)
+    end = last + pad if n_lines is None else min(last + pad, n_lines)
+    return [start, max(end, start)]
+
+
+def file_zones(path: str, hunks: Sequence[Dict[str, Any]], old: Optional[bytes],
+               new: Optional[bytes]) -> Tuple[List[List[Any]], List[Dict[str, Any]]]:
+    """(zones, uncredited hunks) of one fix file (CONTRACTS.md K21). `hunks` are its
+    `parse_patch` hunks; `old` and `new` its bytes at the vulnerable commit and once fixed
+    (None: not there).
+
+    A hunk the not-credited rules drop is listed `{"file", "range", "reason"}` (`range` is its
+    `fix_hunks` range) and makes no zone. Every other hunk is placed by its changed lines in
+    the old file — the removed lines, and for an insertion the line before it — never by the
+    context lines around them: each innermost `def`/`async def` that holds one is a zone
+    `[first line, last line, "function", qualified name]`, decorators included. A hunk none of
+    whose changed lines is inside a function is `[first changed line - 5, last + 5, "lines",
+    ""]`. When `ast` cannot parse the old file there is no function to find and the hunk keeps
+    the window of the rule before this one: its `fix_hunks` range plus or minus 20,
+    `"fallback"`. Windows stop at the file's ends. Zones are returned merged (`merge_zones`)."""
+    old_tree = _parse_python(old)
+    old_side, new_side = _Side(old, old_tree), _Side(new, _parse_python(new))
+    n_lines = None if old is None else old.count(b"\n") + (1 if old and not old.endswith(b"\n") else 0)
+    spans = _def_spans(old_tree) if old_tree is not None else []
+    zones: List[List[Any]] = []
+    uncredited: List[Dict[str, Any]] = []
+    for hunk in hunks:
+        start, end = hunk["range"]
+        reason = _uncredited_reason(path, hunk, old_side, new_side)
+        if reason:
+            uncredited.append({"file": path, "range": [start, end], "reason": reason})
+            continue
+        if old_tree is None:
+            zones.append(_window(start, end, ZONE_FALLBACK_PAD, n_lines) + ["fallback", ""])
+            continue
+        changed = sorted({n for run in hunk["runs"] for n in ([n for n, _ in run["old"]] or [max(run["after"], 1)])})
+        changed = changed or [start, end]
+        inside = set()
+        for n in changed:
+            holding = [s for s in spans if s[0] <= n <= s[1]]
+            if holding:
+                inside.add(min(holding, key=lambda s: s[1] - s[0]))       # the innermost
+        if inside:
+            zones += [[first, last, "function", name] for first, last, name in inside]
+        else:
+            zones.append(_window(changed[0], changed[-1], ZONE_LINES_PAD, n_lines) + ["lines", ""])
+    return merge_zones(zones), uncredited
+
+
+def credit_zones(repo: Path, vuln: str, fix: str,
+                 hunks: Dict[str, List[Dict[str, Any]]]) -> Tuple[Dict[str, List[List[Any]]], List[Dict[str, Any]]]:
+    """`task.json` `fix_zones` and `uncredited_hunks` (K21) from the `fix_changes` hunks of the
+    fix files: `file_zones` of each, read at `vuln` and, under the name the fix gives it, at
+    `fix`. A file left with no zone has no entry in the first."""
+    zones: Dict[str, List[List[Any]]] = {}
+    uncredited: List[Dict[str, Any]] = []
+    for path in sorted(hunks):
+        if not path.endswith(".py") or not hunks[path]:
+            continue
+        new_path = hunks[path][0]["new_path"]
+        z, u = file_zones(path, hunks[path], _show_bytes(repo, vuln, path),
+                          _show_bytes(repo, fix, new_path) if new_path else None)
+        if z:
+            zones[path] = z
+        uncredited += u
+    return zones, sorted(uncredited, key=lambda x: (x["file"], x["range"]))
 
 
 # --------------------------------------------------------------------- test commands
@@ -1284,20 +1569,35 @@ _METADATA_DROP = ("find", "replace", "hidden_test", "container_test", "repo_path
 
 
 #: Build facts task.json / task.toml [metadata] carry beyond the Task record (A1, A2, A5, A7).
-BUILD_FACT_KEYS = ("fix_hunks", "dependency_cutoff", "base_image", "base_image_digest", "install_mode")
+BUILD_FACT_KEYS = ("fix_hunks", "fix_zones", "recall_rule", "uncredited_hunks", "zone_fallback", "no_credit_zone",
+                   "dependency_cutoff", "base_image", "base_image_digest", "install_mode")
 
 
 def task_record(task: Task, *, fix_hunks: Optional[Dict[str, List[List[int]]]] = None,
                 dependency_cutoff: str = "", review: Optional[Dict[str, int]] = None,
-                base_image: str = "", base_image_digest: str = "", install_mode: str = "uv") -> Dict[str, Any]:
+                base_image: str = "", base_image_digest: str = "", install_mode: str = "uv",
+                fix_zones: Optional[Dict[str, List[List[Any]]]] = None,
+                uncredited_hunks: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """task.json: `Task.to_record()` plus the build facts the verifier and the card need —
     `fix_hunks`, `dependency_cutoff`, `base_image`, `base_image_digest` ("" when unresolved),
     `install_mode`, `review_underspecified`, `review_test_unfair` (the review pair comes from the
-    Task when it has the fields, else from `review`, default -1)."""
+    Task when it has the fields, else from `review`, default -1) — and where a finding counts
+    (K21): `fix_zones` ({file: [[start, end, kind, name], ...]}, only files with a zone),
+    `recall_rule`, `uncredited_hunks` ([{file, range, reason}]), `zone_fallback` (some zone is
+    the old window because its file did not parse) and `no_credit_zone` (a positive left with
+    no zone at all). A negative is written with no hunks and no zones and is never
+    `no_credit_zone`: it has nothing to find."""
     rec: Dict[str, Any] = task.to_record()
     for k in REVIEW_FIELDS:
         rec[k] = int(rec.get(k, (review or {}).get(k, -1)))
     rec["fix_hunks"] = {k: [list(map(int, r)) for r in v] for k, v in (fix_hunks or {}).items()}
+    zones = {k: [[int(z[0]), int(z[1]), str(z[2]), str(z[3])] for z in v] for k, v in (fix_zones or {}).items() if v}
+    rec["fix_zones"] = zones
+    rec["recall_rule"] = RECALL_RULE
+    rec["uncredited_hunks"] = [{"file": str(u["file"]), "range": [int(u["range"][0]), int(u["range"][1])], "reason": str(u["reason"])}
+                               for u in (uncredited_hunks or [])]
+    rec["zone_fallback"] = any(z[2] == "fallback" for v in zones.values() for z in v)
+    rec["no_credit_zone"] = not task.is_negative and not zones
     rec["dependency_cutoff"] = dependency_cutoff
     rec["base_image"] = base_image
     rec["base_image_digest"] = base_image_digest or ""
@@ -1715,9 +2015,13 @@ def _build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: 
     )
     fields.update({k: v for k, v in review.items() if k in _TASK_FIELDS})
     task = Task(**fields)
-    hunks = {f: spans for f, spans in fix_hunks(repo, vuln, fix, all_fix_files + test_files).items() if f in fix_files}
+    changes = {f: hs for f, hs in fix_changes(repo, vuln, fix, all_fix_files + test_files).items() if f in fix_files}
+    hunks = {f: [h["range"] for h in hs] for f, hs in changes.items()}
+    # K21: a finding counts inside the function around the changed lines, not anywhere near a hunk
+    zones, uncredited = credit_zones(repo, vuln, fix, changes)
     record = task_record(task, fix_hunks=hunks, dependency_cutoff=cutoff, review=review,
-                         base_image=base_image, base_image_digest=base_digest, install_mode=install_mode)
+                         base_image=base_image, base_image_digest=base_digest, install_mode=install_mode,
+                         fix_zones=zones, uncredited_hunks=uncredited)
     record["fix_span"] = list(span)                      # the fix commits used, oldest first
     record["fix_refs_unresolved"] = list(unresolved)     # listed refs that name no commit in the repository
     record["fix_on_default_branch"] = on_default_branch(repo, fix)   # False: squashed PR commit or release branch
