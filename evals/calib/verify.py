@@ -1480,15 +1480,20 @@ MAX_FIX_LIST_BYTES = 20_000_000
 def load_fix_list(path: Path, task_key: str = "") -> Optional[Dict[str, Any]]:
     """tests/fail_to_pass.json -> None when the task has none (the gate's own legs, a task not
     gated under K20), else `{"fail_to_pass": [...], "pass_to_pass": [...], "task_key", "key_checked",
-    "error"}`. `error` is "" for a list that can be used, else the words that follow
+    "error", "detail"}`. `error` is "" for a list that can be used, else the words that follow
     `unscored:verifier_error` in the criterion: `stale fail_to_pass list` when `task_key` (the
-    task's current key, from the runner) is given and is not the file's, `fail_to_pass list:
-    <why>` for a file that cannot be read, is not version 1 of this rule, or names no
-    fail-to-pass test. A list that is present is never ignored: there is no fall back to the
-    whole-command reading."""
+    task's current key, from the runner) is not the file's, or is empty (`detail` says which),
+    `fail_to_pass list: <why>` for a file that cannot be read, is not version 1 of this rule, or
+    names no fail-to-pass test. A list that is present is never ignored: there is no fall back
+    to the whole-command reading.
+
+    A list is used only when it is tied to the files being graded (`key_checked` True). One the
+    runner sent no key for cannot be tied to anything, and is as untrustworthy as one measured on
+    other files (K20a; the first build used it and said so, the independent build refused it)."""
     if not os.path.lexists(path):
         return None
-    out: Dict[str, Any] = {"fail_to_pass": [], "pass_to_pass": [], "task_key": "", "key_checked": bool(task_key), "error": ""}
+    out: Dict[str, Any] = {"fail_to_pass": [], "pass_to_pass": [], "task_key": "", "key_checked": False, "error": "",
+                           "detail": ""}
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             raise ValueError("not a regular file")
@@ -1509,8 +1514,12 @@ def load_fix_list(path: Path, task_key: str = "") -> Optional[Dict[str, Any]]:
         out["error"] = "fail_to_pass list: empty fail_to_pass"
     else:
         out.update(fail_to_pass=sorted(set(lists[0])), pass_to_pass=sorted(set(lists[1])), task_key=data["task_key"])
-        if task_key and task_key != data["task_key"]:
-            out["error"] = "stale fail_to_pass list"
+        if not task_key:
+            out.update(error="stale fail_to_pass list", detail="the runner supplied no task key")
+        elif task_key != data["task_key"]:
+            out.update(error="stale fail_to_pass list", detail="the list was measured under another task key")
+        else:
+            out["key_checked"] = True
     return out
 
 
@@ -1540,7 +1549,7 @@ def fix_result(rec: Any, fix_list: Optional[Dict[str, Any]]) -> Tuple[float, str
 
         rc=0 f2p=<n>/<n> p2p=<m>/<m>
         rc=1 f2p=<k>/<n> p2p=<j>/<m>          then up to ten ids that did not pass, one a line
-        unscored:verifier_error stale fail_to_pass list
+        unscored:verifier_error stale fail_to_pass list      then which: no key from the runner, or another key
         unscored:verifier_error fail_to_pass list: <why>
         unscored:verifier_timeout rc=124 | verifier_killed rc=<n> | sandbox_failure rc=127
 
@@ -1551,7 +1560,8 @@ def fix_result(rec: Any, fix_list: Optional[Dict[str, Any]]) -> Tuple[float, str
         return score, why, {"rule": FIX_RULE_COMMAND}
     verdict: Dict[str, Any] = {"rule": FIX_RULE_LISTS, "key_checked": fix_list.get("key_checked")}
     if fix_list.get("error"):
-        return 0.0, unscored("verifier_error") + " " + fix_list["error"], verdict
+        detail = "\n" + fix_list["detail"] if fix_list.get("detail") else ""
+        return 0.0, unscored("verifier_error") + " " + fix_list["error"] + detail, verdict
     if not isinstance(rec, dict) or not isinstance(rec.get("rc"), int) or isinstance(rec.get("rc"), bool):
         return 0.0, unscored("verifier_error") + " no usable fix_test record in commands.json", verdict
     rc = rec["rc"]

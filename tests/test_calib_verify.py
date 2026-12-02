@@ -3147,9 +3147,10 @@ class _K20:
         _git(repo, "clean", "-qfd")
         _image_side(repo, tmp_path / "image")
 
-    def leg(self, edits=None, lists=None, task_key="", raw_list=None, **task_over):
+    def leg(self, edits=None, lists=None, task_key=K20_KEY, raw_list=None, **task_over):
         """One verifier run. `edits`: {path: new text} the agent (or the reference fix) made.
-        `lists`: the content of tests/fail_to_pass.json (None: the gate's own legs carry none)."""
+        `lists`: the content of tests/fail_to_pass.json (None: the gate's own legs carry none).
+        `task_key`: the task's current key as the runner hands it over ("" for none)."""
         self.n += 1
         root = self.tmp / f"leg{self.n}"
         app = root / "app"
@@ -3240,7 +3241,7 @@ def test_k20_an_answer_is_judged_by_the_listed_tests(tmp_path, answer, first, na
     assert why.splitlines()[1:1 + len(named)] == named
     rest = [ln for ln in why.splitlines()[1 + len(named):] if not ln.startswith("(none of the listed ids")]
     assert rest[0].startswith("[fix_test] python -m pytest tests/test_guard.py tests/test_db.py")
-    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is False       # no key was handed over
+    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is True
     assert out["fix_verdict"]["not_passed"] == named and out["fix_test"]["rc"] != 0             # the whole command never exits 0 here
     assert out["snapshot"]["fix_list"]["fail_to_pass"] == K20_F2P
 
@@ -3306,19 +3307,23 @@ def test_k20_ids_are_the_same_in_the_gates_runs_and_the_graded_run(tmp_path):
     assert score == 0.0 and why.splitlines()[0] == "rc=1 f2p=0/3 p2p=0/0" and "none of the listed ids is in this run's outcomes" in why
 
 
-def test_k20_a_stale_list_is_refused(tmp_path, k20_lists):
-    """The list carries the evidence key of the gate run that measured it. The runner hands over
-    the task's current key; a list measured under another is the frozen-list weakness, refused."""
+@pytest.mark.parametrize("task_key,second", [("f" * 48, "the list was measured under another task key"),
+                                             ("", "the runner supplied no task key")])
+def test_k20_a_list_under_another_key_or_under_none_is_refused(tmp_path, k20_lists, task_key, second):
+    """The list carries the evidence key of the gate run that measured it, and the runner hands
+    over the task's current key. A list measured under another key is the frozen-list weakness;
+    one that cannot be tied to the files being graded at all (no key) is no better (K20a: the
+    independent build's reading, taken). Both are refused as stale, saying which."""
     k = _K20(tmp_path)
-    lists = k20_lists
-    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists, task_key="f" * 48)
-    score, why = _fix(out)
-    assert score == 0.0 and why == "unscored:verifier_error stale fail_to_pass list"
-    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is True and out["fix_test"]["rc"] == 1
-    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists, task_key=K20_KEY)
+    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=k20_lists, task_key=task_key)
+    assert _fix(out) == (0.0, "unscored:verifier_error stale fail_to_pass list\n" + second)
+    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is False and out["fix_test"]["rc"] == 1
+    assert out["snapshot"]["fix_list"]["error"] == "stale fail_to_pass list"
+
+
+def test_k20_a_list_under_the_tasks_key_is_used(tmp_path, k20_lists):
+    out = _K20(tmp_path).leg({"pkg/guard.py": GUARD_FIXED}, lists=k20_lists, task_key=K20_KEY)
     assert _fix(out)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1" and out["fix_list_key_checked"] is True
-    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists)                # no key handed over: used, and said
-    assert _fix(out)[0] == 1.0 and out["fix_list_key_checked"] is False
 
 
 @pytest.mark.parametrize("raw,why", [
@@ -3429,9 +3434,14 @@ def test_k20_test_sh_takes_the_task_key_from_the_run_copy(tmp_path, project):
     _git(repo, "checkout", "--", "tests/test_client.py")
     r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
     commands = json.loads((verifier / "commands.json").read_text())
-    assert commands["criteria"]["hidden_test_passes"] == {"score": 0.0, "reasoning": "unscored:verifier_error stale fail_to_pass list"}
-    (tests_dir / "task_key").unlink()                                      # an older runner: no key, the list is used
+    assert commands["criteria"]["hidden_test_passes"] == {
+        "score": 0.0, "reasoning": "unscored:verifier_error stale fail_to_pass list\nthe list was measured under another task key"}
+    (tests_dir / "task_key").unlink()                                      # a runner that sends no key: the list cannot be tied to the task
     _git(repo, "checkout", "--", "tests/test_client.py")
     r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
     commands = json.loads((verifier / "commands.json").read_text())
-    assert commands["fix_list_key_checked"] is False and commands["criteria"]["hidden_test_passes"]["score"] == 1.0
+    assert commands["fix_list_key_checked"] is False and commands["criteria"]["hidden_test_passes"]["reasoning"] == (
+        "unscored:verifier_error stale fail_to_pass list\nthe runner supplied no task key")
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts, SA_TASK_KEY=K20_KEY)       # or the key in the environment
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["fix_list_key_checked"] is True and commands["criteria"]["hidden_test_passes"]["score"] == 1.0
