@@ -1291,11 +1291,16 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
         if lists is not None:
             # K20: the fix part is judged per test. The whole-command reasons give way to the lists;
             # stopped runs, harness reasons and everything about the suite stay as they are.
+            h = criterion_fact(n, "hidden_test_passes")
+            ran_nothing = h["state"] == "ran" and h["no_test"]        # every test skipped, none collected: not a failing test
             reasons = [r for r in reasons if r not in _WHOLE_COMMAND_REASONS]
             details.pop("recall_only", None)
             details.update({"f2p": len(lists["fail_to_pass"]), "p2p": len(lists["pass_to_pass"]), "fix_rule": FIX_RULE})
-            h = criterion_fact(n, "hidden_test_passes")
-            if lists["fail_to_pass"]:
+            if ran_nothing:
+                # "skipped before, passing after" is not "failing before": what un-skips a test may be
+                # something only the maintainers' fix brings. Kept as it was judged before K20.
+                reasons.append("no_test_ran")
+            elif lists["fail_to_pass"]:
                 if h["state"] == "ran" and h["rc"] not in (0, 1):      # K16: could not be collected before the fix
                     details["recall_only"] = True
             elif not o.get("fix_outcomes"):

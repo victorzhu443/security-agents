@@ -2219,6 +2219,10 @@ def test_k20_the_fix_part_is_judged_by_the_tests_the_fix_changes():
     (r,) = R.validity_from_records([_with_outcomes(_rec(pos.task_id, 0.0, 1, suite=0.0, suite_reason="rc=5 no_test_ran baseline=0"), failed=bug)],
                                    [_with_outcomes(_rec(pos.task_id, 1.0, 0), passed=bug)], [pos])
     assert r.reason == "suite_runs_no_test"
+    # every test skipped before the fix and passing after: not a failing test turned passing (as before K20)
+    (r,) = R.validity_from_records([_with_outcomes(_rec(pos.task_id, 0.0, 0, hidden_reason="rc=0 no_test_ran\n3 skipped"), skipped=bug)],
+                                   [_with_outcomes(_rec(pos.task_id, 1.0, 0), passed=bug)], [pos])
+    assert r.reason == "no_test_ran" and r.details["f2p"] == 4
     # a leg with no per-test outcomes (an older verifier): the whole-command rules, unchanged
     (r,) = R.validity_from_records([_rec(pos.task_id, 0.0, 1)], [_rec(pos.task_id, 0.0, 1)], [pos])
     assert r.reason == "reference_fails" and "f2p" not in r.details

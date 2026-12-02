@@ -1152,6 +1152,43 @@ is a later option).
 | 5 | Canary: compliance-trestle, lemur's second advisory, the media-type task, the control, one task valid under the old rule | governor, tmux | predictions: the first three become valid (trestle recall-only), the last two stay valid |
 | 6 | Re-check of training and validation | governor, tmux | before/after counts; every change explained |
 
+### K20a. What the independent re-solve and the canaries found (2026-12-01)
+
+A second build of both sides, made from K20 alone, was run against the first through `test.sh` on
+16 scenarios (the two gate legs, a correct fix, no fix, half a fix, a fix that breaks a
+pass-to-pass test, a list under another key, an empty and an unreadable list, code that deletes
+the result file, tests rewritten to pass, a negative, the key taken from the run copy's file,
+source broken at import on a leg and in an answer). 15 gave the same score, first token,
+`fix_rule` and per-test outcomes, with identical test ids and identical lists.
+
+- **The one difference, decided for the second build's reading:** a list with no key from the
+  runner is refused as stale, not used. A list that cannot be tied to the files being graded is
+  as untrustworthy as one tied to other files. (Verifier owner, round 6.)
+- **Found by the first canary, in the first build's gate side:** `parse_job` looked for
+  `commands.json` at its in-container path joined onto the job dir, so every record had no
+  outcomes and every task was judged by the old rule. The helper had been tested with a path
+  built by hand. Fixed; the gate tests now go through `parse_job` with a job dir.
+- **Text settled where it was silent or contradicted itself.** A no-change leg on which the fix
+  test ran no test (all skipped, none collected) stays `no_test_ran` even when tests pass with
+  the fix: skipped is not failing. A stopped fix-test run keeps its K7 reason and has no lists.
+  An empty `fail_to_pass` is never graded: the list is refused. `rejudge` never writes or
+  removes a list.
+- **Second canary of the rule in containers (re-judged from the first canary's saved jobs):**
+  the predictions held: compliance-trestle valid and recall-only (f2p 100), lemur valid (f2p 4,
+  p2p 12), the media-type task valid (f2p 12, p2p 23), unstructured valid and recall-only
+  (f2p 148), the control and the tasks valid before still valid.
+- **Open, on record.** (1) A flaky test in either list fails a correct fix by chance; the
+  suite rule has a recheck and this rule gets the same (round 6). (2) A fix command of several
+  files stops at the first file that cannot be collected, on both legs; then no test of the
+  other files runs and the task stays out. `--continue-on-collection-errors` would help but
+  turns exit 2 into exit 1, which K16's trigger reads; K16 would need a per-test trigger.
+  (3) Test ids depend on pytest's rootdir; a reference fix that changes a pytest config file
+  could give its leg other ids than any answer's. (4) Before the first paid run: the runner
+  writes `tests/task_key` into each run copy of a task, refuses before spending when a list is
+  missing or stale for a task the gate judged by lists, and never pools trials under two
+  values of `fix_rule` (positives only: negatives carry `whole-command-v0` by construction).
+  (5) Code under test can rewrite the result file (same-user limit, as K18).
+
 ### K9a. Re-sealing after a harness change (decided by Victor 2026-12-01)
 
 The seal hashes each test task's `environment/Dockerfile`, `solution/reference.patch`,
