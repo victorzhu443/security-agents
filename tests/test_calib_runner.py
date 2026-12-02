@@ -2139,3 +2139,34 @@ def test_gate_reads_the_regression_rules_suite_lines():
     (r,) = R.validity_from_records([_rec(neg.task_id, 1.0, 0, suite=0.0, hidden_reason="not-applicable",
                                          suite_reason="unscored:verifier_error junit run=baseline: no file")], [], [neg])
     assert not r.valid and R.harness_problems([r]) == [r]
+
+
+def test_a_build_whose_network_dropped_is_retried_once(tmp_path: Path):
+    """Real gate (the unstructured twin): the clone inside the build died after 588 s with
+    "RPC failed; curl 56 GnuTLS recv error ... fatal: early EOF" and the task was reported
+    `image_build_failed`. A dropped connection is not a verdict on the image."""
+    import subprocess as sp
+    tasks_dir, jl = _gate_fixture(tmp_path)
+    inner, calls = _harbor027(_good)
+    failed = {"P4-t1": 0, "P4-t2": 0}
+    real = ("#8 588.8 error: RPC failed; curl 56 GnuTLS recv error (-9): Error decoding the received TLS packet.\n"
+            "#8 588.8 fatal: early EOF\n#8 588.8 fatal: could not fetch 3e364da from promisor remote")
+
+    def fake(argv, **kw):
+        if argv[:2] == ["docker", "build"]:
+            tid = Path(argv[-1]).parent.name
+            if tid in failed:
+                failed[tid] += 1
+                if tid == "P4-t1" and failed[tid] == 1:
+                    return sp.CompletedProcess(argv, 1, "", real)
+                if tid == "P4-t2":                         # a real build error: never retried
+                    return sp.CompletedProcess(argv, 1, "", "error: No solution found when resolving dependencies")
+        return inner(argv, **kw)
+
+    res = R.run_validate(out_dir=tmp_path / "res", tasks_dir=tasks_dir, tasks_path=jl, log=None, runner=fake, prebuilt=True)
+    doc = json.loads((Path(res["run_dir"]) / "validity.json").read_text())
+    by = {r["task_id"]: r for r in doc["results"]}
+    assert by["P4-t1"]["valid"] and doc["images"]["P4-t1"]["retried"] == "network"
+    assert by["P4-t2"]["reason"] == "image_build_failed" and failed == {"P4-t1": 2, "P4-t2": 1}
+    assert R.transient_build_failure(real) == "network"
+    assert R.transient_build_failure("write /x: no space left on device") == "no_space" and R.transient_build_failure("exit code: 1") == ""

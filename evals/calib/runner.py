@@ -1282,6 +1282,20 @@ BUILD_CACHE_LIMIT_GB = 6.0
 #: 11 GB of cache, filled a 40 GB disk and one build died with this (gradio, 2026-11-30). A full
 #: disk says nothing about the image: the cache is cleared and that build is tried once more, alone.
 NO_SPACE = "no space left on device"
+#: What a build says when the network dropped under it. The project is cloned inside the build;
+#: unstructured's clone died after 588 s with "RPC failed; curl 56 GnuTLS recv error ... fatal:
+#: early EOF ... could not fetch <sha> from promisor remote" (2026-12-01) and the task was reported
+#: `image_build_failed`. A dropped connection says nothing about the image either: one more try.
+BUILD_NETWORK_FAILURES = ("rpc failed", "early eof", "from promisor remote", "could not resolve host",
+                          "temporary failure in name resolution", "connection reset by peer", "connection timed out")
+
+
+def transient_build_failure(err: str) -> str:
+    """"no_space", "network" or "": the reason a failed build is worth exactly one more try."""
+    low = (err or "").lower()
+    if NO_SPACE in low:
+        return "no_space"
+    return "network" if any(m in low for m in BUILD_NETWORK_FAILURES) else ""
 
 
 def task_key(task_dir: Path) -> str:
@@ -1543,18 +1557,19 @@ def run_validate(*, out_dir: Path = RESULTS, mode: str = "container", dry_run: b
                         build_failed[tid] = err
                     if log:
                         log(f"image {tid}: {'built' if ok else 'BUILD FAILED'} ({secs}s)")
-            out_of_disk = [t for t in chunk if NO_SPACE in build_failed.get(t, "").lower()]
-            if out_of_disk:
+            again = {t: transient_build_failure(build_failed.get(t, "")) for t in chunk}
+            again = {t: why for t, why in again.items() if why}
+            if "no_space" in again.values():
                 runner(PRUNE_BUILD_CACHE, check=False, capture_output=True)
-                for tid in out_of_disk:                   # one at a time: the parallel pass is what filled the disk
-                    _, ok, err, secs = build(tid)
-                    images[tid] = {"tag": tags[tid], "ok": ok, "seconds": images[tid]["seconds"] + secs, "retried": "no_space"}
-                    if ok:
-                        build_failed.pop(tid)
-                    else:
-                        build_failed[tid] = err
-                    if log:
-                        log(f"image {tid}: {'built' if ok else 'BUILD FAILED'} on retry after clearing the cache ({secs}s)")
+            for tid, why in again.items():                # one at a time: the parallel pass is what filled the disk
+                _, ok, err, secs = build(tid)
+                images[tid] = {"tag": tags[tid], "ok": ok, "seconds": images[tid]["seconds"] + secs, "retried": why}
+                if ok:
+                    build_failed.pop(tid)
+                else:
+                    build_failed[tid] = err
+                if log:
+                    log(f"image {tid}: {'built' if ok else 'BUILD FAILED'} on the one retry after {why} ({secs}s)")
             built = [t for t in chunk if t not in build_failed]
         batch_recs: Dict[str, Dict[str, Dict]] = {"nop": {}, "oracle": {}}
         for pb, leg, job, leg_ids in plan:
