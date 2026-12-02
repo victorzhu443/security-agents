@@ -1115,8 +1115,9 @@ the suite, and what SWE-bench calls FAIL_TO_PASS: judge by the tests the true fi
   that produced it stale. It is written for every positive both legs judged, valid or not, and
   removed when a leg has no usable outcomes.
 - **Gate verdict (W-Gate).** A positive's fix part is valid when `fail_to_pass` is not empty.
-  Empty with `P_or` not empty: `noop_passes`. `P_or` empty: `reference_fails` (or `no_test_ran`
-  when the run with the fix had no outcome at all). Stopped runs keep their K7 reasons.
+  Empty: `no_test_ran` when the run with the fix left no outcome at all; `noop_passes` when the
+  command exits 0 with the fix (all of it already passed without it); otherwise `reference_fails`
+  (the fix turns no test from failing to passing). Stopped runs keep their K7 reasons.
   `validity.json` gains `f2p` and `p2p` counts per positive. Negatives are untouched.
 - **Grading an answer (W-Verify).** With a `fail_to_pass.json` whose `task_key` matches (the
   runner passes the task's current key; the verifier compares and reports a mismatch as
@@ -1127,6 +1128,8 @@ the suite, and what SWE-bench calls FAIL_TO_PASS: judge by the tests the true fi
   the outcomes are recorded for the gate to read.
 - **Version.** `commands.json` carries `fix_rule: "fail-to-pass-v1"` when the lists were used,
   `"whole-command-v0"` otherwise; the runner copies it into trial records and never pools the two.
+- **Evidence.** A positive's evidence is reusable only when both legs carry the fix test's
+  per-test outcomes; older evidence is rerun, so no task is left judged by the whole-command rule.
 - **Seal.** `fail_to_pass.json` is derived from sealed content by the gate; it is not one of
   the seal's files. Its sha256 is recorded in the gate's evidence line.
 

@@ -62,7 +62,7 @@ import threading
 import tomllib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -469,7 +469,8 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
         no_answer, no_answer_reason = no_answer_state(details)
         info = tr.get("agent_info") or {}
         diff_file = job_dir / trial_name / "verifier" / "agent.diff"
-        fix_outcomes, fix_rule = _fix_test_facts(job_dir / trial_name / "verifier" / COMMANDS_JSON)
+        # COMMANDS_JSON is the file's path inside the container; in a job dir it lies under the trial's verifier/
+        fix_outcomes, fix_rule = _fix_test_facts(job_dir / trial_name / "verifier" / PurePosixPath(COMMANDS_JSON).name)
         out.append({
             "task_id": task_id, "trial": counter[task_id], "trial_name": trial_name,
             "value": rewards, "rewards": rewards,
@@ -1285,6 +1286,8 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
             ref_fix = ref["score"]
             reasons += _leg_reasons(o, "oracle", t.is_negative, False)[0]
         lists = fix_lists(n, o) if not t.is_negative else None
+        if lists is not None and "stopped" in (criterion_fact(n, "hidden_test_passes")["state"], ref["state"]):
+            lists = None        # a fix-test run that was stopped has said why already (K7); there is nothing to list
         if lists is not None:
             # K20: the fix part is judged per test. The whole-command reasons give way to the lists;
             # stopped runs, harness reasons and everything about the suite stay as they are.
@@ -1295,12 +1298,12 @@ def validity_from_records(nop: Sequence[Dict], oracle: Sequence[Dict], tasks: Se
             if lists["fail_to_pass"]:
                 if h["state"] == "ran" and h["rc"] not in (0, 1):      # K16: could not be collected before the fix
                     details["recall_only"] = True
-            elif lists["pass_to_pass"]:
-                reasons.append("noop_passes")                          # what passes with the fix passed without it
-            elif o.get("fix_outcomes"):
-                reasons.append("reference_fails")                      # tests ran with the fix; none of them passed
+            elif not o.get("fix_outcomes"):
+                reasons.append("no_test_ran")                          # the run with the fix left no outcome at all
+            elif ref is not None and ref["state"] == "ran" and ref["rc"] == 0:
+                reasons.append("noop_passes")                          # all green with the fix, and all of it already passed without
             else:
-                reasons.append("no_test_ran")
+                reasons.append("reference_fails")                      # the fix turns no test from failing to passing
         out.append(ValidityResult(task_id=t.task_id, eval_id=t.eval_id, valid=not reasons, noop_fix=noop_fix,
                                   reference_fix=ref_fix, reason=",".join(dict.fromkeys(reasons)), mode="harbor",
                                   details=details))
@@ -1408,6 +1411,8 @@ def evidence_reusable(*, task: Task, nop: Optional[Dict], oracle: Optional[Dict]
     for rec in (nop, oracle):
         if rec is not None and (not isinstance(rec, dict) or rec.get("task_id") != task.task_id):
             return False
+    if not task.is_negative and nop and oracle and fix_lists(nop, oracle) is None:
+        return False    # K20: no per-test outcomes of the fix test, so the lists cannot be measured from it
     verdict = validity_from_records([nop] if nop else [], [oracle] if oracle else [], [task])
     return not harness_problems(verdict)
 

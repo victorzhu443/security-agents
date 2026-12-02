@@ -1710,6 +1710,10 @@ def _harbor027(outcome, *, cache="1.5GB", stop_at=None):
                      "fp": {"kind": "programmatic", "criteria": [fp]}}))
                 if "diff" in ex:
                     (job / trial / "verifier" / "agent.diff").write_text(ex["diff"])
+                if "neg" not in tid and not ex.get("no_outcomes"):     # K20: the fix test's per-test outcomes
+                    outcomes = ex.get("outcomes", {} if pre else {"t.fix::bug": "passed" if h == 0 else "failed", "t.fix::kept": "passed"})
+                    (job / trial / "verifier" / "commands.json").write_text(json.dumps(
+                        {"fix_rule": "whole-command-v0", "fix_test": {"rc": h, "outcomes": outcomes}}))
         return sp.CompletedProcess(argv, 0, "", "")
     return fake, calls
 
@@ -1797,6 +1801,8 @@ def test_rejudge_recomputes_verdicts_from_saved_jobs(tmp_path: Path, capsys):
     run_dir = Path(res["run_dir"])
     (details,) = run_dir.glob("jobs/*-oracle/P4-t1__AbC1234/verifier/reward-details.json")
     details.write_text(details.read_text().replace('"value": 1.0, "reasoning": "rc=0"', '"value": 0.0, "reasoning": "rc=1"', 1))
+    commands = details.with_name("commands.json")                      # K20: and the test of the bug no longer passes with the fix
+    commands.write_text(commands.read_text().replace('"t.fix::bug": "passed"', '"t.fix::bug": "failed"'))
     out = R.run_rejudge(run_dir, tasks_path=jl, log=None)
     assert "P4-t1" not in out["valid"] and len(out["valid"]) == 3
     doc = json.loads((run_dir / "validity.json").read_text())
@@ -2203,9 +2209,9 @@ def test_k20_the_fix_part_is_judged_by_the_tests_the_fix_changes():
     same = _with_outcomes(_rec(pos.task_id, 1.0, 0), passed=other)
     (r,) = R.validity_from_records([same], [same], [pos])
     assert not r.valid and r.reason == "noop_passes" and R.harness_problems([r]) == []
-    # tests ran with the fix and none passed; and no outcome at all with the fix
-    (r,) = R.validity_from_records([_with_outcomes(_rec(pos.task_id, 0.0, 1), failed=bug)],
-                                   [_with_outcomes(_rec(pos.task_id, 0.0, 1), failed=bug)], [pos])
+    # the fix turns nothing from failing to passing (a neighbour passes on both legs); and no outcome at all with the fix
+    (r,) = R.validity_from_records([_with_outcomes(_rec(pos.task_id, 0.0, 1), failed=bug, passed=other)],
+                                   [_with_outcomes(_rec(pos.task_id, 0.0, 1), failed=bug, passed=other)], [pos])
     assert r.reason == "reference_fails"
     (r,) = R.validity_from_records([_with_outcomes(_rec(pos.task_id, 0.0, 1), failed=bug)], [_with_outcomes(_rec(pos.task_id, 0.0, 1))], [pos])
     assert r.reason == "no_test_ran"
@@ -2277,3 +2283,31 @@ def test_k20_the_file_the_gate_writes_is_the_file_the_verifier_reads(tmp_path: P
     (d / "tests" / "task.json").write_text('{"rebuilt": true}')
     stale = V.load_fix_list(d / R.FIX_LISTS_FILE, R.task_key(d))
     assert V.fix_result(run, stale)[1].startswith("unscored:verifier_error stale fail_to_pass list")
+
+
+def test_k20_parse_job_reads_the_fix_tests_outcomes_from_the_trials_verifier_dir(tmp_path: Path):
+    """Real canary, 2026-12-01: the verifier wrote `fix_test.outcomes` on both legs (23 passed,
+    14 failed without the fix; 35 passed, 2 failed with it) and every record said
+    `fix_outcomes: null`, so the task was judged `reference_fails` by the whole-command rule.
+    The gate looked for the file at its path inside the container, joined onto the job dir."""
+    job = write_job(tmp_path / "job")
+    vdir = job / "P4-ghsa-aaaa__1" / "verifier"
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "commands.json").write_text(json.dumps({"fix_rule": "whole-command-v0",
+                                                    "fix_test": {"rc": 1, "outcomes": {"t::a": "passed", "t::b": "failed"}}}))
+    by = {(r["task_id"], r["trial"]): r for r in R.parse_job(job)}
+    assert by[("P4-ghsa-aaaa", 1)]["fix_outcomes"] == {"t::a": "passed", "t::b": "failed"}
+    assert by[("P4-ghsa-aaaa", 1)]["fix_rule"] == "whole-command-v0"
+    assert by[("P4-ghsa-aaaa", 2)]["fix_outcomes"] is None                 # a trial with no such file
+
+
+def test_k20_evidence_without_the_fix_tests_outcomes_is_not_reused():
+    """A positive judged before K20 has records with no per-test outcomes. Reusing them would
+    leave that task with no lists, graded by the whole-command rule beside tasks graded per test."""
+    pos, neg = TASKS["P4-ghsa-aaaa"], TASKS["P4-neg-a-fixed"]
+    img = {"ok": True, "tag": "t"}
+    n, o = _rec(pos.task_id, 0.0, 1), _rec(pos.task_id, 1.0, 0)
+    assert not R.evidence_reusable(task=pos, nop=n, oracle=o, image=img)
+    n2 = _with_outcomes(n, failed=["t::bug"]); o2 = _with_outcomes(o, passed=["t::bug"])
+    assert R.evidence_reusable(task=pos, nop=n2, oracle=o2, image=img)
+    assert R.evidence_reusable(task=neg, nop=_rec(neg.task_id, 1.0, 0, hidden_reason="not-applicable"), oracle=None, image=img)
