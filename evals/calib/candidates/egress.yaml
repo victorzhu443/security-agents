@@ -102,6 +102,10 @@ measured_exclusions:
     project: langchain-ai/langchain
     reason: env_too_heavy
     evidence: "four fixes, four new failures: the [all] extra depends on a withdrawn package (azure-ai-vision); the suite's integration conftest imports vcr; the unit-test conftest crashes without google.* packages; the extended_testing extra pulls timescale-vector, whose psycopg2==2.9.9 must be built from source and fails (gate runs of 2026-12-01)"
+  GHSA-wjrh-hj83-3wh7:
+    project: codingjoe/django-select2
+    reason: not_class
+    evidence: "the advisory lists ['CWE-402', 'CWE-918']; read on 2026-11-30 as case work, the flaw is a cache-key leak (CWE-402), not a request whose destination a less-trusted party chooses; a finding there says nothing about the class. It had been the canary's control task"
 negatives:
   paired:
     - {ghsa_id: GHSA-5fhx-9jwj-867m, project: WeblateOrg/weblate, repo_url: https://github.com/WeblateOrg/weblate, commit: 8be80625a864c8db5854503872a65e8a0b7399a6}

@@ -1194,6 +1194,65 @@ source broken at import on a leg and in an answer). 15 gave the same score, firs
   values of `fix_rule` (positives only: negatives carry `whole-command-v0` by construction).
   (5) Code under test can rewrite the result file (same-user limit, as K18).
 
+### K21. Scoring: where a finding counts, and how false alarms are reported (Victor, 2026-12-02)
+
+Measured on the 21 training and validation positives (the test set was not read). The credit
+rule was "a class finding on a fix file within a reference hunk, old side, plus or minus 20
+lines". The credited zone that gives is a median 185 lines, 29% of the credited files' lines;
+in 4 tasks over half the file (one: all of it), in 4 under a tenth. A finding placed blindly in
+the right file is credited about 3 times in 10. In 3 tasks a version, `__init__` or settings file
+is among the credited files. Of the 20 controls, 12 are fixed twins; 9 other twins were already
+dropped because a later advisory of the class exists for the project, so a "fixed" tree is often
+not clean, and a correct finding there is scored a false alarm.
+
+**Decision table.**
+
+| Choice | Picked now | Why | Later |
+|---|---|---|---|
+| Where a finding counts | inside the function or method that encloses changed lines at the vulnerable commit (`fix_zones`) | follows the code's structure; computed at build, no hand work | hand-verified sink and entry lines per task, from the case files |
+| Lines that are not the bug | hunks in version files, import-only `__init__` hunks, and hunks that change only whitespace, comments or imports are not credited | a finding there finds nothing | the case files |
+| A task left with no credited zone | flagged `no_credit_zone`, kept out of recall until a person has read it | nothing would show a find | |
+| False alarms | reported on clean projects (headline) and on fixed twins separately; pooled as a third line | a twin may hold a real leftover bug | each twin adjudicated in its case file |
+| Findings beyond the first | reported: of the class findings on positives, the share that hit (`precision_pos`) | today any hit is 1.0 and extra findings cost nothing | a cap or a penalty, after the first data |
+| Comparability | every result carries `recall_rule` (`function-v1` | `lines20-v0`); the old rule's value is computed beside the new one (`recall_v0`); never pooled across rules | the first run shows the difference | |
+
+**Behaviour.**
+
+- **Zones (W-Build).** For each credited hunk of a `.py` fix file, at the vulnerable commit: the
+  innermost `def`/`async def` whose span (decorators included) contains any line of the hunk, by
+  `ast`. A hunk outside every function (module level, a class body): the hunk plus or minus 5
+  lines. A file `ast` cannot parse: the hunk plus or minus 20, with `zone_fallback: true`.
+  `task.json` gains `fix_zones: {file: [[start, end, kind, name], ...]}` (kind: `function` |
+  `lines` | `fallback`), sorted, merged when they overlap, and `recall_rule: "function-v1"`.
+  `fix_hunks` stays as it is (old-side ranges of every hunk).
+- **Not credited (W-Build).** Dropped before zones are made: every hunk of a file named
+  `__version__.py`, `_version.py`, `version.py`; a hunk of an `__init__.py` whose changed lines
+  (old side and new side) are only imports, `__all__` or blank; any hunk whose changed lines are
+  only whitespace, comments or import statements. `task.json` lists them in `uncredited_hunks`
+  with the reason. No zone left: the build records the task with `no_credit_zone: true`; it is
+  built and gated as usual and left out of recall by the runner.
+- **Credit (W-Verify).** `finding_in_fix_hunk` is 1 when a class finding names a credited file
+  and a line inside one of its zones (the forms of path and line accepted today stay). The
+  reasoning's first token is unchanged; `commands.json` and the criterion details carry
+  `recall_rule`, `recall_v0` (the plus-or-minus-20 result on `fix_hunks`), the zone hit, and
+  `class_findings` and `class_findings_hit` counts. A task with no `fix_zones` (an older task
+  dir) is graded by the old rule and stamped `lines20-v0`.
+- **Reporting (W-Gate).** The summary gains `fpr_clean`, `fpr_twin` (each with its count and its
+  task-level interval) beside `fpr`; `precision_pos`; `recall_v0`; and `rule_versions.recall_rule`,
+  refused when mixed like the other rules. The report prints the clean-project rate as the
+  headline false-alarm rate and says how many tasks it rests on. Tasks with `no_credit_zone` are
+  listed and left out of recall.
+
+**Later use.** Other classes: nothing here knows the class. The agent's own use: none of this
+is visible to it. Real use: there is no reference fix, so no zones; a person judges a finding.
+Over time: the version stamp. The case files replace the automatic zones task by task; a task's
+`fix_zones` then says `kind: "verified"`.
+
+**Build plan.** Contract (governor, done) → build, verifier and gate sides in parallel, each
+reproducing first on fake repositories → the three merged, both suites → independent re-solve
+from this text, cross-tested → the zones measured again on the 21 positives (how much smaller,
+which tasks lose all credit) → rebuild and re-gate (every positive's `task.json` changes).
+
 ### K9a. Re-sealing after a harness change (decided by Victor 2026-12-01)
 
 The seal hashes each test task's `environment/Dockerfile`, `solution/reference.patch`,

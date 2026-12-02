@@ -113,6 +113,8 @@ EXCLUSION_REASONS = (
     # decided by Victor 2026-12-01 from the per-task ledger; set on the candidate with its evidence
     "needs_service",          # measured: the tests need a database or a live server beside them, which
                               # one offline container does not provide (support is a later piece of work)
+    "not_class",              # read by a person: the advisory carries the class's CWE and the bug is of another
+                              # class (django-select2: filed under CWE-918, a cache-key leak); set on the candidate
     "test_env_unavailable",   # measured: the tests need something else this environment cannot give
                               # (a kernel feature the sandbox refuses, a test dependency no index serves)
     "exceeds_memory_cap",     # gate: a test run was killed at the task memory cap (rc 137/-9, no timeout)
