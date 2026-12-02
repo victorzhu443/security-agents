@@ -1470,7 +1470,7 @@ def test_commands_run_one_at_a_time_fix_test_then_suite_then_oracles(tmp_path, p
     assert [float(ts) for *_, ts in events] == sorted(float(ts) for *_, ts in events)
     assert out == json.loads((verifier / "commands.json").read_text())
     assert set(out) == {"fix_test", "suite", "oracles", "snapshot", "criteria", "suite_rule", "suite_base", "suite_recheck",
-                        "suite_verdict", "fix_rule", "fix_list_key_checked", "fix_verdict"}
+                        "suite_verdict", "fix_rule", "fix_list_key_checked", "fix_verdict", "fix_recheck"}
     assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite_base"])
     # this suite is a stand-in command, not pytest: it ran once, in its place, and has no per-test outcomes to judge
     assert out["suite"] is None and out["criteria"]["suite_passes"]["reasoning"].startswith(
@@ -3147,9 +3147,10 @@ class _K20:
         _git(repo, "clean", "-qfd")
         _image_side(repo, tmp_path / "image")
 
-    def leg(self, edits=None, lists=None, task_key="", raw_list=None, **task_over):
+    def leg(self, edits=None, lists=None, task_key=K20_KEY, raw_list=None, **task_over):
         """One verifier run. `edits`: {path: new text} the agent (or the reference fix) made.
-        `lists`: the content of tests/fail_to_pass.json (None: the gate's own legs carry none)."""
+        `lists`: the content of tests/fail_to_pass.json (None: the gate's own legs carry none).
+        `task_key`: the task's current key as the runner hands it over ("" for none)."""
         self.n += 1
         root = self.tmp / f"leg{self.n}"
         app = root / "app"
@@ -3240,7 +3241,7 @@ def test_k20_an_answer_is_judged_by_the_listed_tests(tmp_path, answer, first, na
     assert why.splitlines()[1:1 + len(named)] == named
     rest = [ln for ln in why.splitlines()[1 + len(named):] if not ln.startswith("(none of the listed ids")]
     assert rest[0].startswith("[fix_test] python -m pytest tests/test_guard.py tests/test_db.py")
-    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is False       # no key was handed over
+    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is True
     assert out["fix_verdict"]["not_passed"] == named and out["fix_test"]["rc"] != 0             # the whole command never exits 0 here
     assert out["snapshot"]["fix_list"]["fail_to_pass"] == K20_F2P
 
@@ -3293,32 +3294,46 @@ def test_k20_ids_are_the_same_in_the_gates_runs_and_the_graded_run(tmp_path):
     and the project's config files. All three are the same: one function runs the fix test for
     every leg (`run_fix_test`), from the tree's root, and the pre-step puts every pytest config
     file back to base first. An answer that drops in a config file to move the rootdir changes
-    nothing; and if ids ever did differ, no listed test would pass (0, said in the reasoning)."""
+    nothing; and if ids ever did differ, the recheck is their second chance, and where it cannot
+    name them no listed test passes (0, said in the reasoning)."""
     k = _K20(tmp_path)
     lists, nop, ref = k.gate_lists()
     moved = k.leg({"pkg/guard.py": GUARD_FIXED, "tests/pytest.ini": "[pytest]\n", "pytest.ini": "[pytest]\nrootdir = tests\n",
                    "tests/tox.ini": "[pytest]\n"}, lists=lists)
     assert _fix(moved)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1"
     assert set(moved["fix_test"]["outcomes"]) == set(ref["fix_test"]["outcomes"]) == set(nop["fix_test"]["outcomes"])
-    # ids measured under another rootdir: every listed test reads as not passed, and the reasoning says why
+    # ids measured under another rootdir (here: from tests/): none is in the run's outcomes. The
+    # recheck (K20a) names each by node id and passes that rootdir, so they run and are found:
+    # counted, and visible as `flaky=3`, every fail-to-pass test at once.
     other = dict(lists, fail_to_pass=[t.replace("tests.", "", 1) for t in lists["fail_to_pass"]], pass_to_pass=[])
-    score, why = _fix(k.leg({"pkg/guard.py": GUARD_FIXED}, lists=other))
-    assert score == 0.0 and why.splitlines()[0] == "rc=1 f2p=0/3 p2p=0/0" and "none of the listed ids is in this run's outcomes" in why
-
-
-def test_k20_a_stale_list_is_refused(tmp_path, k20_lists):
-    """The list carries the evidence key of the gate run that measured it. The runner hands over
-    the task's current key; a list measured under another is the frozen-list weakness, refused."""
-    k = _K20(tmp_path)
-    lists = k20_lists
-    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists, task_key="f" * 48)
+    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=other)
+    assert _fix(out)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=0/0 flaky=3"
+    assert "--rootdir=tests" in out["fix_recheck"]["argv"]
+    # ids no run of this command can produce: no listed test passes, and the reasoning says why
+    nowhere = dict(lists, fail_to_pass=["elsewhere." + t for t in lists["fail_to_pass"]], pass_to_pass=[])
+    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=nowhere)
     score, why = _fix(out)
-    assert score == 0.0 and why == "unscored:verifier_error stale fail_to_pass list"
-    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is True and out["fix_test"]["rc"] == 1
-    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists, task_key=K20_KEY)
+    assert score == 0.0 and why.splitlines()[0] == "rc=1 f2p=0/3 p2p=0/0" and "none of the listed ids is in this run's outcomes" in why
+    assert out["fix_recheck"] is None
+
+
+@pytest.mark.parametrize("task_key,second", [("f" * 48, "the list was measured under another task key"),
+                                             ("", "the runner supplied no task key")])
+def test_k20_a_list_under_another_key_or_under_none_is_refused(tmp_path, k20_lists, task_key, second):
+    """The list carries the evidence key of the gate run that measured it, and the runner hands
+    over the task's current key. A list measured under another key is the frozen-list weakness;
+    one that cannot be tied to the files being graded at all (no key) is no better (K20a: the
+    independent build's reading, taken). Both are refused as stale, saying which."""
+    k = _K20(tmp_path)
+    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=k20_lists, task_key=task_key)
+    assert _fix(out) == (0.0, "unscored:verifier_error stale fail_to_pass list\n" + second)
+    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is False and out["fix_test"]["rc"] == 1
+    assert out["snapshot"]["fix_list"]["error"] == "stale fail_to_pass list"
+
+
+def test_k20_a_list_under_the_tasks_key_is_used(tmp_path, k20_lists):
+    out = _K20(tmp_path).leg({"pkg/guard.py": GUARD_FIXED}, lists=k20_lists, task_key=K20_KEY)
     assert _fix(out)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1" and out["fix_list_key_checked"] is True
-    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists)                # no key handed over: used, and said
-    assert _fix(out)[0] == 1.0 and out["fix_list_key_checked"] is False
 
 
 @pytest.mark.parametrize("raw,why", [
@@ -3429,9 +3444,98 @@ def test_k20_test_sh_takes_the_task_key_from_the_run_copy(tmp_path, project):
     _git(repo, "checkout", "--", "tests/test_client.py")
     r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
     commands = json.loads((verifier / "commands.json").read_text())
-    assert commands["criteria"]["hidden_test_passes"] == {"score": 0.0, "reasoning": "unscored:verifier_error stale fail_to_pass list"}
-    (tests_dir / "task_key").unlink()                                      # an older runner: no key, the list is used
+    assert commands["criteria"]["hidden_test_passes"] == {
+        "score": 0.0, "reasoning": "unscored:verifier_error stale fail_to_pass list\nthe list was measured under another task key"}
+    (tests_dir / "task_key").unlink()                                      # a runner that sends no key: the list cannot be tied to the task
     _git(repo, "checkout", "--", "tests/test_client.py")
     r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
     commands = json.loads((verifier / "commands.json").read_text())
-    assert commands["fix_list_key_checked"] is False and commands["criteria"]["hidden_test_passes"]["score"] == 1.0
+    assert commands["fix_list_key_checked"] is False and commands["criteria"]["hidden_test_passes"]["reasoning"] == (
+        "unscored:verifier_error stale fail_to_pass list\nthe runner supplied no task key")
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts, SA_TASK_KEY=K20_KEY)       # or the key in the environment
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["fix_list_key_checked"] is True and commands["criteria"]["hidden_test_passes"]["score"] == 1.0
+
+
+# --------------------------------------------------------------------- K20a: listed tests that did not pass are run once more, alone
+
+# A pass-to-pass test of the fix-test file that fails once in a tree where a marker file lies
+# next to the tree (outside it), then passes: flaky by construction, and only where a test says so.
+K20_FLAKY_TEST = ("\n\ndef test_sometimes():\n    import pathlib\n    marker = pathlib.Path(__file__).resolve().parents[2] / 'fail_once'\n"
+                  "    if marker.exists():\n        marker.unlink()\n        raise AssertionError('flaky')\n")
+K20_FLAKY_HIDDEN = dict(K20_HIDDEN, **{"tests/test_guard.py": K20_HIDDEN["tests/test_guard.py"] + K20_FLAKY_TEST})
+
+
+def _flaky_leg(k, edits, lists, **kw):
+    """`leg`, with the marker laid next to the tree first (the tree is leg<n>/app)."""
+    (k.tmp / f"leg{k.n + 1}").mkdir()
+    (k.tmp / f"leg{k.n + 1}" / "fail_once").write_text("")
+    return k.leg(edits, lists=lists, **kw)
+
+
+def test_k20a_a_flaky_listed_test_is_rechecked_and_counts(tmp_path):
+    """The independent re-solve's finding: a flaky test in either list fails a correct fix by
+    chance (the suite rule rechecks, this rule did not). A listed test that does not pass in the
+    run and passes when run again alone counts as passed and is named flaky."""
+    k = _K20(tmp_path, hidden=K20_FLAKY_HIDDEN)
+    lists, _, _ = k.gate_lists()
+    assert lists["pass_to_pass"] == ["tests.test_guard::test_keeps_public", "tests.test_guard::test_sometimes"]
+    out = _flaky_leg(k, {"pkg/guard.py": GUARD_FIXED}, lists)
+    score, why = _fix(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 f2p=3/3 p2p=2/2 flaky=1"
+    assert out["fix_verdict"]["flaky"] == ["tests.test_guard::test_sometimes"] and out["fix_verdict"]["not_passed"] == []
+    assert out["fix_test"]["outcomes"]["tests.test_guard::test_sometimes"] == "failed"      # the run's own outcomes are not rewritten
+    recheck = out["fix_recheck"]
+    assert recheck["outcomes"] == {"tests.test_guard::test_sometimes": "passed"} and recheck["state"] == "completed"
+    assert recheck["argv"][3:-1] == ["-q", "-p", "no:cacheprovider", "--rootdir=.", "tests/test_guard.py::test_sometimes"]
+    # without the marker nothing is flaky: no recheck, the first line has no `flaky=`
+    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists)
+    assert _fix(out)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=2/2" and out["fix_recheck"] is None and out["fix_verdict"]["flaky"] == []
+
+
+def test_k20a_a_test_that_truly_fails_still_fails_alone(tmp_path):
+    k = _K20(tmp_path, hidden=K20_FLAKY_HIDDEN)
+    lists, _, _ = k.gate_lists()
+    out = _flaky_leg(k, None, lists)                                      # no fix, and the flaky test fails once
+    score, why = _fix(out)
+    assert score == 0.0 and why.splitlines()[:4] == ["rc=1 f2p=0/3 p2p=2/2 flaky=1"] + K20_F2P
+    assert set(out["fix_recheck"]["outcomes"]) == set(K20_F2P) | {"tests.test_guard::test_sometimes"}
+    assert [out["fix_recheck"]["outcomes"][t] for t in K20_F2P] == ["failed"] * 3
+    assert out["fix_verdict"]["flaky"] == ["tests.test_guard::test_sometimes"] and out["fix_verdict"]["not_passed"] == K20_F2P
+
+
+def test_k20a_no_recheck_without_outcomes_without_a_list_or_without_time(tmp_path, k20_lists, monkeypatch):
+    k = _K20(tmp_path)
+    # code under test that deletes the result file: no outcomes, no second chance, 0
+    out = k.leg({"pkg/guard.py": _guard_that("    os.remove(path)", GUARD_FIXED)}, lists=k20_lists)
+    assert _fix(out)[1].splitlines()[0] == "rc=1 f2p=0/3 p2p=0/1" and out["fix_recheck"] is None
+    # the gate's legs carry no list: nothing is rerun
+    assert k.leg()["fix_recheck"] is None
+    # a list that is refused decides nothing and reruns nothing
+    assert k.leg(lists=k20_lists, task_key="")["fix_recheck"] is None
+    # the recheck runs inside what the fix test left of its budget; with none left, the tests stay not passed
+    app = k.app
+    assert V.recheck_listed(app, K20_FIX_TEST, K20_F2P, 0, tmp_path / "r.xml") == (None, [])
+    assert V.recheck_listed(app, K20_FIX_TEST, [], 60, tmp_path / "r.xml") == (None, [])
+    assert V.recheck_listed(app, K20_FIX_TEST, ["nowhere.test_x::test_y"], 60, tmp_path / "r.xml") == (None, [])
+    rec, passed = V.recheck_listed(app, K20_FIX_TEST, K20_P2P, 0.01, tmp_path / "r.xml")
+    assert rec["state"] == "timed_out" and passed == []
+    monkeypatch.setattr(V, "FIX_TIMEOUT_S", 0.01)
+    out = k.leg(lists=k20_lists)
+    assert _fix(out)[1].splitlines()[0] == "unscored:verifier_timeout rc=124" and out["fix_recheck"] is None
+
+
+def test_k20a_known_limit_code_that_behaves_only_when_a_single_test_runs(tmp_path, k20_lists):
+    """KNOWN LIMIT, asserted as it stands so a change that closes it is noticed (the suite's
+    recheck, K18, has the same exposure). The recheck names tests by node id, and the code under
+    test can see that: vulnerable code that does the right thing only when pytest was started on
+    single tests fails every fail-to-pass test in the run and passes each one alone, so it scores
+    fix 1. What shows it: `flaky=3`, every fail-to-pass test "flaky" at once; the runner can
+    flag an answer whose fail-to-pass tests passed only on the recheck."""
+    two_faced = (GUARD_FIXED.replace("return normalise(host) not in BLOCKED",
+                                     "return normalise(host) not in BLOCKED if _ALONE else True")
+                 + "\n\nimport sys\n_ALONE = any('::' in a for a in sys.argv)\n")
+    out = _K20(tmp_path).leg({"pkg/guard.py": two_faced}, lists=k20_lists)
+    score, why = _fix(out)
+    assert score == 1.0 and why.splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1 flaky=3"
+    assert out["fix_verdict"]["flaky"] == K20_F2P and [out["fix_test"]["outcomes"][t] for t in K20_F2P] == ["failed"] * 3
