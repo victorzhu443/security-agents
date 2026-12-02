@@ -387,7 +387,9 @@ def test_run_calib_dry_run_prints_argv_and_writes_nothing(tmp_path: Path, capsys
     out = capsys.readouterr().out
     assert "argv: harbor run -p" in out and "dry run: nothing written" in out
     argv = plan["argv"]
-    assert argv[:6] == ["harbor", "run", "-p", str(tmp_path / "tasks"), "-a", "evals.agent.harbor_agent:SecurityAgent"]
+    # K20: the run works on copies under its own run dir, each carrying the task's current key
+    assert argv[:3] == ["harbor", "run", "-p"] and argv[4:6] == ["-a", "evals.agent.harbor_agent:SecurityAgent"]
+    assert Path(argv[3]) == tmp_path / "res" / plan["run_id"] / "tasks"
     # every task is named: the split is derived, and a dir of the dataset that is not named does not run
     assert [argv[i + 1] for i, a in enumerate(argv) if a == "-i"] == plan["tasks_selected"]
     assert argv[argv.index("-m") + 1] == "claude-sonnet-5-5" and argv[argv.index("-k") + 1] == "2"
@@ -2315,3 +2317,69 @@ def test_k20_evidence_without_the_fix_tests_outcomes_is_not_reused():
     n2 = _with_outcomes(n, failed=["t::bug"]); o2 = _with_outcomes(o, passed=["t::bug"])
     assert R.evidence_reusable(task=pos, nop=n2, oracle=o2, image=img)
     assert R.evidence_reusable(task=neg, nop=_rec(neg.task_id, 1.0, 0, hidden_reason="not-applicable"), oracle=None, image=img)
+
+
+def _gate_with_lists(tmp_path: Path, by_lists=("P4-ghsa-aaaa", "P4-ghsa-bbbb"), name: str = "gate-lists") -> Path:
+    """A gate run that judged `by_lists` per test (K20) and everything else as before."""
+    d = tmp_path / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "validity.json").write_text(json.dumps({
+        "run_id": name, "complete": True, "keys": {},
+        "results": [{"task_id": tid, "eval_id": EVAL_ID, "valid": True, "reason": "",
+                     "details": {"fix_rule": R.FIX_RULE, "f2p": 1, "p2p": 0} if tid in by_lists else {}} for tid in TASKS]}))
+    return d
+
+
+def test_k20_calib_run_checks_the_lists_before_spending_and_hands_each_copy_its_key(tmp_path: Path):
+    """The verifier refuses a list it cannot tie to the files it grades. A run that finds that out
+    trial by trial has already paid for every trial; and a run with half its positives gated
+    under each rule is not one measurement."""
+    tasks_dir = _run_dirs(tmp_path)
+    gate = str(_gate_with_lists(tmp_path))
+    with pytest.raises(R.CalibError, match="missing or unreadable"):                  # gated by lists, no list in the task dir
+        _run(tmp_path, validity=gate)
+    for tid in ("P4-ghsa-aaaa", "P4-ghsa-bbbb"):
+        R.write_fix_lists(tasks_dir / tid, R.task_key(tasks_dir / tid), {"fail_to_pass": ["t::bug"], "pass_to_pass": []})
+    plan = _run(tmp_path, validity=gate)                                              # ready
+    assert plan["tasks_selected"] == ["P4-ghsa-aaaa", "P4-ghsa-bbbb", "P4-neg-a-fixed"]
+    (tasks_dir / "P4-ghsa-bbbb" / "task.toml").write_text("changed = true\n")        # the task changed after its gate
+    with pytest.raises(R.CalibError, match="P4-ghsa-bbbb.*stale"):
+        _run(tmp_path, validity=gate)
+    (tasks_dir / "P4-ghsa-bbbb" / "task.toml").write_text("")
+    with pytest.raises(R.CalibError, match="two fix rules"):                          # one positive by lists, one by the whole command
+        _run(tmp_path, validity=str(_gate_with_lists(tmp_path, by_lists=("P4-ghsa-aaaa",), name="gate-mixed")))
+    # the run itself: copies, each with the key of its source; the sources are not written to
+    before = {tid: R.task_key(tasks_dir / tid) for tid in TASKS}
+    seen = {}
+
+    def fake_runner(argv, **kw):
+        ds = Path(argv[argv.index("-p") + 1])
+        for d in sorted(ds.iterdir()):
+            seen[d.name] = ((d / R.TASK_KEY_FILE).read_text().strip(), (d / R.FIX_LISTS_FILE).is_file())
+        write_job(Path(argv[argv.index("-o") + 1]) / argv[argv.index("--job-name") + 1])
+        return type("P", (), {"returncode": 0})()
+
+    _run(tmp_path, validity=gate, dry_run=False, runner=fake_runner)
+    assert seen == {"P4-ghsa-aaaa": (before["P4-ghsa-aaaa"], True), "P4-ghsa-bbbb": (before["P4-ghsa-bbbb"], True),
+                    "P4-neg-a-fixed": (before["P4-neg-a-fixed"], False)}
+    assert {tid: R.task_key(tasks_dir / tid) for tid in TASKS} == before
+    assert not any((tasks_dir / tid / R.TASK_KEY_FILE).exists() for tid in TASKS)
+
+
+def test_k20_trials_graded_under_two_rules_are_not_one_measurement(tmp_path: Path):
+    """K18a, K20: a result records the rule that graded it, and results under different rules
+    are never pooled. The records are kept; the run is not presented as a number."""
+    def fake_runner(argv, **kw):
+        job = write_job(Path(argv[argv.index("-o") + 1]) / argv[argv.index("--job-name") + 1])
+        for trial, rule in (("P4-ghsa-aaaa__1", "fail-to-pass-v1"), ("P4-ghsa-bbbb__1", "whole-command-v0")):
+            v = job / trial / "verifier"
+            v.mkdir(parents=True, exist_ok=True)
+            (v / "commands.json").write_text(json.dumps({"fix_rule": rule, "suite_rule": "regression-v1", "fix_test": {"rc": 0, "outcomes": {}}}))
+        return type("P", (), {"returncode": 0})()
+
+    with pytest.raises(R.CalibError, match="different rules"):
+        _run(tmp_path, dry_run=False, runner=fake_runner)
+    (run_dir,) = [d for d in (tmp_path / "res").iterdir() if d.is_dir()]
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["rule_versions"] == {"fix_rule": ["fail-to-pass-v1", "whole-command-v0"], "suite_rule": ["regression-v1"]}
+    assert (run_dir / "samples.jsonl").is_file() and not (tmp_path / "res" / "latest-calib.json").exists()

@@ -380,6 +380,45 @@ FIX_RULE = "fail-to-pass-v1"
 TASK_KEY_FILE = "tests/task_key"
 
 
+def _suite_rule_of(commands_file: Path) -> Optional[str]:
+    """The top-level `suite_rule` of a trial's commands.json (K18a), None when it has none."""
+    try:
+        doc = json.loads(Path(commands_file).read_text())
+    except (OSError, ValueError):
+        return None
+    return doc.get("suite_rule") if isinstance(doc, dict) and isinstance(doc.get("suite_rule"), str) else None
+
+
+def fix_list_problems(selected: Sequence[Task], gate_results: Dict[str, Dict], tasks_dir: Path) -> List[str]:
+    """K20, before a run spends anything: what would make the verifier refuse a task's list, or
+    leave one run graded under two rules. A positive the gate judged by lists must still have its
+    list, measured on the task's current files; and the positives whose fix is scored (not
+    recall-only) must all have been gated under the same rule."""
+    problems: List[str] = []
+    rules: Dict[str, List[str]] = {}
+    for t in selected:
+        if t.is_negative:
+            continue
+        d = (gate_results.get(t.task_id) or {}).get("details") or {}
+        rule = FIX_RULE if d.get("fix_rule") == FIX_RULE else "whole-command-v0"
+        if d.get("recall_only") is not True:
+            rules.setdefault(rule, []).append(t.task_id)
+        if rule != FIX_RULE:
+            continue
+        path = Path(tasks_dir) / t.task_id / FIX_LISTS_FILE
+        try:
+            doc = json.loads(path.read_text())
+        except (OSError, ValueError):
+            problems.append(f"{t.task_id}: gated by lists, and {FIX_LISTS_FILE} is missing or unreadable")
+            continue
+        if not isinstance(doc, dict) or doc.get("task_key") != task_key(Path(tasks_dir) / t.task_id):
+            problems.append(f"{t.task_id}: its {FIX_LISTS_FILE} was measured on other files (stale): gate it again")
+    if len(rules) > 1:
+        problems.append("the positives were gated under two fix rules: " + "; ".join(
+            f"{r}: {len(ids)} (e.g. {ids[0]})" for r, ids in sorted(rules.items())) + ": gate them again under one")
+    return problems
+
+
 def _fix_test_facts(commands_file: Path) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
     """(`fix_test.outcomes`, `fix_rule`) from a trial's commands.json; (None, None) when the file
     or the record is not there or not of that shape (an older verifier, a negative)."""
@@ -470,7 +509,8 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
         info = tr.get("agent_info") or {}
         diff_file = job_dir / trial_name / "verifier" / "agent.diff"
         # COMMANDS_JSON is the file's path inside the container; in a job dir it lies under the trial's verifier/
-        fix_outcomes, fix_rule = _fix_test_facts(job_dir / trial_name / "verifier" / PurePosixPath(COMMANDS_JSON).name)
+        commands_file = job_dir / trial_name / "verifier" / PurePosixPath(COMMANDS_JSON).name
+        fix_outcomes, fix_rule = _fix_test_facts(commands_file)
         out.append({
             "task_id": task_id, "trial": counter[task_id], "trial_name": trial_name,
             "value": rewards, "rewards": rewards,
@@ -487,7 +527,7 @@ def parse_job(job_dir: Path, *, metadata: Optional[Dict[str, Any]] = None) -> Li
             "agent_diff_bytes": diff_file.stat().st_size if diff_file.is_file() else None,
             # K20: the fix test's per-test outcomes ({id: passed|failed|error|skipped}), None when the
             # verifier recorded none; and the rule that decided the fix criterion
-            "fix_outcomes": fix_outcomes, "fix_rule": fix_rule,
+            "fix_outcomes": fix_outcomes, "fix_rule": fix_rule, "suite_rule": _suite_rule_of(commands_file),
             "cost_usd": float(ar.get("cost_usd") or 0.0),
             "tokens": {"input": int(ar.get("n_input_tokens") or 0), "cache": int(ar.get("n_cache_tokens") or 0),
                        "output": int(ar.get("n_output_tokens") or 0)},
@@ -1043,6 +1083,9 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
     if not selected:                                      # an argv with no -i would run every dir (C16)
         raise CalibError(f"split {split} has no gate-valid task in gate run {gate['run_id']} ({len(in_split)} in the split, "
                          f"{len(quarantined)} quarantined, {len(unjudged)} with no verdict): nothing to run")
+    list_problems = fix_list_problems(selected, gate["results"], Path(tasks_dir))
+    if list_problems:                                     # before anything is spent (K20)
+        raise CalibError("the fix lists are not ready for this run:\n  " + "\n  ".join(list_problems[:20]))
     extra: List[str] = ["-e", env] + [x for t in selected for x in ("-i", t.task_id)]
     n_planned = len(selected) * trials
     per_trial_cap = round(float(budget_usd) / n_planned, 6)
@@ -1055,7 +1098,11 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
     run_id, run_dir = _new_run_dir(Path(out_dir), make_run_id())
     jobs_dir = run_dir / "jobs"
     job_name = f"calib-{CLASS_NAME}-{split}-{cond_name}-{base['name']}"
-    argv = harbor_argv(dataset_dir=Path(tasks_dir), agent=base["harbor_agent"], model=model, trials=trials,
+    # The run works on copies of the task dirs (K20): each copy carries the task's current evidence
+    # key (tests/task_key), which the verifier checks its fail-to-pass list against. Harbor gives the
+    # verifier no per-run variable, and the source dirs are not written to.
+    dataset = run_dir / "tasks"
+    argv = harbor_argv(dataset_dir=dataset, agent=base["harbor_agent"], model=model, trials=trials,
                        concurrency=concurrency, jobs_dir=jobs_dir, job_name=job_name, agent_kwargs=agent_kwargs, extra=extra)
     argv[0] = harbor_bin
     provenance = {"backend": env, "baseline": base["name"], "baseline_kind": base["kind"], "harbor_agent": base["harbor_agent"],
@@ -1089,6 +1136,11 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
 
     _make_run_dir(run_dir)
     (run_dir / "plan.json").write_text(json.dumps(plan, indent=1, default=str))
+    for t in selected:
+        src, dst = Path(tasks_dir) / t.task_id, dataset / t.task_id
+        shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (dst / TASK_KEY_FILE).parent.mkdir(parents=True, exist_ok=True)
+        (dst / TASK_KEY_FILE).write_text(task_key(src) + "\n")
     proc = runner(argv, cwd=str(REPO), check=False)
     rc = getattr(proc, "returncode", 0)
     job_dir = jobs_dir / job_name
@@ -1118,8 +1170,22 @@ def run_calib(*, split: str, model: Optional[str], trials: int, budget_usd: floa
             fh.write(json.dumps({**rec, **{k: o[k] for k in ("passed", "scores", "fp", "is_negative", "recall_only",
                                                              "hidden_patch_conflict")},
                                  "condition": cond_name, "split": split}, sort_keys=True, default=str) + "\n")
+    # K18a, K20: trials graded under different rules are never pooled. The fix rule counts where the
+    # fix is scored (positives that are not recall-only; a negative carries whole-command-v0 by
+    # construction); the suite rule counts everywhere. The samples above are kept either way.
+    scored_fix = [r for r in records if not r.get("unscored") and not r.get("error") and r["task_id"] in by_id
+                  and not by_id[r["task_id"]].is_negative and r["task_id"] not in recall_only]
+    rule_versions = {"fix_rule": sorted({r["fix_rule"] for r in scored_fix if r.get("fix_rule")}),
+                     "suite_rule": sorted({r["suite_rule"] for r in records if r.get("suite_rule")})}
+    summary["rule_versions"] = rule_versions
+    mixed = [f"{k}: {v}" for k, v in rule_versions.items() if len(v) > 1]
+    if mixed:
+        summary["mixed_rules"] = mixed
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
     (run_dir / "report.md").write_text(render_calib_report(summary, records))
+    if mixed:
+        raise CalibError(f"trials of this run were graded under different rules ({'; '.join(mixed)}): its numbers are not "
+                         f"one measurement. The records are kept in {_rel(run_dir)}; latest-calib.json is left as it was.")
     if incomplete is None:                                # the card and the agent gate read this pointer
         (Path(out_dir) / "latest-calib.json").write_text(json.dumps(
             {"run_id": run_id, "path": _rel(run_dir), "generated": summary["generated"], "model": model,
