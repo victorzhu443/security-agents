@@ -165,6 +165,14 @@ IMAGE_CONTRACT_VERSION = "3"
 #: built: {"version": 1, "files": {path: "sha256:<hex>" | "link:<target>" | "other"}}. An
 #: untracked file that still matches it is the image's, not the agent's.
 UNTRACKED_MANIFEST = "/opt/calib/untracked.json"
+#: K18a, K20, K21: the rule each result was graded under, stamped on it and never pooled across
+#: values. One home for the names: the build, the vendored verifier and the runner each hold a
+#: copy (the verifier cannot import this package), pinned to these by tests/test_calib_contracts.py.
+SUITE_RULE = "regression-v1"
+FIX_RULE = "fail-to-pass-v1"
+FIX_RULE_OLD = "whole-command-v0"
+RECALL_RULE = "function-v1"          # a finding counts inside a credit zone (task.json `fix_zones`)
+RECALL_RULE_OLD = "lines20-v0"       # a finding counts within 20 lines of a reference hunk (`fix_hunks`)
 
 #: K6. Files that steer pytest. Restored to base before the fix test and suite run (removed when
 #: new), except a file the reference fix itself changes or the hidden patch names. pytest reads

@@ -352,9 +352,9 @@ def test_k21_a_task_with_zones_is_never_graded_by_a_verifier_that_has_none(tmp_p
     task = lambda tid: json.loads((kw["tasks_dir"] / tid / "task.json").read_text())  # noqa: E731
     scan = lambda tid: H.scan_task(task(tid), tool="bandit", work=kw["work"], binary="/x/bandit", runner=_fake(outputs, []))  # noqa: E731
     assert scan("P4-zoned")["score"] == 1.0
-    # the task says function-v1 and has no zones: the verifier grades it by the old rule, which is not the rule it carries
+    # the task says function-v1 and has no zones: the verifier refuses it (it raises), and so does the scorer
     row = scan("P4-claims-zones")
-    assert row["score"] is None and row["error"].startswith("recall_rule_mismatch") and "lines20-v0" in row["error"]
+    assert row["score"] is None and row["error"].startswith("fix_zones_unusable") and "no fix_zones" in row["error"]
     # the verifier's two accounts of one report disagree
     real = H.verify.recall_facts
     monkeypatch.setattr(H.verify, "recall_facts", lambda report, t: {**real(report, t), "score": 0, "class_findings_hit": 0})

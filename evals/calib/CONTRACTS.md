@@ -1270,6 +1270,57 @@ reproducing first on fake repositories → the three merged, both suites → ind
 from this text, cross-tested → the zones measured again on the 21 positives (how much smaller,
 which tasks lose all credit) → rebuild and re-gate (every positive's `task.json` changes).
 
+### K21a. K21 as built, and what the three workers' own reader searches added (2026-12-02)
+
+Built by three workers from K21 and its Impact table, each told to search for the readers of
+what it changed and to say what the table missed. Merged by the governor; the rule names now
+have one home (`evals/calib/__init__.py`), pinned in the build, the verifier and the runner.
+
+**Readings settled.**
+- A hunk is placed by its **changed lines** (the removed lines; for an insertion, the old line
+  before it), not by its range with git's context lines: a change at the top of a method does
+  not credit the method above it. The fallback for a file that does not parse is the old window
+  (the hunk's range plus or minus 20).
+- `task.json` carries five new keys: `fix_zones`, `recall_rule`, `uncredited_hunks`,
+  `zone_fallback`, `no_credit_zone`. An **absent** `fix_zones` is an older task dir (old rule);
+  present and empty with `no_credit_zone: true` is the new rule with nothing credited
+  (`not-applicable`); present and empty on a positive without the flag is refused.
+- A claim whose oracle is the fix test still counts as a hit, under either rule.
+- The recall reasoning on a positive is the old first line, then one line of facts
+  (`recall_facts {...}`), also in `commands.json`. Malformed zones are
+  `unscored:verifier_error fix_zones: <why>`, checked before the report, so the gate's legs
+  show them.
+- The SAST baselines are credited by the task's own rule through the verifier's functions; a
+  task the verifier refuses is an error row for the baseline too, never the old window.
+- A scored positive trial with no recall stamp reads `unstamped`, and `unstamped` beside a
+  stamped rule is refused.
+- A settings file is credited: a settings change can be the fix. It goes to the case review.
+
+**Found by the workers' searches, beyond the Impact table.**
+
+| Found | State |
+|---|---|
+| `trial_outcome` took the word "conflict" in any criterion's reasoning for a hidden-patch conflict; the facts line carries function names | fixed at merge: only the fix criterion's own first line counts |
+| the verifier raises on unusable zones; the SAST scorer did not catch it | fixed at merge: an error row |
+| `calib-compare` of an agent run with a host-SAST run compares `passed`, which SAST rows do not have: every SAST task reads as a failure (wrong before K21) | open: the agent-versus-baseline comparison needs a recall-based comparison; its own spec |
+| `calib-compare` does not check `fix_rule` or `suite_rule` across two runs | open: same spec |
+| a task dir kept from an earlier build (K13, `clone_failed`) has no zones and makes a run mixed | the rebuild checks that every task dir carries `recall_rule` before the gate |
+| zones depend on the builder's Python (which files parse) | open: record the interpreter version in `task.json` |
+| the new fields must never go into `tasks.jsonl` (`Task(**row)` would crash); they are in `task.json` and `task.toml` only | holds; the runner reads the task dir |
+
+**Cheap ways to recall, measured by the verifier's worker (all older than K21; none closed here).**
+A claim equal to the fix-test command is a hit with no finding, and the check is not capped at
+`MAX_CLAIMS`. One finding with a range of up to 200 lines covers any zone it overlaps. One
+finding per function costs only `precision_pos`, which is reported and not penalised. A finding
+with no `property` counts for the class. Each needs a decision and its own spec.
+
+**From the draft case files (20 training and validation tasks; drafts, not yet reviewed).** In
+about 7 of 20 the maintainers changed only a validator or a URL builder, away from the call that
+sends the request; a correct finding at that call is then outside every zone. About half the
+assessed fixed twins still hold a reachable flaw of the class. Two fix tests can only be passed
+by the maintainers' own interface. These are the basis for the follow-up: verified sites beside
+the zones, twins that stop being controls, a recall-only flag for such tests; each after review.
+
 ### K9a. Re-sealing after a harness change (decided by Victor 2026-12-01)
 
 The seal hashes each test task's `environment/Dockerfile`, `solution/reference.patch`,

@@ -145,3 +145,17 @@ def test_the_verifier_and_the_build_agree_on_what_a_test_path_is():
                  "app/tests.py", "pkg/testing/util.py", "tests_integration/check.py", "pkg/load_test.py", "pkg/mod.py",
                  "src/contest.py", "docs/testing.md", "pkg/latest/x.py"):
         assert verify.is_test_path(path) == build.is_test_path(path), path
+
+
+def test_rule_names_have_one_home_and_every_copy_agrees():
+    """K18a, K20, K21: each result is stamped with the rule that graded it and never pooled across
+    rules. The names were in three places with nothing tying them together (the build's
+    RECALL_RULE, the vendored verifier's, the runner's); a copy that drifts makes every run
+    look mixed, or worse, makes two rules look like one."""
+    from evals.calib import build, runner, verify
+    assert (calib.RECALL_RULE, calib.RECALL_RULE_OLD) == ("function-v1", "lines20-v0")
+    assert build.RECALL_RULE == verify.RECALL_RULE_ZONES == calib.RECALL_RULE
+    assert verify.RECALL_RULE_LINES == runner.RECALL_RULE_OLD == calib.RECALL_RULE_OLD
+    assert set(verify.RECALL_RULES) == {calib.RECALL_RULE, calib.RECALL_RULE_OLD}
+    assert verify.FIX_RULE_LISTS == runner.FIX_RULE == calib.FIX_RULE and verify.FIX_RULE_COMMAND == calib.FIX_RULE_OLD
+    assert verify.SUITE_RULE == calib.SUITE_RULE

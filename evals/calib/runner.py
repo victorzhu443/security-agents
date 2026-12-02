@@ -701,7 +701,9 @@ def trial_outcome(rec: Dict, task: Optional[Task], requires: Sequence[str] = SCO
     counts_for_recall = not (is_neg or error or no_credit_zone)
     facts = recall_facts_of(rec.get("recall_facts")) if counts_for_recall else None
     recall_v0 = float(facts["recall_v0"]) if facts else (0.0 if counts_for_recall and no_answer and not unscored else None)
-    conflict = any("conflict" in str(d.get("reasoning") or "").lower() for d in details.values())
+    # only the fix criterion's own first line says a hidden patch conflicted: K21's facts line carries
+    # function names, and a zone named `resolve_conflict` is not a conflict
+    conflict = "hidden_patch_conflict" in (str((details.get("hidden_test_passes") or {}).get("reasoning") or "").splitlines() or [""])[0]
     note = rec.get("error") or ""
     if unscored:
         note = f"unscored:{unscored_reason}" + (f" ({note})" if note else "")

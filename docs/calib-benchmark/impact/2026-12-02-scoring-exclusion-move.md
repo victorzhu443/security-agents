@@ -68,3 +68,12 @@ and restarted from briefs that name these rows (contract K21, "Impact").
 1. The running gate finishes. 2. Every agent reports; K21's three sides are merged and
 cross-checked; the SAST scorer follows the same rule. 3. Move the working files; one canary.
 4. Rebuild (exclusion, zones). 5. Re-seal with the new reason. 6. Full gate (lists rewritten).
+
+## What the build added to this record (2026-12-02, after the three sides were merged)
+
+Each worker ran its own reader search and reported what this record had missed; the list is in
+contract K21a ("Found by the workers' searches"). Two were fixed at merge (a free-text match on
+the word "conflict"; the SAST scorer not catching the verifier's refusal), four are open with
+an owner. The diff line in section 1 should read five new `task.json` keys, not four
+(`zone_fallback`).
+

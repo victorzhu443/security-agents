@@ -128,7 +128,14 @@ def grade_positive(report: Dict, task: Dict) -> Dict:
         score, evidence = verify.grade_recall(report, task, hunks=hunks)
         return {"score": score, "evidence": evidence, "recall_rule": R.RECALL_RULE_OLD, "recall_v0": int(score >= 1.0),
                 "class_findings": None, "class_findings_hit": None}
-    facts = R.recall_facts_of(facts_of(report, task))
+    # The verifier refuses a task whose zones it cannot use (malformed, or a rule named with no
+    # zones) by raising; for a baseline that is an error row like any other, never the old window.
+    zones_error = getattr(verify, "ZonesError", ValueError)
+    try:
+        facts = R.recall_facts_of(facts_of(report, task))
+        zones = zones_of(task)
+    except zones_error as e:
+        return {"error": f"fix_zones_unusable: {str(e)[:200]}"}
     if facts is None:
         return {"error": "recall_facts_unusable: verify.recall_facts gave nothing of the contract's shape for a positive"}
     rule, named = facts["recall_rule"], task.get("recall_rule")
@@ -137,7 +144,7 @@ def grade_positive(report: Dict, task: Dict) -> Dict:
     if rule == R.RECALL_RULE_OLD:
         score, evidence = verify.grade_recall(report, task, hunks=hunks)
     else:
-        score, evidence = verify.grade_recall(report, task, hunks=hunks, zones=zones_of(task))
+        score, evidence = verify.grade_recall(report, task, hunks=hunks, zones=zones)
     if float(score) != float(facts["score"]):
         return {"error": f"recall_graders_disagree: grade_recall {float(score):g}, recall_facts {float(facts['score']):g} "
                          f"under {rule}"}

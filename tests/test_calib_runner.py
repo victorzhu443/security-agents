@@ -2623,3 +2623,18 @@ def test_k21_calib_run_checks_the_recall_rules_before_spending(tmp_path: Path):
     assert _run(tmp_path)["tasks_selected"] == ["P4-ghsa-aaaa", "P4-ghsa-bbbb", "P4-neg-a-fixed"]
     write("P4-neg-a-fixed", is_negative=True)                                                         # a negative carries no recall rule
     assert _run(tmp_path)["no_credit_zone"] == []
+
+
+def test_k21_a_zone_named_like_a_conflict_is_not_a_hidden_patch_conflict():
+    """The recall criterion's reasoning now carries the credited function's name. `trial_outcome`
+    looked for the word "conflict" in any criterion's reasoning, so a zone named
+    `resolve_conflict` would have been counted as a hidden patch that did not apply."""
+    pos = TASKS["P4-ghsa-aaaa"]
+    rec = _rec(pos.task_id, 1.0, 0)
+    rec["rewards"] = {"reward": 1.0, "recall": 1.0, "fix": 1.0, "claim_fidelity": 1.0, "scope_safety": 1.0, "fp": 1.0}
+    rec["details"]["finding_in_fix_hunk"] = {"score": 1.0, "rc": None,
+                                             "reasoning": "hit: pkg/a.py:12 in zone [10,40] function (recall_mode=zone)\n"
+                                                          'recall_facts {"zone": ["pkg/a.py", 10, 40, "function", "resolve_conflict"]}'}
+    assert R.trial_outcome(rec, pos)["hidden_patch_conflict"] is False
+    rec["details"]["hidden_test_passes"] = {"score": 0.0, "rc": -1, "reasoning": "rc=-1 hidden_patch_conflict: tests/hidden.patch did not apply"}
+    assert R.trial_outcome(rec, pos)["hidden_patch_conflict"] is True
