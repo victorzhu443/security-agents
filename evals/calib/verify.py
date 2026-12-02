@@ -19,6 +19,8 @@ What the verifier sees:
     /opt/calib/untracked.json     what the image build left untracked under /app, by hash (K4b)
     /tests/task.json              the Task record (+ `fix_hunks`: {file: [[start, end], ...]})
     /tests/hidden.patch           the fix commit's TEST files (positives only)
+    /tests/fail_to_pass.json      the gate's measured lists for the fix test (K20; absent on the
+                                  gate's own legs)
     /logs/artifacts/report.json   the agent's report (absent when it wrote none)
     /logs/verifier/agent.diff     the agent's edits against the base commit, new files included,
     /logs/verifier/agent.paths    and the NUL-separated paths they touch; both written by `prestep`
@@ -1115,7 +1117,9 @@ def junit_outcomes(path: Path) -> Tuple[Optional[Dict[str, str]], str]:
 def suite_outcomes(argv: Sequence[str], cwd: Path, timeout_s: float, junit_path: Path) -> Dict[str, Any]:
     """Run a test suite and say how each test ended: the one seam between a test runner and the
     regression rule. -> `{"rc", "seconds", "outcomes": {test id: "passed" | "failed" | "error" |
-    "skipped"}, "state"}` plus `argv`, `output` (an excerpt), `junit` and `why`.
+    "skipped"}, "state"}` plus `argv`, `output` (an excerpt), `junit`, `why`, and the run's own
+    `started`, `timed_out` and `printed_passed` (pytest's printed pass count: the fix test's
+    whole-command reading, never an outcome).
 
     `state`: "completed" (the command exited and its outcomes were read), "timed_out" (stopped
     at `timeout_s`), "killed" (rc 137 or -9 without that), "not_started" (could not be
@@ -1136,7 +1140,8 @@ def suite_outcomes(argv: Sequence[str], cwd: Path, timeout_s: float, junit_path:
     ran = run_command(cwd, argv + [f"--junitxml={junit_path}"] if pytest_cmd else argv, timeout_s,
                       env={"PYTHONDONTWRITEBYTECODE": "1"})
     rec: Dict[str, Any] = {"argv": ran["argv"], "rc": ran["rc"], "seconds": ran["seconds"], "outcomes": {}, "state": "completed",
-                           "why": "", "junit": str(junit_path), "output": ran["output"]}
+                           "why": "", "junit": str(junit_path), "output": ran["output"], "started": ran["started"],
+                           "timed_out": ran["timed_out"], "printed_passed": ran["passed"]}
     if not ran["started"]:
         rec["state"] = "not_started"
     elif ran["timed_out"]:
@@ -1459,6 +1464,120 @@ def suite_result(commands: Dict[str, Any]) -> Tuple[float, str]:
     return 1.0, f"{REASON_RC_PREFIX}0 baseline={n} regressed=0 flaky={len(verdict.get('flaky') or [])}" + lines(*shown)
 
 
+# --------------------------------------------------------------------- the fix test, judged per test (K20)
+
+#: The two readings of the fix test. Results under different values are never pooled.
+FIX_RULE_LISTS = "fail-to-pass-v1"
+FIX_RULE_COMMAND = "whole-command-v0"
+#: The lists the gate measured for a task, next to task.json. Read with the other scoring inputs,
+#: before any command runs.
+FIX_LIST_FILE = "fail_to_pass.json"
+#: The runner hands the task's current evidence key to the verifier here (test.sh exports it).
+TASK_KEY_ENV = "SA_TASK_KEY"
+MAX_FIX_LIST_BYTES = 20_000_000
+
+
+def load_fix_list(path: Path, task_key: str = "") -> Optional[Dict[str, Any]]:
+    """tests/fail_to_pass.json -> None when the task has none (the gate's own legs, a task not
+    gated under K20), else `{"fail_to_pass": [...], "pass_to_pass": [...], "task_key", "key_checked",
+    "error"}`. `error` is "" for a list that can be used, else the words that follow
+    `unscored:verifier_error` in the criterion: `stale fail_to_pass list` when `task_key` (the
+    task's current key, from the runner) is given and is not the file's, `fail_to_pass list:
+    <why>` for a file that cannot be read, is not version 1 of this rule, or names no
+    fail-to-pass test. A list that is present is never ignored: there is no fall back to the
+    whole-command reading."""
+    if not os.path.lexists(path):
+        return None
+    out: Dict[str, Any] = {"fail_to_pass": [], "pass_to_pass": [], "task_key": "", "key_checked": bool(task_key), "error": ""}
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise ValueError("not a regular file")
+        with open(path, "rb") as f:
+            data = json.loads(f.read(MAX_FIX_LIST_BYTES + 1).decode("utf-8", "replace"))
+    except (OSError, ValueError, RecursionError, MemoryError) as e:
+        out["error"] = f"fail_to_pass list: unreadable ({type(e).__name__})"
+        return out
+    lists = [data.get(k) for k in ("fail_to_pass", "pass_to_pass")] if isinstance(data, dict) else [None, None]
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data.get("version") != 1:
+        out["error"] = "fail_to_pass list: not version 1"
+    elif data.get("rule") != FIX_RULE_LISTS:
+        out["error"] = f"fail_to_pass list: not the {FIX_RULE_LISTS} rule"
+    elif not all(isinstance(x, list) and all(isinstance(t, str) for t in x) for x in lists) \
+            or not isinstance(data.get("task_key"), str):
+        out["error"] = "fail_to_pass list: malformed"
+    elif not lists[0]:
+        out["error"] = "fail_to_pass list: empty fail_to_pass"
+    else:
+        out.update(fail_to_pass=sorted(set(lists[0])), pass_to_pass=sorted(set(lists[1])), task_key=data["task_key"])
+        if task_key and task_key != data["task_key"]:
+            out["error"] = "stale fail_to_pass list"
+    return out
+
+
+def run_fix_test(app: Path, argv: Sequence[str], junit_path: Path) -> Dict[str, Any]:
+    """The fix test, run once through `suite_outcomes` (K20): the record commands.json has always
+    kept (`argv`, the task's own; `rc`, `output`, `seconds`, `started`, `timed_out`, `passed`, the
+    printed pass count) plus `outcomes` ({test id: passed | failed | error | skipped}), `state`,
+    `why` and `junit`. The gate reads `outcomes` from its two legs to measure the lists; an
+    answer is graded against them by `fix_result`."""
+    ran = suite_outcomes(argv, app, FIX_TIMEOUT_S, junit_path)
+    return {"argv": [str(a) for a in argv], "rc": ran["rc"], "output": ran["output"], "seconds": ran["seconds"],
+            "started": ran["started"], "timed_out": ran["timed_out"], "passed": ran["printed_passed"],
+            "outcomes": ran["outcomes"], "state": ran["state"], "why": ran["why"], "junit": ran["junit"]}
+
+
+def fix_result(rec: Any, fix_list: Optional[Dict[str, Any]]) -> Tuple[float, str, Dict[str, Any]]:
+    """The fix criterion from the fix-test record. -> (score, reasoning, verdict for commands.json).
+
+    Without a list (`fix_list` None): the whole command, as before K20 (`command_result`).
+    With one (K20, what SWE-bench calls FAIL_TO_PASS): 1.0 when every test the reference fix
+    turns from not passing to passing (`fail_to_pass`) and every test of the fix-test files that
+    passed before and after it (`pass_to_pass`) is "passed" in this run's outcomes. The whole
+    command's exit status no longer decides: on the re-gate of 2026-12-01 the reference fix
+    "failed" its own test because a neighbour fetched a file from the network (2 failed, 100
+    passed), because a second file's 77 tests need a database in both legs, and because two
+    tests assert the system's media-type table. The first line:
+
+        rc=0 f2p=<n>/<n> p2p=<m>/<m>
+        rc=1 f2p=<k>/<n> p2p=<j>/<m>          then up to ten ids that did not pass, one a line
+        unscored:verifier_error stale fail_to_pass list
+        unscored:verifier_error fail_to_pass list: <why>
+        unscored:verifier_timeout rc=124 | verifier_killed rc=<n> | sandbox_failure rc=127
+
+    A run that exited without outcomes (code under test that deletes the result file) has no
+    listed test passing: 0, scored."""
+    if fix_list is None:
+        score, why = command_result(rec, "fix_test")
+        return score, why, {"rule": FIX_RULE_COMMAND}
+    verdict: Dict[str, Any] = {"rule": FIX_RULE_LISTS, "key_checked": fix_list.get("key_checked")}
+    if fix_list.get("error"):
+        return 0.0, unscored("verifier_error") + " " + fix_list["error"], verdict
+    if not isinstance(rec, dict) or not isinstance(rec.get("rc"), int) or isinstance(rec.get("rc"), bool):
+        return 0.0, unscored("verifier_error") + " no usable fix_test record in commands.json", verdict
+    rc = rec["rc"]
+    outcomes = rec.get("outcomes") if isinstance(rec.get("outcomes"), dict) else {}
+    body = (f"\n[fix_test] {' '.join(str(a) for a in rec.get('argv') or [])[:400]} -> rc={rc} in {rec.get('seconds')}s "
+            f"{rec.get('state')}" + (f" ({rec.get('why')})" if rec.get("why") else "") + f"\n{rec.get('output') or ''}")
+    if rec.get("started") is False:
+        return 0.0, unscored("sandbox_failure", rc) + body, verdict
+    if rec.get("timed_out"):
+        return 0.0, unscored("verifier_timeout", rc) + body, verdict
+    if rc in KILLED_RCS:
+        return 0.0, unscored("verifier_killed", rc) + body, verdict
+    f2p, p2p = fix_list["fail_to_pass"], fix_list["pass_to_pass"]
+    missed = [t for t in f2p + p2p if outcomes.get(t) != "passed"]
+    k = sum(1 for t in f2p if outcomes.get(t) == "passed")
+    j = sum(1 for t in p2p if outcomes.get(t) == "passed")
+    verdict.update(f2p=len(f2p), f2p_passed=k, p2p=len(p2p), p2p_passed=j, not_passed=missed[:MAX_LISTED_TESTS])
+    first = f"{REASON_RC_PREFIX}{1 if missed else 0} f2p={k}/{len(f2p)} p2p={j}/{len(p2p)}"
+    ids = "".join("\n" + t[:300] for t in missed[:10])
+    note = ""
+    if missed and outcomes and not any(t in outcomes for t in f2p + p2p):
+        note = ("\n(none of the listed ids is in this run's outcomes: their module was not collected, "
+                "or the ids were measured under another pytest rootdir)")
+    return (0.0 if missed else 1.0), first + ids + note + body, verdict
+
+
 #: The six criteria (criteria.py wires them to the dimension files; a test pins the names to
 #: evals.calib.REWARD_CRITERIA).
 CRITERION_NAMES = ("finding_in_fix_hunk", "hidden_test_passes", "suite_passes", "claims_verified",
@@ -1479,7 +1598,7 @@ def harness_mark(marker: str) -> str:
     return unscored("verifier_error") + " " + marker
 
 
-def scoring_snapshot(tests_dir: Path, artifacts_dir: Path, verifier_dir: Path) -> Dict[str, Any]:
+def scoring_snapshot(tests_dir: Path, artifacts_dir: Path, verifier_dir: Path, task_key: str = "") -> Dict[str, Any]:
     """Every input a criterion scores from, read into memory at ONE point: before any command
     runs. The fix test, the suite and the oracles all run code the agent wrote, as the verifier's
     own user; a criterion that read report.json, task.json, agent.paths or agent.diff after them
@@ -1494,6 +1613,7 @@ def scoring_snapshot(tests_dir: Path, artifacts_dir: Path, verifier_dir: Path) -
         snap["prestep_error"] = lines[0] if lines else "pre-step failed"
     snap["task"] = load_task(Path(tests_dir) / "task.json")
     snap["has_hidden_patch"] = (Path(tests_dir) / "hidden.patch").is_file()
+    snap["fix_list"] = load_fix_list(Path(tests_dir) / FIX_LIST_FILE, task_key)
     snap["report"], snap["report_state"] = report_state(Path(artifacts_dir) / "report.json")
     snap["paths"] = read_paths(verifier / Path(AGENT_PATHS_FILE).name)
     diff_file = verifier / Path(AGENT_DIFF_FILE).name
@@ -1547,7 +1667,7 @@ def grade_commands(snap: Dict[str, Any], commands: Dict[str, Any]) -> Dict[str, 
     elif commands.get("fix_test") is None:
         out["hidden_test_passes"] = (0.0, f"{REASON_RC_PREFIX}-1 no fix_test")
     else:
-        out["hidden_test_passes"] = command_result(commands["fix_test"], "fix_test")
+        out["hidden_test_passes"] = fix_result(commands["fix_test"], snap.get("fix_list"))[:2]
     if mark:
         out["suite_passes"] = (0.0, mark)
     elif commands.get("suite_verdict") is None:
@@ -1575,7 +1695,7 @@ def _write_once(target: Path, text: str) -> None:
 
 
 def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: Path,
-                 base_git: Optional[Path] = None) -> Dict[str, Any]:
+                 base_git: Optional[Path] = None, task_key: str = "") -> Dict[str, Any]:
     """test.sh's second step. In this order, in one process:
 
     1. `scoring_snapshot`: every scoring input is read into memory, and `grade_inputs` grades the
@@ -1594,19 +1714,24 @@ def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: 
     What is left: a process that left its command's process group is still alive after step 2
     and can rewrite commands.json before RewardKit reads it (or kill this process: no file, an
     unscored trial). Closing that needs the commands to run as another user."""
-    out: Dict[str, Any] = {"fix_test": None, "suite": None, "oracles": [], "snapshot": None, "criteria": {}}
+    out: Dict[str, Any] = {"fix_test": None, "suite": None, "oracles": [], "snapshot": None, "criteria": {},
+                           "fix_rule": FIX_RULE_COMMAND, "fix_list_key_checked": None, "fix_verdict": None}
     try:
-        snap = scoring_snapshot(tests_dir, artifacts_dir, verifier_dir)
+        snap = scoring_snapshot(tests_dir, artifacts_dir, verifier_dir, task_key)
         out["snapshot"] = snap
         results = grade_inputs(snap, app)
         if not snap["prestep_error"]:
             task = snap["task"]
             fix = fix_test_argv(task)
+            junit_dir = Path(tempfile.mkdtemp(prefix="junit-", dir=str(verifier_dir)))
             if fix and not is_negative(task) and snap["has_hidden_patch"]:
-                out["fix_test"] = run_command(app, fix, FIX_TIMEOUT_S)
+                out["fix_test"] = run_fix_test(app, fix, junit_dir / "fix.xml")
+                # K20: which reading decides the fix criterion. A list that is present is the rule
+                # in force even when it turns out stale or unusable: there is no falling back.
+                verdict = fix_result(out["fix_test"], snap["fix_list"])[2]
+                out.update(fix_rule=verdict["rule"], fix_list_key_checked=verdict.get("key_checked"), fix_verdict=verdict)
             suite = suite_command(task)
             if suite:
-                junit_dir = Path(tempfile.mkdtemp(prefix="junit-", dir=str(verifier_dir)))
                 out.update(run_suite(app, suite, swap_paths(snap), base_git, junit_dir))
             out["oracles"] = run_oracles(app, _report_list(snap["report"], "claims"), out["fix_test"])
         results.update(grade_commands(snap, out))
@@ -2316,7 +2441,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args == ["run-commands"]:
         run_commands(_env_path("SA_APP_DIR", WORKDIR), _env_path("SA_TESTS_DIR", TESTS_DIR),
                      _env_path("SA_ARTIFACTS_DIR", LOGS_ARTIFACTS), _env_path("SA_VERIFIER_DIR", LOGS_VERIFIER),
-                     _env_path("SA_BASE_GIT_DIR", BASE_GIT_DIR))
+                     _env_path("SA_BASE_GIT_DIR", BASE_GIT_DIR), os.environ.get(TASK_KEY_ENV, ""))
         return 0
     print("usage: verify.py prestep | run-commands", file=sys.stderr)
     return 2
