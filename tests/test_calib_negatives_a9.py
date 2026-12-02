@@ -213,3 +213,35 @@ def test_a_negative_is_not_excluded_for_having_no_fp_files(tmp_path):
     head2 = _git(clean, "rev-parse", "HEAD")
     stub2 = negatives._clean_stub({"project": "example/loud", "repo_url": str(clean), "commit": head2}, CANARY)
     assert negatives.build_negative(stub2, kind="clean", **_kw(tmp_path)).fp_files == ["pkg/net.py"]
+
+
+# --------------------------------------------------------------------- K21: a negative has no zones
+
+def test_a_negative_carries_empty_zones_and_is_never_flagged_no_credit_zone(tmp_path):
+    """K21 (impact): negatives are written through the positive builder's `task_record`, with no
+    hunks. A negative has nothing to credit by design: empty zones, the rule's name like every
+    task of the build, and never `no_credit_zone`, which means a positive nobody can be shown to
+    have found."""
+    import tomllib
+    repo = _repo(tmp_path)
+    _base(repo)
+    # a positive whose only source hunk is an import: it is itself flagged
+    fix = _commit(repo, {"pkg/send.py": SEND_VULN.replace("import urllib.request\n", "import urllib.request\nimport os\n"),
+                         "tests/test_send.py": TEST_OK2}, "the fix")
+    pos = _positive(tmp_path, repo, fix_commit=fix)
+    assert json.loads((tmp_path / "tasks" / pos.task_id / "task.json").read_text())["no_credit_zone"] is True
+    twin = negatives.build_negative(pos, kind="fixed", **_kw(tmp_path))
+    clean = _repo(tmp_path, "clean")
+    head = _commit(clean, {"pkg/__init__.py": "", "pkg/net.py": "import requests\n", "tests/test_net.py": TEST_OK}, "initial")
+    stub = negatives._clean_stub({"project": "example/other", "repo_url": str(clean), "commit": head}, CANARY)
+    other = negatives.build_negative(stub, kind="clean", **_kw(tmp_path))
+    assert (twin.task_id, other.task_id) == ("P4-neg-example-pkg-fixed", "P4-neg-example-other-clean")
+    for neg in (twin, other):
+        d = tmp_path / "tasks" / neg.task_id
+        rec = json.loads((d / "task.json").read_text())
+        assert rec["is_negative"] is True and rec["fix_hunks"] == {} and rec["fix_zones"] == {} and rec["uncredited_hunks"] == []
+        assert rec["recall_rule"] == "function-v1" and rec["no_credit_zone"] is False and rec["zone_fallback"] is False
+        assert (d / "tests" / "task.json").read_text() == (d / "task.json").read_text()
+        md = tomllib.loads((d / "task.toml").read_text())["metadata"]
+        for k in ("fix_hunks", "fix_zones", "uncredited_hunks", "recall_rule", "no_credit_zone", "zone_fallback"):
+            assert md[k] == rec[k], k
