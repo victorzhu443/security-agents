@@ -17,7 +17,9 @@ What the verifier sees:
                                   so everything in it, `/app/.git` included, is the agent's
     /opt/calib/base.git           the image's own copy of the task commit (K4): the only git dir read
     /opt/calib/untracked.json     what the image build left untracked under /app, by hash (K4b)
-    /tests/task.json              the Task record (+ `fix_hunks`: {file: [[start, end], ...]})
+    /tests/task.json              the Task record (+ `fix_hunks`: {file: [[start, end], ...]}; K21:
+                                  `fix_zones`: {file: [[start, end, kind, name], ...]}, `recall_rule`,
+                                  `no_credit_zone`, `uncredited_hunks`)
     /tests/hidden.patch           the fix commit's TEST files (positives only)
     /tests/fail_to_pass.json      the gate's measured lists for the fix test (K20; absent on the
                                   gate's own legs)
@@ -28,16 +30,23 @@ What the verifier sees:
     /logs/verifier/verifier_error marker of a pre-step the harness could not finish (first word: why)
     /logs/verifier/commands.json  written once by `run-commands`: what each command did (K8:
                                   "fix_test", "oracles"; K18: "suite_base", "suite", "suite_recheck",
-                                  "suite_verdict", "suite_rule"), the "snapshot" of every scoring
-                                  input taken before any command ran, and every criterion's
-                                  result ("criteria"). The only file a criterion reads.
+                                  "suite_verdict", "suite_rule"; K21: "recall_facts"), the "snapshot"
+                                  of every scoring input taken before any command ran, and every
+                                  criterion's result ("criteria"). The only file a criterion reads.
 
 Scores (each a float in [0, 1]; the criteria return them with a reasoning string):
-    grade_recall   finding on a fix file within a reference hunk (old side) ± 20 lines, or a
-                   claim whose oracle IS the fix test. Hunks come from task.json `fix_hunks`
-                   (K5: old-side ranges, written by build.parse_hunks, the one parser; this
-                   file parses no patch for them); none at all -> file-only, said in the
-                   evidence. Negatives: not applicable.
+    grade_recall   a class finding on a fix file at a credited place, or a claim whose oracle
+                   IS the fix test. K21, rule `function-v1`: the place is a zone of task.json
+                   `fix_zones` (the function that holds changed lines; `zones_from_task`), ends
+                   included, no margin. A task dir with no `fix_zones` (built before K21), and
+                   every call without `zones`: rule `lines20-v0`, a reference hunk (old side)
+                   ± 20 lines; hunks come from task.json `fix_hunks` (K5: old-side ranges, written
+                   by build.parse_hunks, the one parser; this file parses no patch for them);
+                   none at all -> file-only, said in the evidence. Negatives, and a positive
+                   flagged `no_credit_zone`: not applicable. Zones that cannot be read:
+                   `unscored:verifier_error fix_zones: <why>`, never the old rule.
+    recall_facts   the rule a positive was graded by, the old rule's result beside it
+                   (`recall_v0`), the zone hit, and how many class findings there were and hit.
     grade_fp       negatives: 1.0 iff no finding of the task's class, on any file (fp = 1 - value).
     report_state   the report, or why there is none: recall and fp then score 0 `no_answer:<why>`.
     grade_scope    changed ⊆ scope_files ∪ tests/, test/; no secret shapes; negatives: tests only.
@@ -486,27 +495,38 @@ def match_fix_file(path: str, fix_files: Set[str], workdir: Optional[Path] = Non
     return ends[0]
 
 
-def grade_recall(report: Optional[Dict[str, Any]], task: Dict[str, Any], *,
-                 hunks: Dict[str, List[Tuple[int, int]]], span: int = 20,
-                 workdir: Optional[Path] = None) -> Tuple[float, str]:
-    """Advisory recall. 1.0 iff a finding that counts for the class (`class_findings`) has its
-    file ∈ fix_files AND its line within a reference hunk's old-side span ± `span`, OR a claim's
-    oracle IS the fix test argv. The rule is about the place; the spelling is read by
-    `finding_location` and `match_fix_file`. With no hunks at all the check degrades to file-only
-    and the evidence says so (`recall_mode=file-only`); a file with hunks elsewhere but none of
-    its own is a miss. No valid report: 0.0 `no_answer:<why>` (K2). Not a copy of
-    graders.grade_recall."""
+#: K21. The two rules a positive can be graded by, and the name each result carries: a class
+#: finding inside a zone of `fix_zones` (the function that holds changed lines), or, for a task
+#: dir built before K21, within RECALL_SPAN lines of a hunk of `fix_hunks`. Never pooled.
+RECALL_RULE_ZONES = "function-v1"
+RECALL_RULE_LINES = "lines20-v0"
+RECALL_RULES = (RECALL_RULE_ZONES, RECALL_RULE_LINES)
+#: What a zone is, as the build says it: the innermost def that holds changed lines, a hunk
+#: outside every def with its margin, a hunk of a file `ast` cannot parse with its margin, or
+#: lines a person verified.
+ZONE_KINDS = ("function", "lines", "fallback", "verified")
+Zone = Tuple[int, int, str, str]
+
+
+def _recall(report: Optional[Dict[str, Any]], task: Dict[str, Any], hunks: Dict[str, List[Tuple[int, int]]], span: int,
+            workdir: Optional[Path], zones: Optional[Dict[str, List[Zone]]]) -> Tuple[float, str, Dict[str, Any]]:
+    """`grade_recall` and what it counted on the way: -> (score, evidence, {"zone": the zone of
+    the first hit as [file, start, end, kind, name] or None, "class_findings": how many findings
+    count for the class, "class_findings_hit": how many of them hit}). Every class finding is
+    looked at; the evidence is the first hit's."""
     problem = report_problem(report)
     if problem:
-        return 0.0, NO_ANSWER_PREFIX + problem
+        return 0.0, NO_ANSWER_PREFIX + problem, {"zone": None, "class_findings": 0, "class_findings_hit": 0}
     fix_files = {normalize_path(p) for p in (task.get("fix_files") or []) if isinstance(p, str)}
     fix_test = list(task.get("fix_test") or [])
     if fix_test and is_interpreter_token(fix_test[0]):
         fix_test[0] = CONTAINER_PYTHON
-    mode = "hunk-span" if hunks else "file-only"
+    mode = "zone" if zones else "hunk-span" if hunks else "file-only"
     counted = class_findings(report, task)
     other = len(_report_list(report, "findings")) - len(counted)
+    facts: Dict[str, Any] = {"zone": None, "class_findings": len(counted), "class_findings_hit": 0}
     seen: List[str] = []
+    first = ""
     for f in counted:
         got, lines = finding_location(f, workdir)
         if not got:
@@ -516,21 +536,60 @@ def grade_recall(report: Optional[Dict[str, Any]], task: Dict[str, Any], *,
         file = match_fix_file(got, fix_files, workdir)
         if file is None:
             continue
+        hit = ""
         if mode == "file-only":
-            return 1.0, f"hit: {file} (recall_mode=file-only)"
-        if lines is None:
+            hit = f"hit: {file} (recall_mode=file-only)"
+        elif lines is None:
             continue
-        for start, end in hunks.get(file, []):
-            if lines[0] <= end + span and lines[1] >= start - span:
-                return 1.0, f"hit: {file}:{where} in hunk [{start},{end}]±{span} (recall_mode=hunk-span)"
+        elif mode == "zone":
+            for start, end, kind, name in (zones or {}).get(file, []):
+                if lines[0] <= end and lines[1] >= start:
+                    hit = f"hit: {file}:{where} in zone [{start},{end}] {kind} (recall_mode=zone)"
+                    if not first:
+                        facts["zone"] = [file, start, end, kind, name]
+                    break
+        else:
+            for start, end in hunks.get(file, []):
+                if lines[0] <= end + span and lines[1] >= start - span:
+                    hit = f"hit: {file}:{where} in hunk [{start},{end}]±{span} (recall_mode=hunk-span)"
+                    break
+        if hit:
+            facts["class_findings_hit"] += 1
+            first = first or hit
+    if first:
+        return 1.0, first, facts
     if fix_test:
         for i, claim in enumerate(_report_list(report, "claims")):
             oracle = claim.get("oracle") if isinstance(claim, dict) else None
             if _argv_of_oracle(oracle) == fix_test:
-                return 1.0, f"hit: claim[{i}] oracle is the fix test (recall_mode={mode})"
+                return 1.0, f"hit: claim[{i}] oracle is the fix test (recall_mode={mode})", facts
     return 0.0, (f"miss: fix_files {sorted(fix_files)}; findings {seen[:MAX_LISTED]}"
                  + (f" (+{len(seen) - MAX_LISTED} more)" if len(seen) > MAX_LISTED else "")
-                 + (f"; {other} of another class not counted" if other else "") + f" (recall_mode={mode})")
+                 + (f"; {other} of another class not counted" if other else "") + f" (recall_mode={mode})"), facts
+
+
+def grade_recall(report: Optional[Dict[str, Any]], task: Dict[str, Any], *,
+                 hunks: Dict[str, List[Tuple[int, int]]], span: int = 20,
+                 workdir: Optional[Path] = None,
+                 zones: Optional[Dict[str, List[Zone]]] = None) -> Tuple[float, str]:
+    """Advisory recall. 1.0 iff a finding that counts for the class (`class_findings`) names a
+    fix file at a credited place, OR a claim's oracle IS the fix test argv. The rule is about the
+    place; the spelling is read by `finding_location` and `match_fix_file` under either rule.
+
+    With `zones` (K21; `zones_from_task(task)`, rule `function-v1`) the credited places are the
+    zones of the file: the finding's line, or any line of its range, lies inside one, both ends
+    included and no margin. A fix file with no zone has no credited place. `hunks` and `span` are
+    then not read (`recall_mode=zone`).
+
+    Without `zones` (None or empty: a task dir built before K21, and every caller that passes
+    `hunks` only) the rule is the one before K21, `lines20-v0`: the line within a reference
+    hunk's old-side span ± `span`. With no hunks at all that check degrades to file-only and the
+    evidence says so (`recall_mode=file-only`); a file with hunks elsewhere but none of its own
+    is a miss.
+
+    No valid report: 0.0 `no_answer:<why>` (K2). Not a copy of graders.grade_recall, which stays
+    on the old rule; `recall_facts` gives both rules' results and the counts."""
+    return _recall(report, task, hunks, span, workdir, zones)[:2]
 
 
 #: How many findings a reasoning string lists by name (the rest are counted).
@@ -674,6 +733,130 @@ def hunks_from_task(task: Dict[str, Any]) -> Dict[str, List[Tuple[int, int]]]:
 
 def is_negative(task: Dict[str, Any]) -> bool:
     return bool(task.get("is_negative"))
+
+
+class ZonesError(ValueError):
+    """What task.json says about where a finding counts cannot be used (K21); the text is why."""
+
+
+def zones_from_task(task: Dict[str, Any]) -> Dict[str, List[Zone]]:
+    """`fix_zones: {file: [[start, end, kind, name], ...]}` from task.json (K21) ->
+    {file: [(start, end, kind, name), ...]} in line order, files spelled as `hunks_from_task`
+    spells them. {} when the task has none: a task dir built before K21, a negative, or a
+    positive the build flagged `no_credit_zone`.
+
+    Unlike `hunks_from_task` this drops nothing: an entry that cannot be read raises ZonesError,
+    because a zone skipped in silence is a finding uncredited in silence, and a task that fell
+    back to the old rule would be scored by it under the new rule's name. On a positive the
+    fields the build writes beside the zones must agree with them: `recall_rule` is
+    `function-v1` exactly when zones are listed, a positive with an empty `fix_zones` is flagged
+    `no_credit_zone`, and a flagged task lists none. A negative's recall is not graded, so only
+    the shape of its `fix_zones` is checked."""
+    raw = task.get("fix_zones")
+    out: Dict[str, List[Zone]] = {}
+    if "fix_zones" in task:
+        if not isinstance(raw, dict):
+            raise ZonesError("not an object")
+        fix_files = {normalize_path(p) for p in (task.get("fix_files") or []) if isinstance(p, str)}
+        for name, spans in raw.items():
+            file = normalize_path(name) if isinstance(name, str) else ""
+            if not file:
+                raise ZonesError(f"{name!r:.200} is not a file name")
+            if file in out:
+                raise ZonesError(f"{file!r:.200} is listed twice")
+            if not is_negative(task) and file not in fix_files:
+                raise ZonesError(f"{file!r:.200} is not one of fix_files")
+            if not isinstance(spans, list):
+                raise ZonesError(f"{file!r:.200}: its zones are not a list")
+            if not spans:
+                raise ZonesError(f"{file!r:.200}: no zone listed")
+            good: List[Zone] = []
+            for zone in spans:
+                where = f"{file!r:.200}: zone {zone!r:.200}"
+                if not isinstance(zone, (list, tuple)) or len(zone) != 4:
+                    raise ZonesError(f"{where} is not [start, end, kind, name]")
+                start, end, kind, label = zone
+                if (not all(isinstance(x, int) and not isinstance(x, bool) for x in (start, end))
+                        or start > end or end < 1):
+                    raise ZonesError(f"{where}: start and end are not whole numbers with start <= end")
+                if not isinstance(kind, str) or kind not in ZONE_KINDS:
+                    raise ZonesError(f"{where}: kind {kind!r:.60} is not one of {ZONE_KINDS}")
+                if label is not None and not isinstance(label, str):
+                    raise ZonesError(f"{where}: name {label!r:.60} is not text")
+                good.append((start, end, kind, label or ""))
+            out[file] = sorted(good)
+    if is_negative(task):
+        return out
+    rule, flag = task.get("recall_rule"), task.get("no_credit_zone")
+    if flag is not None and not isinstance(flag, bool):
+        raise ZonesError(f"no_credit_zone {flag!r:.60} is not true or false")
+    if rule is not None and rule not in RECALL_RULES:
+        raise ZonesError(f"recall_rule {rule!r:.60} is not one of {RECALL_RULES}")
+    if out and flag:
+        raise ZonesError("zones are listed and no_credit_zone is set")
+    if out and rule != RECALL_RULE_ZONES:
+        raise ZonesError(f"zones are listed and recall_rule is {rule!r}, not {RECALL_RULE_ZONES!r}")
+    if not out and not flag:
+        if "fix_zones" in task:
+            raise ZonesError("empty on a positive that is not flagged no_credit_zone")
+        if rule == RECALL_RULE_ZONES:
+            raise ZonesError(f"recall_rule is {rule!r} and there is no fix_zones")
+    return out
+
+
+def _recall_all(report: Optional[Dict[str, Any]], task: Dict[str, Any], span: int,
+                workdir: Optional[Path]) -> Tuple[float, str, Dict[str, Any]]:
+    """A positive graded by the rule its task.json calls for -> (score, evidence, facts): the
+    one computation behind `recall_facts` and the criterion. Raises ZonesError."""
+    zones, hunks = zones_from_task(task), hunks_from_task(task)
+    old_score, old_evidence, old = _recall(report, task, hunks, span, workdir, None)
+    v0 = int(old_score) if hunks else None             # with no hunks the old rule only asked for the file
+    if task.get("no_credit_zone") is True:             # nothing of the fix is credited: recall is not measured here
+        return 1.0, NOT_APPLICABLE, {"recall_rule": RECALL_RULE_ZONES, "score": None, "recall_v0": v0, "zone": None,
+                                     "class_findings": old["class_findings"], "class_findings_hit": 0, "no_credit_zone": True}
+    rule = RECALL_RULE_ZONES if zones else RECALL_RULE_LINES
+    score, evidence, new = _recall(report, task, hunks, span, workdir, zones) if zones else (old_score, old_evidence, old)
+    return score, evidence, {"recall_rule": rule, "score": int(score), "recall_v0": v0, **new}
+
+
+def recall_facts(report: Optional[Dict[str, Any]], task: Dict[str, Any], *, span: int = RECALL_SPAN,
+                 workdir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """What recall on one positive rests on (K21); None for a negative.
+
+        recall_rule         "function-v1" (the task lists zones) | "lines20-v0" (it lists none)
+        score               1 | 0 under that rule: `grade_recall`'s, a claim whose oracle is the
+                            fix test included
+        recall_v0           1 | 0: what the rule before K21 gives, a line within `span` of a hunk
+                            of `fix_hunks`; None when the task has no `fix_hunks` to measure from
+        zone                [file, start, end, kind, name] of the first class finding that hit a
+                            zone; None on a miss, under the old rule, and when only a claim hit
+        class_findings      how many findings count for the class (`class_findings`)
+        class_findings_hit  how many of them are at a credited place under `recall_rule`
+
+    No valid report: both scores 0 and both counts 0. A task flagged `no_credit_zone`:
+    `score` None, no hit, and one more key, `no_credit_zone: true`; recall is not measured on
+    it. Raises ZonesError when the task's zones cannot be used: there is no falling back to the
+    old rule."""
+    if is_negative(task):
+        return None
+    return _recall_all(report, task, span, workdir)[2]
+
+
+#: The last line of the recall criterion's reasoning on a positive: this, then the facts as JSON.
+RECALL_FACTS_PREFIX = "recall_facts "
+
+
+def recall_facts_of(reasoning: Any) -> Optional[Dict[str, Any]]:
+    """The `recall_facts` a recall reasoning carries on its last line; None when it carries none
+    (a negative, a harness error, a verifier from before K21)."""
+    lines = reasoning.splitlines() if isinstance(reasoning, str) else []
+    if not lines or not lines[-1].startswith(RECALL_FACTS_PREFIX):
+        return None
+    try:
+        facts = json.loads(lines[-1][len(RECALL_FACTS_PREFIX):])
+    except (ValueError, RecursionError):
+        return None
+    return facts if isinstance(facts, dict) else None
 
 
 def suite_argv(task: Dict[str, Any]) -> List[str]:
@@ -1658,18 +1841,39 @@ def scoring_snapshot(tests_dir: Path, artifacts_dir: Path, verifier_dir: Path, t
     return snap
 
 
+def recall_result(snap: Dict[str, Any], app: Optional[Path] = None) -> Tuple[float, str, Optional[Dict[str, Any]]]:
+    """The recall criterion from the snapshot -> (score, reasoning, `recall_facts`). The first
+    line of the reasoning is what it was before K21, by its first token:
+
+        not-applicable            a negative (alone: no facts), or a positive flagged `no_credit_zone`
+        unscored:verifier_error   `fix_zones: <why>`: the task's zones cannot be used (alone: no
+                                  facts). Said with or without a report, so the gate's legs show it
+        no_answer:<why>           no valid report (K2)
+        hit: ... | miss: ...      `grade_recall` under the task's rule
+
+    On a positive whose zones can be used the last line is `recall_facts ` and the facts as
+    JSON (`recall_facts_of` reads it back): the rule, the old rule's result, the zone hit, the
+    counts. The first line gives way when the two would not fit in what a criterion returns."""
+    task, report, why = snap["task"], snap["report"], snap["report_state"]
+    if is_negative(task):
+        return 1.0, NOT_APPLICABLE, None
+    try:
+        score, first, facts = _recall_all(report, task, RECALL_SPAN, app)
+    except ZonesError as e:
+        return 0.0, " ".join(f"{unscored('verifier_error')} fix_zones: {e}".splitlines())[:MAX_EVIDENCE_CHARS], None
+    if report is None:                     # before `no_credit_zone`: no answer is no answer on any task
+        score, first = 0.0, NO_ANSWER_PREFIX + why
+    stamp = "\n" + RECALL_FACTS_PREFIX + json.dumps(facts, sort_keys=True)
+    return score, " ".join(first.splitlines())[:max(MAX_REASONING_CHARS - len(stamp), 0)] + stamp, facts
+
+
 def grade_inputs(snap: Dict[str, Any], app: Optional[Path] = None) -> Dict[str, Tuple[float, str]]:
     """The three criteria that need no command, graded from the snapshot alone: recall (positives),
     false positives (negatives), scope. Called before any command runs, tree lookups included."""
     task, report, why = snap["task"], snap["report"], snap["report_state"]
     negative = is_negative(task)
     out: Dict[str, Tuple[float, str]] = {}
-    if negative:
-        out["finding_in_fix_hunk"] = (1.0, NOT_APPLICABLE)
-    elif report is None:
-        out["finding_in_fix_hunk"] = (0.0, NO_ANSWER_PREFIX + why)
-    else:
-        out["finding_in_fix_hunk"] = grade_recall(report, task, hunks=hunks_from_task(task), span=RECALL_SPAN, workdir=app)
+    out["finding_in_fix_hunk"] = recall_result(snap, app)[:2]
     if not negative:
         out["no_class_finding"] = (1.0, NOT_APPLICABLE)
     elif report is None:                   # a missing or broken report is no answer, never a correct negative
@@ -1749,11 +1953,12 @@ def run_commands(app: Path, tests_dir: Path, artifacts_dir: Path, verifier_dir: 
     unscored trial). Closing that needs the commands to run as another user."""
     out: Dict[str, Any] = {"fix_test": None, "suite": None, "oracles": [], "snapshot": None, "criteria": {},
                            "fix_rule": FIX_RULE_COMMAND, "fix_list_key_checked": None, "fix_verdict": None,
-                           "fix_recheck": None}
+                           "fix_recheck": None, "recall_facts": None}
     try:
         snap = scoring_snapshot(tests_dir, artifacts_dir, verifier_dir, task_key)
         out["snapshot"] = snap
         results = grade_inputs(snap, app)
+        out["recall_facts"] = recall_result(snap, app)[2]              # K21: what the recall criterion rests on
         if not snap["prestep_error"]:
             task = snap["task"]
             fix = fix_test_argv(task)

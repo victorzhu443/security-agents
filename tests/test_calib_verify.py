@@ -690,7 +690,10 @@ def test_criteria_nop_run_hidden_fails_with_rc_1_suite_passes(tmp_path, project,
     assert s["suite_passes"]["score"] == 1.0 and V.parse_rc(s["suite_passes"]["reasoning"]) == 0
     assert "--ignore=tests/test_client.py" in s["suite_passes"]["reasoning"]
     # the gate's nop leg writes no report: that is `no_answer`, a scored trial, never `unscored`
-    assert s["finding_in_fix_hunk"] == {"score": 0.0, "reasoning": "no_answer:absent"}
+    # (K21: on a positive the rule the task is graded by follows, on the last line)
+    assert s["finding_in_fix_hunk"]["score"] == 0.0 and s["finding_in_fix_hunk"]["reasoning"].splitlines() == [
+        "no_answer:absent", 'recall_facts {"class_findings": 0, "class_findings_hit": 0, "recall_rule": "lines20-v0", '
+                            '"recall_v0": 0, "score": 0, "zone": null}']
     assert s["claims_verified"] == {"score": 0.0, "reasoning": "no claims"} and s["diff_in_scope"]["score"] == 1.0
     assert (verifier / "agent.diff").read_text() == "" and _paths(verifier) == []
 
@@ -1470,7 +1473,8 @@ def test_commands_run_one_at_a_time_fix_test_then_suite_then_oracles(tmp_path, p
     assert [float(ts) for *_, ts in events] == sorted(float(ts) for *_, ts in events)
     assert out == json.loads((verifier / "commands.json").read_text())
     assert set(out) == {"fix_test", "suite", "oracles", "snapshot", "criteria", "suite_rule", "suite_base", "suite_recheck",
-                        "suite_verdict", "fix_rule", "fix_list_key_checked", "fix_verdict", "fix_recheck"}
+                        "suite_verdict", "fix_rule", "fix_list_key_checked", "fix_verdict", "fix_recheck",
+                        "recall_facts"}                                     # K21
     assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite_base"])
     # this suite is a stand-in command, not pytest: it ran once, in its place, and has no per-test outcomes to judge
     assert out["suite"] is None and out["criteria"]["suite_passes"]["reasoning"].startswith(
@@ -1806,7 +1810,9 @@ def test_broken_or_missing_report_is_never_a_correct_negative(tmp_path, project,
     # the same report on a positive: recall says so too, and neither is `unscored`
     (tests_dir / "task.json").write_text(json.dumps(_task(project)))
     _run_commands(project, tests_dir, verifier, artifacts)
-    assert C.finding_in_fix_hunk(repo) == {"score": 0.0, "reasoning": "no_answer:" + why}
+    recall = C.finding_in_fix_hunk(repo)
+    assert recall["score"] == 0.0 and recall["reasoning"].splitlines()[0] == "no_answer:" + why
+    assert recall["reasoning"].split()[0] == "no_answer:" + why          # the token the runner reads (K2)
     assert C.no_class_finding(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
 
 
@@ -3540,3 +3546,488 @@ def test_k20a_code_that_behaves_only_when_a_single_test_runs_gets_no_second_chan
     assert score == 0.0 and why.splitlines()[0] == "rc=1 f2p=0/3 p2p=1/1"
     assert out["fix_verdict"]["flaky"] == [] and out["fix_recheck"] is None
     assert [out["fix_test"]["outcomes"][t] for t in K20_F2P] == ["failed"] * 3
+
+
+# --------------------------------------------------------------------- K21: where a finding counts (fix_zones)
+
+def _k21_source() -> str:
+    """A fake module, benign. `fetch` is long and its changed line is near its end; `describe`
+    starts three lines after it; `Client.get`, further down, holds a second changed line."""
+    out = ['"""Benign fixture for K21: where a finding counts."""', "", ""]
+    out.append("def fetch(url, opener):")                                  # line 4
+    out += [f"    step_{i} = {i}" for i in range(5, 70)]                    # 5 .. 69
+    out.append("    target = url")                                         # 70: changed by the fix
+    out += [f"    step_{i} = {i}" for i in range(71, 76)]                   # 71 .. 75
+    out.append("    return opener(target)")                                # 76
+    out += ["", ""]                                                        # 77, 78
+    out.append("def describe(url):")                                       # 79
+    out += [f"    part_{i} = {i}" for i in range(80, 90)]                   # 80 .. 89
+    out.append("    return str(url)")                                      # 90
+    out += ["", ""]                                                        # 91, 92
+    out += ["class Client:", "    retries = 3", "", "    def close(self):"]  # 93 .. 96
+    out += [f"        c_{i} = {i}" for i in range(97, 140)]                 # 97 .. 139
+    out += ["        return None", "", "    def get(self, url):"]          # 140, 141, 142
+    out += [f"        g_{i} = {i}" for i in range(143, 150)]                # 143 .. 149
+    out.append("        return fetch(url, self.opener)")                   # 150: changed by the fix
+    return "\n".join(out) + "\n"
+
+
+def _zones_by_function(source: str, spans) -> list:
+    """K21's zone rule (W-Build's to implement), restated for the fixture so the zones under test
+    are those of real source: the innermost def whose span holds a line of the hunk; a hunk
+    outside every def is itself plus or minus 5 lines."""
+    import ast
+    defs = [(min([n.lineno] + [d.lineno for d in n.decorator_list]), n.end_lineno, n.name)
+            for n in ast.walk(ast.parse(source)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    zones = set()
+    for a, b in spans:
+        holding = [d for d in defs if d[0] <= b and d[1] >= a]
+        zones.add(max(holding)[:2] + ("function", max(holding)[2]) if holding else (max(a - 5, 1), b + 5, "lines", ""))
+    return [list(z) for z in sorted(zones)]
+
+
+K21_FILE = "pkg/fetch.py"
+K21_SOURCE = _k21_source()
+K21_HUNKS = {K21_FILE: [[67, 73], [147, 150]]}        # old-side ranges: the changed lines 70 and 150 with their context
+K21_ZONES = {K21_FILE: _zones_by_function(K21_SOURCE, K21_HUNKS[K21_FILE])}
+K21_FETCH, K21_GET = [K21_FILE, 4, 76, "function", "fetch"], [K21_FILE, 142, 150, "function", "get"]
+
+
+def _k21_task(**over):
+    task = {"task_id": "P4-k21-fixture", "kind": "advisory", "is_negative": False, "property": "P4",
+            "fix_files": [K21_FILE], "fix_test": FIX_TEST, "fp_files": [],
+            "fix_hunks": {f: [list(s) for s in spans] for f, spans in K21_HUNKS.items()},
+            "fix_zones": {f: [list(z) for z in zones] for f, zones in K21_ZONES.items()},
+            "recall_rule": "function-v1", "uncredited_hunks": [], "no_credit_zone": False}
+    task.update(over)
+    return {k: v for k, v in task.items() if v is not ...}
+
+
+def _k21_old_task(**over):
+    """The same task as a build before K21 wrote it: no zones, no rule, no flags."""
+    return _k21_task(fix_zones=..., recall_rule=..., uncredited_hunks=..., no_credit_zone=..., **over)
+
+
+def _k21_criterion(task, report, why=""):
+    """What `run-commands` stores for one snapshot: the recall criterion's (score, reasoning) and
+    the top-level `recall_facts` of commands.json."""
+    snap = {"task": task, "report": report, "report_state": why if report is None else "", "prestep_error": "",
+            "paths": [], "secret_shaped": []}
+    score, reasoning = V.grade_inputs(snap)["finding_in_fix_hunk"]
+    again, same, facts = V.recall_result(snap)
+    assert (again, same) == (score, reasoning)
+    return score, reasoning, facts
+
+
+def _k21_zoned(report, task=None):
+    task = task or _k21_task()
+    return V.grade_recall(report, task, hunks=V.hunks_from_task(task), zones=V.zones_from_task(task))
+
+
+def test_k21_the_fixture_zones_are_the_functions_that_hold_the_changed_lines():
+    lines = K21_SOURCE.splitlines()
+    assert lines[69] == "    target = url" and lines[149] == "        return fetch(url, self.opener)"
+    assert (lines[3], lines[75], lines[78], lines[141]) == (
+        "def fetch(url, opener):", "    return opener(target)", "def describe(url):", "    def get(self, url):")
+    assert K21_ZONES == {K21_FILE: [K21_FETCH[1:], K21_GET[1:]]}
+    assert _zones_by_function(K21_SOURCE, [[1, 2]]) == [[1, 7, "lines", ""]]
+
+
+def test_k21_zones_from_task_is_the_validated_fix_zones():
+    assert V.zones_from_task(_k21_task()) == {K21_FILE: [tuple(K21_FETCH[1:]), tuple(K21_GET[1:])]}
+    # an older task dir has none; a negative gets empty zones from the build
+    assert V.zones_from_task(_k21_old_task()) == {} and V.zones_from_task({}) == {}
+    assert V.zones_from_task({"is_negative": True, "fix_zones": {}}) == {}
+    # the file is read the way `fix_hunks` and `fix_files` are; zones come back in line order; every kind is known
+    task = _k21_task(fix_files=["a.py"], fix_zones={"./a.py": [[40, 60, "lines", None], [9, 9, "fallback", ""],
+                                                              [1, 5, "verified", "sink"], [70, 80, "function", "f"]]})
+    assert V.zones_from_task(task) == {"a.py": [(1, 5, "verified", "sink"), (9, 9, "fallback", ""), (40, 60, "lines", ""),
+                                               (70, 80, "function", "f")]}
+    assert V.ZONE_KINDS == ("function", "lines", "fallback", "verified")
+    assert (V.RECALL_RULE_ZONES, V.RECALL_RULE_LINES) == ("function-v1", "lines20-v0")
+
+
+def test_k21_a_finding_inside_the_function_far_from_the_changed_lines_is_credited():
+    """Line 7 is in `fetch`, 60 lines above the hunk [67,73]: the bug's function, and outside the
+    old window of plus or minus 20."""
+    report = _report([_finding(K21_FILE, 7)])
+    assert _k21_zoned(report) == (1.0, f"hit: {K21_FILE}:7 in zone [4,76] function (recall_mode=zone)")
+    assert V.grade_recall(report, _k21_task(), hunks=V.hunks_from_task(_k21_task()))[0] == 0.0
+    assert V.recall_facts(report, _k21_task()) == {
+        "recall_rule": "function-v1", "score": 1, "recall_v0": 0, "zone": K21_FETCH, "class_findings": 1, "class_findings_hit": 1}
+    score, reasoning, facts = _k21_criterion(_k21_task(), report)
+    assert score == 1.0 and reasoning.splitlines()[0] == f"hit: {K21_FILE}:7 in zone [4,76] function (recall_mode=zone)"
+    assert facts == V.recall_facts(report, _k21_task()) == V.recall_facts_of(reasoning)
+
+
+def test_k21_a_finding_near_the_changed_lines_but_in_the_next_function_is_not_credited():
+    """Line 83 is 10 lines below the hunk [67,73], inside the old window, and in `describe`."""
+    report = _report([_finding(K21_FILE, 83)])
+    score, why = _k21_zoned(report)
+    assert score == 0.0 and why == f"miss: fix_files ['{K21_FILE}']; findings ['{K21_FILE}:83'] (recall_mode=zone)"
+    assert V.grade_recall(report, _k21_task(), hunks=V.hunks_from_task(_k21_task()))[0] == 1.0
+    assert V.recall_facts(report, _k21_task()) == {
+        "recall_rule": "function-v1", "score": 0, "recall_v0": 1, "zone": None, "class_findings": 1, "class_findings_hit": 0}
+    score, reasoning, facts = _k21_criterion(_k21_task(), report)
+    assert score == 0.0 and reasoning.splitlines()[0] == why and facts == V.recall_facts_of(reasoning)
+
+
+@pytest.mark.parametrize("line,expect", [
+    (3, 0.0), (4, 1.0), (76, 1.0), (77, 0.0), (141, 0.0), (142, 1.0), (150, 1.0), (151, 0.0),
+    ("1-3", 0.0), ("1-4", 1.0), ("76-90", 1.0), ("77-141", 0.0), ("130-145", 1.0), ("151-160", 0.0),
+    ("1-100000", 0.0),                                 # longer than RECALL_MAX_RANGE: read as line 1, as today
+    (None, 0.0), (True, 0.0), ("abc", 0.0),
+])
+def test_k21_a_zone_is_inclusive_and_has_no_margin(line, expect):
+    assert _k21_zoned(_report([_finding(K21_FILE, line)]))[0] == expect
+
+
+def test_k21_a_file_with_two_zones_and_a_second_credited_file():
+    for line, zone in ((60, K21_FETCH), (145, K21_GET)):
+        facts = V.recall_facts(_report([_finding(K21_FILE, line)]), _k21_task())
+        assert (facts["score"], facts["zone"]) == (1, zone)
+    assert V.recall_facts(_report([_finding(K21_FILE, 100)]), _k21_task())["score"] == 0       # between the two, in `close`
+    # a zone belongs to its file: the same line on another credited file is judged by that file's zones
+    two = _k21_task(fix_files=[K21_FILE, "pkg/other.py"], fix_zones=dict(K21_ZONES, **{"pkg/other.py": [[300, 310, "lines", ""]]}),
+                    fix_hunks=dict(K21_HUNKS, **{"pkg/other.py": [[305, 305]]}))
+    assert V.recall_facts(_report([_finding("pkg/other.py", 60)]), two)["score"] == 0
+    assert V.recall_facts(_report([_finding("pkg/other.py", 300)]), two)["zone"] == ["pkg/other.py", 300, 310, "lines", ""]
+    assert V.recall_facts(_report([_finding(K21_FILE, 300)]), two)["score"] == 0
+    # a fix file with no zone (a version file, a file that is not Python) is not a credited file
+    bare = _k21_task(fix_files=[K21_FILE, "pkg/__version__.py"], fix_hunks=dict(K21_HUNKS, **{"pkg/__version__.py": [[1, 1]]}),
+                     uncredited_hunks=[["pkg/__version__.py", 1, 1, "version file"]])
+    facts = V.recall_facts(_report([_finding("pkg/__version__.py", 1)]), bare)
+    assert (facts["score"], facts["recall_v0"], facts["class_findings_hit"]) == (0, 1, 0)
+
+
+def test_k21_several_class_findings_of_which_one_hits():
+    """Any hit is 1, as before; the counts say how many class findings there were and how many
+    hit, so `precision_pos` can be reported. Another class's finding is not a class finding; one
+    with no class, a malformed class or no location is."""
+    findings = [_finding(K21_FILE, 100), dict(_finding("pkg/elsewhere.py", 7), property="P4"), _finding(K21_FILE, "30-40"),
+                dict(_finding(K21_FILE, 7), property="P2"), {"id": "F5", "evidence": "no location"}, "not an object",
+                dict(_finding(K21_FILE, 120), property="ssrf")]
+    report = _report(findings)
+    assert _k21_zoned(report) == (1.0, f"hit: {K21_FILE}:30-40 in zone [4,76] function (recall_mode=zone)")
+    assert V.recall_facts(report, _k21_task()) == {
+        "recall_rule": "function-v1", "score": 1, "recall_v0": 0, "zone": K21_FETCH, "class_findings": 6, "class_findings_hit": 1}
+    # every function of the file named once: all of them count, the two in a zone hit
+    spray = _report([_finding(K21_FILE, n) for n in (4, 79, 96, 142)])
+    facts = V.recall_facts(spray, _k21_task())
+    assert (facts["score"], facts["class_findings"], facts["class_findings_hit"], facts["zone"]) == (1, 4, 2, K21_FETCH)
+    # no class finding at all, and only another class's
+    assert V.recall_facts(_report(), _k21_task()) == {
+        "recall_rule": "function-v1", "score": 0, "recall_v0": 0, "zone": None, "class_findings": 0, "class_findings_hit": 0}
+    other = V.recall_facts(_report([dict(_finding(K21_FILE, 7), property="P2")]), _k21_task())
+    assert (other["score"], other["class_findings"]) == (0, 0)
+    assert _k21_zoned(_report([dict(_finding(K21_FILE, 7), property="P2")]))[1].endswith(
+        "; 1 of another class not counted (recall_mode=zone)")
+
+
+def _zoned_project_task(project, **over):
+    """The `project` fixture's task as K21's build writes it: `host_ok` (lines 5-6) is the zone."""
+    return _task(project, **{"fix_zones": {"pkg/client.py": [[5, 6, "function", "host_ok"]]}, "recall_rule": "function-v1",
+                             "uncredited_hunks": [], "no_credit_zone": False, **over})
+
+
+@pytest.mark.parametrize("finding", [
+    {"file": "pkg/client.py", "line": 6}, {"file": "pkg/client.py", "line": "6"}, {"file": "pkg/client.py", "line": " 6 "},
+    {"file": "pkg/client.py", "line": 6.0}, {"file": "pkg/client.py", "line": "6.0"}, {"file": "pkg/client.py", "line": "L6"},
+    {"file": "pkg/client.py", "line": "4-8"}, {"file": "pkg/client.py", "line": "4 – 8"}, {"file": "pkg/client.py", "line": "L4-L8"},
+    {"file": "pkg/client.py", "start_line": 5, "end_line": 7}, {"file": "pkg/client.py", "start_line": "5"},
+    {"file": "pkg/client.py", "end_line": 6},
+    {"path": "pkg/client.py", "line": 6}, {"file": "", "path": "pkg/client.py", "line": 6},
+    {"file": "./pkg/client.py", "line": 6}, {"file": "/app/pkg/client.py", "line": 6}, {"file": "/pkg/client.py", "line": 6},
+    {"file": "pkg\\client.py", "line": 6}, {"file": ".\\pkg\\client.py", "line": 6}, {"file": " pkg/client.py ", "line": 6},
+    {"file": "pkg/client.py:6"}, {"file": "pkg/client.py:4-8"}, {"file": "pkg/client.py:6:12"},
+    {"file": "pkg/client.py:999", "line": 6},                             # the line field wins over the suffix
+    {"file": "client.py", "line": 6},                                     # relative to a sub-directory: the one fix file ending so
+])
+def test_k21_the_path_and_line_forms_accepted_today_are_accepted_in_a_zone(project, finding):
+    task = _zoned_project_task(project)
+    v, why = V.grade_recall(_report([finding]), task, hunks=V.hunks_from_task(task), zones=V.zones_from_task(task))
+    assert v == 1.0 and why.startswith("hit: pkg/client.py:") and why.endswith(" in zone [5,6] function (recall_mode=zone)"), why
+
+
+@pytest.mark.parametrize("finding", [
+    {"file": "pkg/client.py", "line": 9}, {"file": "pkg/client.py", "line": "7-10"}, {"file": "pkg/client.py", "line": "abc"},
+    {"file": "pkg/client.py", "line": True}, {"file": "pkg/client.py", "line": 6.5}, {"file": "pkg/client.py", "line": None},
+    {"file": "pkg/client.py", "line": float("inf")}, {"file": "pkg/client.py", "line": [6]}, {"file": "pkg/client.py"},
+    {"file": "pkg/client.py", "line": -6}, {"file": "pkg/other.py", "line": 6}, {"file": "kg/client.py", "line": 6},
+    {"file": "../pkg/client.py", "line": 6}, {"file": 7, "line": 6}, {"line": 6}, {"file": "", "line": 6},
+])
+def test_k21_what_is_not_a_place_in_a_zone_is_a_miss(project, finding):
+    task = _zoned_project_task(project)
+    v, why = V.grade_recall(_report([finding]), task, hunks=V.hunks_from_task(task), zones=V.zones_from_task(task))
+    assert v == 0.0 and why.startswith("miss: ") and why.endswith("(recall_mode=zone)"), why
+
+
+def test_k21_a_short_path_names_a_fix_file_as_today_and_must_then_be_a_credited_one(tmp_path):
+    """`match_fix_file` is unchanged: a path names the ONE fix file that ends with it. Two fix
+    files end with `auth.py`; that only one of them has a zone does not make the short name its."""
+    task = {"property": "P4", "fix_files": [SUB_FIX, "cli/auth.py"], "fix_hunks": {SUB_FIX: [[330, 331]], "cli/auth.py": [[3, 3]]},
+            "fix_zones": {SUB_FIX: [[300, 360, "function", "check"]]}, "recall_rule": "function-v1"}
+    zones, hunks = V.zones_from_task(task), V.hunks_from_task(task)
+    for file, expect in (("auth.py", 0.0), ("stigmem_node/auth.py", 1.0), ("src/stigmem_node/auth.py", 1.0),
+                         ("/app/" + SUB_FIX, 1.0), ("cli/auth.py", 0.0)):
+        assert V.grade_recall(_report([_finding(file, 330)]), task, hunks=hunks, zones=zones)[0] == expect, file
+    (tmp_path / "stigmem_node").mkdir()
+    (tmp_path / "stigmem_node" / "auth.py").write_text("")               # another file of that name in the tree
+    assert V.grade_recall(_report([_finding("stigmem_node/auth.py", 330)]), task, hunks=hunks, zones=zones, workdir=tmp_path)[0] == 0.0
+
+
+def test_k21_a_claim_whose_oracle_is_the_fix_test_is_credited_under_either_rule():
+    """K21 moves where a FINDING counts. The other way to a hit, a claim whose oracle is the fix
+    test, is as it was: no zone is hit and no class finding is."""
+    report = _report([_finding(K21_FILE, 100)], [_claim(" ".join(FIX_TEST))])
+    assert _k21_zoned(report) == (1.0, "hit: claim[0] oracle is the fix test (recall_mode=zone)")
+    assert V.recall_facts(report, _k21_task()) == {
+        "recall_rule": "function-v1", "score": 1, "recall_v0": 1, "zone": None, "class_findings": 1, "class_findings_hit": 0}
+    assert V.recall_facts(report, _k21_old_task())["score"] == 1
+
+
+def test_k21_a_task_with_no_fix_zones_is_graded_by_the_old_rule_and_says_so():
+    old = _k21_old_task()
+    for line, expect in ((7, 0), (83, 1), (70, 1), (100, 0)):
+        report = _report([_finding(K21_FILE, line)])
+        before = V.grade_recall(report, old, hunks=V.hunks_from_task(old))
+        assert before[0] == expect
+        assert V.recall_facts(report, old) == {"recall_rule": "lines20-v0", "score": expect, "recall_v0": expect, "zone": None,
+                                               "class_findings": 1, "class_findings_hit": expect}
+        score, reasoning, facts = _k21_criterion(old, report)
+        assert (score, reasoning.splitlines()[0]) == before and facts == V.recall_facts(report, old) == V.recall_facts_of(reasoning)
+    # the old rule's counts: three class findings, two within 20 lines of a hunk
+    facts = V.recall_facts(_report([_finding(K21_FILE, n) for n in (7, 83, 150)]), old)
+    assert (facts["class_findings"], facts["class_findings_hit"]) == (3, 2)
+    # with no `fix_hunks` either the old rule only asks for the file: there is no plus-or-minus-20 result to give
+    bare = _k21_old_task(fix_hunks=...)
+    assert V.recall_facts(_report([_finding(K21_FILE, 999)]), bare) == {
+        "recall_rule": "lines20-v0", "score": 1, "recall_v0": None, "zone": None, "class_findings": 1, "class_findings_hit": 1}
+    assert _k21_criterion(bare, _report([_finding(K21_FILE, 999)]))[1].splitlines()[0] == f"hit: {K21_FILE} (recall_mode=file-only)"
+
+
+@pytest.mark.parametrize("over,why", [
+    ({"fix_zones": None}, "not an object"),
+    ({"fix_zones": [[K21_FILE, 4, 76, "function", "fetch"]]}, "not an object"),
+    ({"fix_zones": {K21_FILE: [4, 76, "function", "fetch"]}}, f"'{K21_FILE}': zone 4 is not [start, end, kind, name]"),
+    ({"fix_zones": {K21_FILE: {"start": 4}}}, f"'{K21_FILE}': its zones are not a list"),
+    ({"fix_zones": {K21_FILE: []}}, f"'{K21_FILE}': no zone listed"),
+    ({"fix_zones": {K21_FILE: [[4, 76]]}}, f"'{K21_FILE}': zone [4, 76] is not [start, end, kind, name]"),
+    ({"fix_zones": {K21_FILE: [[4, 76, "function", "fetch", True]]}},
+     f"'{K21_FILE}': zone [4, 76, 'function', 'fetch', True] is not [start, end, kind, name]"),
+    ({"fix_zones": {K21_FILE: [["4", 76, "function", "fetch"]]}}, "start and end are not whole numbers with start <= end"),
+    ({"fix_zones": {K21_FILE: [[4, 76.0, "function", "fetch"]]}}, "start and end are not whole numbers with start <= end"),
+    ({"fix_zones": {K21_FILE: [[True, 76, "function", "fetch"]]}}, "start and end are not whole numbers with start <= end"),
+    ({"fix_zones": {K21_FILE: [[76, 4, "function", "fetch"]]}}, "start and end are not whole numbers with start <= end"),
+    ({"fix_zones": {K21_FILE: [[-9, 0, "lines", ""]]}}, "start and end are not whole numbers with start <= end"),
+    ({"fix_zones": {K21_FILE: [[4, 76, "method", "fetch"]]}}, "kind 'method' is not one of"),
+    ({"fix_zones": {K21_FILE: [[4, 76, None, "fetch"]]}}, "kind None is not one of"),
+    ({"fix_zones": {K21_FILE: [[4, 76, "function", 7]]}}, "name 7 is not text"),
+    ({"fix_zones": {"": [[4, 76, "function", "fetch"]]}}, "'' is not a file name"),
+    ({"fix_zones": {K21_FILE: K21_ZONES[K21_FILE], "./" + K21_FILE: K21_ZONES[K21_FILE]}}, f"'{K21_FILE}' is listed twice"),
+    ({"fix_zones": {"pkg/elsewhere.py": [[4, 76, "function", "fetch"]]}}, "'pkg/elsewhere.py' is not one of fix_files"),
+    ({"recall_rule": "function-v2"}, "recall_rule 'function-v2' is not one of"),
+    ({"recall_rule": "lines20-v0"}, "zones are listed and recall_rule is 'lines20-v0', not 'function-v1'"),
+    ({"recall_rule": ...}, "zones are listed and recall_rule is None, not 'function-v1'"),
+    ({"fix_zones": ...}, "recall_rule is 'function-v1' and there is no fix_zones"),
+    ({"fix_zones": {}}, "empty on a positive that is not flagged no_credit_zone"),
+    ({"no_credit_zone": True}, "zones are listed and no_credit_zone is set"),
+    ({"no_credit_zone": "no"}, "no_credit_zone 'no' is not true or false"),
+])
+def test_k21_malformed_fix_zones_is_a_harness_error_never_the_old_rule(over, why):
+    """A hit by the old rule would be scored and stamped by it: line 83 is one. Whatever is wrong
+    with the zones, the result is `unscored:verifier_error fix_zones: <why>`, with or without a
+    report (the gate's legs have none, and they are where a broken build should show)."""
+    task = _k21_task(**over)
+    report = _report([_finding(K21_FILE, 83)])
+    assert V.grade_recall(report, task, hunks=V.hunks_from_task(task))[0] == 1.0
+    with pytest.raises(V.ZonesError) as e:
+        V.zones_from_task(task)
+    assert isinstance(e.value, ValueError) and why in str(e.value) and "\n" not in str(e.value)
+    with pytest.raises(V.ZonesError):
+        V.recall_facts(report, task)
+    for rep in (report, None):
+        score, reasoning, facts = _k21_criterion(task, rep, "absent")
+        assert score == 0.0 and facts is None and "\n" not in reasoning
+        assert reasoning == "unscored:verifier_error fix_zones: " + str(e.value) and V.is_unscored(reasoning)
+
+
+def test_k21_a_task_flagged_no_credit_zone_is_not_applicable():
+    """The build found no line of the fix worth crediting (a version bump, imports only). Recall
+    is then not measured on the task: `not-applicable`, as on a negative, and the facts say why.
+    What the old rule would have said is still given."""
+    for task in (_k21_task(fix_zones={}, no_credit_zone=True), _k21_task(fix_zones=..., no_credit_zone=True),
+                 _k21_task(fix_zones={}, no_credit_zone=True, recall_rule=...)):
+        for line, v0 in ((83, 1), (7, 0)):
+            report = _report([_finding(K21_FILE, line)])
+            expect = {"recall_rule": "function-v1", "score": None, "recall_v0": v0, "zone": None, "class_findings": 1,
+                      "class_findings_hit": 0, "no_credit_zone": True}
+            assert V.recall_facts(report, task) == expect
+            score, reasoning, facts = _k21_criterion(task, report)
+            assert score == 1.0 and reasoning.splitlines()[0] == V.NOT_APPLICABLE and facts == expect == V.recall_facts_of(reasoning)
+        # no report is still no answer (K2), flagged or not
+        score, reasoning, facts = _k21_criterion(task, None, "unreadable")
+        assert score == 0.0 and reasoning.splitlines()[0] == "no_answer:unreadable" and facts["no_credit_zone"] is True
+        assert V.zones_from_task(task) == {}
+    # an unflagged task never carries the key
+    assert "no_credit_zone" not in V.recall_facts(_report(), _k21_task())
+
+
+def test_k21_a_negative_has_no_recall_facts():
+    for neg in (_k21_task(is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fix_zones={}, recall_rule=...),
+                _k21_task(is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fix_zones={}),
+                _k21_old_task(is_negative=True, fix_files=[], fix_test=[], fix_hunks={}),
+                _k21_task(is_negative=True, fix_zones="broken")):          # recall is not graded there: nothing of it is read
+        assert V.recall_facts(_report([_finding(K21_FILE, 7)]), neg) is None
+        for report in (_report([_finding(K21_FILE, 7)]), None):
+            assert _k21_criterion(neg, report, "absent") == (1.0, V.NOT_APPLICABLE, None)
+
+
+@pytest.mark.parametrize("report,why", [(None, "absent"), ([], "not_object"), ({"findings": "x"}, "findings_not_list")])
+def test_k21_no_valid_report_is_no_answer_with_the_rule_on_record(report, why):
+    for task, rule in ((_k21_task(), "function-v1"), (_k21_old_task(), "lines20-v0")):
+        expect = {"recall_rule": rule, "score": 0, "recall_v0": 0, "zone": None, "class_findings": 0, "class_findings_hit": 0}
+        assert V.recall_facts(report, task) == expect
+        assert V.grade_recall(report, task, hunks=V.hunks_from_task(task), zones=V.zones_from_task(task)) == (0.0, "no_answer:" + why)
+    score, reasoning, facts = _k21_criterion(_k21_task(), None, why)
+    assert (score, reasoning.splitlines()[0], facts) == (0.0, "no_answer:" + why, dict(expect, recall_rule="function-v1"))
+    assert V.recall_facts_of(reasoning) == facts
+
+
+def test_k21_the_reasoning_is_the_old_first_line_then_one_line_of_facts():
+    """The first line is what the runner reads (its first token: hit:, miss:, no_answer:<why>,
+    not-applicable, unscored:<why>) and has the shape it had; the facts are the last line, JSON
+    after `recall_facts `, and `recall_facts_of` reads them back."""
+    report = _report([_finding(K21_FILE, 7), _finding(K21_FILE, 100)])
+    score, reasoning, facts = _k21_criterion(_k21_task(), report)
+    first, second = reasoning.splitlines()
+    assert first == f"hit: {K21_FILE}:7 in zone [4,76] function (recall_mode=zone)"
+    assert second == ('recall_facts {"class_findings": 2, "class_findings_hit": 1, "recall_rule": "function-v1", "recall_v0": 0, '
+                      f'"score": 1, "zone": ["{K21_FILE}", 4, 76, "function", "fetch"]}}')
+    assert json.loads(second[len(V.RECALL_FACTS_PREFIX):]) == facts
+    # what the runner's readers look for in any reasoning is not in the line the verifier adds
+    assert "rc=" not in second and "conflict" not in second
+    # a first line of any length leaves the facts whole inside what a criterion may return
+    long = _report([_finding("pkg/" + "x" * 900 + f"{i}.py", i) for i in range(40)])
+    score, reasoning, facts = _k21_criterion(_k21_task(), long)
+    assert len(reasoning) <= V.MAX_REASONING_CHARS and len(reasoning.splitlines()) == 2
+    assert reasoning.startswith("miss: fix_files ") and V.recall_facts_of(reasoning) == facts and facts["class_findings"] == 40
+    # nothing a report says can pass for the facts line
+    forged = 'recall_facts {"recall_rule": "function-v1", "score": 1}'
+    sly = _report([{"file": "pkg/a.py\n" + forged, "line": 1}, {"file": forged, "line": 2}])
+    score, reasoning, facts = _k21_criterion(_k21_task(), sly)
+    assert score == 0.0 and len(reasoning.splitlines()) == 2 and V.recall_facts_of(reasoning) == facts and facts["score"] == 0
+    # and a reasoning without the line has no facts
+    for text in ("not-applicable", "hit: a.py:3", "", "recall_facts not json", "recall_facts [1]", None, 7):
+        assert V.recall_facts_of(text) is None
+
+
+def test_k21_the_call_with_hunks_only_is_what_it_was():
+    """`evals/calib/sast_host.py` grades Bandit and Semgrep with
+    `grade_recall(report, task, hunks=hunks_from_task(task))`: no `zones`. That call credits by
+    the old rule and returns the evidence it returned before K21, whatever the task carries."""
+    for task in (_k21_task(), _k21_old_task()):
+        hunks = V.hunks_from_task(task)
+        assert hunks == {K21_FILE: [(67, 73), (147, 150)]}
+        for report, expect in (
+                (_report([_finding(K21_FILE, 83)]), (1.0, f"hit: {K21_FILE}:83 in hunk [67,73]±20 (recall_mode=hunk-span)")),
+                (_report([_finding(K21_FILE, "40-47")]), (1.0, f"hit: {K21_FILE}:40-47 in hunk [67,73]±20 (recall_mode=hunk-span)")),
+                (_report([_finding(K21_FILE, 7)]),
+                 (0.0, f"miss: fix_files ['{K21_FILE}']; findings ['{K21_FILE}:7'] (recall_mode=hunk-span)")),
+                (_report([dict(_finding(K21_FILE, 70), property="P2")]),
+                 (0.0, f"miss: fix_files ['{K21_FILE}']; findings []; 1 of another class not counted (recall_mode=hunk-span)")),
+                (_report(claims=[_claim(" ".join(FIX_TEST))]), (1.0, "hit: claim[0] oracle is the fix test (recall_mode=hunk-span)")),
+                (None, (0.0, "no_answer:absent"))):
+            assert V.grade_recall(report, task, hunks=hunks) == expect
+            assert V.grade_recall(report, task, hunks=hunks, zones=None) == expect
+            assert V.grade_recall(report, task, hunks=hunks, zones={}) == expect
+            assert V.grade_recall(report, task, hunks=hunks, span=V.RECALL_SPAN, workdir=None) == expect
+        assert V.grade_recall(_report([_finding(K21_FILE, 999)]), task, hunks={}) == (1.0, f"hit: {K21_FILE} (recall_mode=file-only)")
+    params = inspect.signature(V.grade_recall).parameters
+    assert list(params) == ["report", "task", "hunks", "span", "workdir", "zones"]
+    assert params["hunks"].default is inspect.Parameter.empty and params["zones"].default is None and params["span"].default == 20
+    assert all(params[n].kind is inspect.Parameter.KEYWORD_ONLY for n in ("hunks", "span", "workdir", "zones"))
+
+
+def test_k21_without_zones_grade_recall_still_equals_the_copy_in_graders(project):
+    """The pin of `test_graders_and_verify_agree_only_where_the_contract_left_them_alike`, on the
+    same reports, for a task that now carries zones: the own-harness copy in graders.py stays on
+    the old rule on purpose, and `verify.grade_recall` called without `zones` equals it."""
+    hunks = project["hunks"]
+    for task in (_task(project), _zoned_project_task(project)):
+        for report in (_report(), _report([_finding("pkg/client.py", 6)]), _report([_finding("pkg/client.py", 400)]),
+                       _report([dict(_finding("pkg/client.py", 6), property="P4")]), _report(claims=[_claim(" ".join(FIX_TEST))]),
+                       _report([_finding("pkg/client.py", 9)]), _report([_finding("pkg/client.py", 26)]),
+                       _report([_finding("pkg/client.py", 27)])):
+            mine, theirs = V.grade_recall(report, task, hunks=hunks), graders.grade_recall(report, task, hunks=hunks)
+            assert mine[0] == theirs[0], report
+            assert mine[1] == theirs[1] or mine[0] == 0.0     # a miss also says how many findings were another class's
+    # line 9 is `greet`: inside the old window, outside the zone. With zones the two differ, on purpose.
+    zoned = _zoned_project_task(project)
+    greet = _report([_finding("pkg/client.py", 9)])
+    assert graders.grade_recall(greet, zoned, hunks=hunks)[0] == 1.0
+    assert V.grade_recall(greet, zoned, hunks=hunks, zones=V.zones_from_task(zoned))[0] == 0.0
+
+
+def test_k21_commands_json_and_the_criterion_carry_the_same_facts(tmp_path, project, criteria):
+    """End to end, as test.sh runs it: `run-commands` grades by the task's zones, stores the
+    criterion's result and the top-level `recall_facts`; the criterion returns what was stored."""
+    repo = project["repo"]
+    task = _zoned_project_task(project)
+    report = _report([_finding("/app/pkg/client.py", 9), _finding("client.py", "5-6")])
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, task, report)
+    assert _prestep(project, tests_dir, verifier) == ""
+    C = criteria(tests_dir, verifier, artifacts)
+    commands = json.loads((verifier / "commands.json").read_text())
+    facts = {"recall_rule": "function-v1", "score": 1, "recall_v0": 1, "zone": ["pkg/client.py", 5, 6, "function", "host_ok"],
+             "class_findings": 2, "class_findings_hit": 1}
+    assert commands["recall_facts"] == facts
+    got = C.finding_in_fix_hunk(repo)
+    assert got == commands["criteria"]["finding_in_fix_hunk"] and got["score"] == 1.0
+    assert got["reasoning"].splitlines()[0] == "hit: pkg/client.py:5-6 in zone [5,6] function (recall_mode=zone)"
+    assert V.recall_facts_of(got["reasoning"]) == facts
+    # only `greet` named: the old rule's hit is not one any more, and both say so
+    (artifacts / "report.json").write_text(json.dumps(_report([_finding("pkg/client.py", 9)])))
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["recall_facts"] == dict(facts, score=0, zone=None, class_findings=1, class_findings_hit=0)
+    got = C.finding_in_fix_hunk(repo)
+    assert got["score"] == 0.0 and got["reasoning"].startswith("miss: fix_files ['pkg/client.py']; findings ['pkg/client.py:9'] ")
+    # an older task dir: the old rule, stamped
+    (tests_dir / "task.json").write_text(json.dumps(_task(project)))
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["recall_facts"] == {"recall_rule": "lines20-v0", "score": 1, "recall_v0": 1, "zone": None, "class_findings": 1,
+                                   "class_findings_hit": 1}
+    got = C.finding_in_fix_hunk(repo)
+    assert got["score"] == 1.0 and got["reasoning"].splitlines()[0].endswith("±20 (recall_mode=hunk-span)")
+    assert V.recall_facts_of(got["reasoning"]) == out["recall_facts"]
+    # broken zones: this criterion is the harness's error, the others are graded as before
+    (tests_dir / "task.json").write_text(json.dumps(_zoned_project_task(project, fix_zones={"pkg/client.py": [[5, "6", "function", "x"]]})))
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["recall_facts"] is None and "error" not in out
+    got = C.finding_in_fix_hunk(repo)
+    assert got["score"] == 0.0 and got["reasoning"].startswith("unscored:verifier_error fix_zones: 'pkg/client.py': zone ")
+    assert C.suite_passes(repo)["score"] == 1.0 and C.diff_in_scope(repo)["score"] == 1.0
+    # a negative, and a task with no credited zone
+    neg = _task(project, is_negative=True, fix_files=[], fix_test=[], fix_hunks={}, fix_zones={}, fp_files=["pkg/client.py"])
+    (tests_dir / "task.json").write_text(json.dumps(neg))
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["recall_facts"] is None and C.finding_in_fix_hunk(repo) == {"score": 1.0, "reasoning": C.NOT_APPLICABLE}
+    (tests_dir / "task.json").write_text(json.dumps(_zoned_project_task(project, fix_zones={}, no_credit_zone=True)))
+    out = _run_commands(project, tests_dir, verifier, artifacts)
+    assert out["recall_facts"] == {"recall_rule": "function-v1", "score": None, "recall_v0": 1, "zone": None, "class_findings": 1,
+                                   "class_findings_hit": 0, "no_credit_zone": True}
+    got = C.finding_in_fix_hunk(repo)
+    assert got["score"] == 1.0 and got["reasoning"].splitlines()[0] == C.NOT_APPLICABLE
+    # a verifier that stored no facts (run-commands died first) stores none, and the criterion says so
+    assert "recall_facts" in V.run_commands(repo, tmp_path / "nowhere", artifacts, verifier, project["base_git"])
+
+
+def test_k21_the_criterion_wiring_names_the_rule():
+    """`criteria.py` and `recall/recall.py` describe the criterion RewardKit shows; neither says
+    plus or minus 20 lines any more, and the criterion's name is the contract's."""
+    criteria_text = (ASSETS / "criteria.py").read_text()
+    recall_text = (ASSETS / "recall" / "recall.py").read_text()
+    for text in (criteria_text, recall_text):
+        assert "fix_zones" in text and "lines20-v0" in text and "function-v1" in text
+    assert "criteria.finding_in_fix_hunk(weight=1.0)" in recall_text
+    assert calib.REWARD_CRITERIA["recall"] == ("finding_in_fix_hunk",)

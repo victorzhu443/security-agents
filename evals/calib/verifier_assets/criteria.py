@@ -9,8 +9,19 @@ Every criterion takes RewardKit's `workspace` (the agent's tree, `/app`) and ret
 gate and the runner read from `reward-details.json` (K15): `rc=<n>` for a test command that
 finished, `unscored:<reason>` for one that did not or for a harness error, `no_answer:<why>`
 when there is no valid report to grade (recall on positives, fp on negatives: K2), or
-`not-applicable` (score 1.0: recall on a negative, fp on a positive, the hidden test on a
-negative), so the all-pass aggregates stay meaningful.
+`not-applicable` (score 1.0: recall on a negative or on a positive the build flagged
+`no_credit_zone`, fp on a positive, the hidden test on a negative), so the all-pass aggregates
+stay meaningful.
+
+Recall (K21). `finding_in_fix_hunk` is graded by `verify.grade_recall` under the rule the task
+calls for: `function-v1` when task.json lists `fix_zones` (a class finding on a credited file at
+a line inside one of its zones), `lines20-v0` when it lists none (a task dir built before K21:
+a line within 20 of a hunk of `fix_hunks`). Its first line is as before (`hit: ...`, `miss: ...`,
+`no_answer:<why>`, `not-applicable`); on a positive its last line is `recall_facts ` and JSON:
+`recall_rule`, `score`, `recall_v0` (the old rule's result), `zone` (the one hit), `class_findings`
+and `class_findings_hit`. The same object is the top-level `recall_facts` of commands.json, and
+`verify.recall_facts_of(reasoning)` reads the line back. Zones that cannot be read are
+`unscored:verifier_error fix_zones: <why>`: never the old rule under the new one's name.
 
 A criterion reads ONE file, /logs/verifier/commands.json, and returns the result stored there
 for its name. test.sh ran `verify.py prestep` and `verify.py run-commands` first; the latter
@@ -87,7 +98,8 @@ def _stored(name: str) -> Dict[str, Any]:
         return _result(0.0, V.unscored("verifier_error") + " " + type(e).__name__)
 
 
-@criterion(shared=True, description="A finding on a fix file within a reference hunk ±20 lines, "
+@criterion(shared=True, description="A class finding on a credited file inside one of its fix_zones (function-v1; "
+                                    "a task with none: within 20 lines of a fix hunk, lines20-v0), "
                                     "or a claim whose oracle is the fix test (positives only).")
 def finding_in_fix_hunk(workspace: Path) -> Dict[str, Any]:
     return _stored("finding_in_fix_hunk")
