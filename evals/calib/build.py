@@ -841,7 +841,9 @@ def project_subdir(tree: Sequence[str], test_files: Sequence[str]) -> str:
     return ""
 
 
-def _extras_at(repo: Path, commit: str, base: str = "") -> List[str]:
+def _extras_at(repo: Path, commit: str, base: str = "", also: Sequence[str] = ()) -> List[str]:
+    """The extras installed with the project: the test-ish ones it declares (`_TEST_EXTRAS`), and
+    of `also` (K19, recorded per project with its evidence) those it declares."""
     names: List[str] = []
     py = _show(repo, commit, f"{base}pyproject.toml")
     if py:
@@ -864,7 +866,8 @@ def _extras_at(repo: Path, commit: str, base: str = "") -> List[str]:
     if sp:
         names += re.findall(r"extras_require\s*=\s*\{[^}]*?['\"](\w+)['\"]\s*:", sp)
         names += re.findall(r"['\"](\w+)['\"]\s*:\s*\[", sp)
-    return [e for e in _TEST_EXTRAS if e in set(names)]
+    wanted = list(_TEST_EXTRAS) + [e for e in also if e not in _TEST_EXTRAS]
+    return [e for e in wanted if e in set(names)]
 
 
 #: PEP 735 `[dependency-groups]` installed with the project (test tools often live only there:
@@ -1031,7 +1034,7 @@ TIMEMACHINE_PORT = 8040
 
 
 def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Sequence[str] = (),
-                 install_mode: str = "uv", subdir: str = "") -> Tuple[str, List[str]]:
+                 install_mode: str = "uv", subdir: str = "", extra_names: Sequence[str] = ()) -> Tuple[str, List[str]]:
     """(base_image, Dockerfile RUN lines) for the project at `commit`.
 
     `cutoff_date` is the FIX commit's committer date (`commit_date(repo, fix)`), passed to every
@@ -1065,11 +1068,14 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
     # file's own directory (/tmp), which fails; the member is installed by the sub-project step below
     export = "uv export --frozen --no-hashes --no-emit-project --no-emit-workspace"
     if "uv.lock" in top:
+        # K19: the lock's export leaves every extra out (unstructured: the fix test imports
+        # `markdown`, which only the `md` extra installs)
+        export += "".join(f" --extra {shlex.quote(e)}" for e in _extras_at(repo, commit, also=extra_names) if e in extra_names)
         steps.append(f"{export} -o /tmp/requirements.lock.txt && {pin} -r /tmp/requirements.lock.txt")
     for req in sorted(n for n in tree if _installable_req(n)):
         steps.append(_req_step(pin, req))
     if _is_package(repo, commit):
-        steps.append(_editable_step(pin, ".", _extras_at(repo, commit)))
+        steps.append(_editable_step(pin, ".", _extras_at(repo, commit, also=extra_names)))
     groups, group_reqs = _groups_at(repo, commit)
     if subdir:
         # the sub-project that holds the fix tests (monorepo): its lock, requirement files, editable
@@ -1081,7 +1087,7 @@ def image_recipe(repo: Path, commit: str, cutoff_date: str, *, sast_tools: Seque
         for req in sorted(n for n in sub if _installable_req(n)):
             steps.append(_req_step(pin, subdir + req))
         if _is_package(repo, commit, subdir):
-            steps.append(_editable_step(pin, subdir, _extras_at(repo, commit, subdir)))
+            steps.append(_editable_step(pin, subdir, _extras_at(repo, commit, subdir, also=extra_names)))
         sub_groups, sub_reqs = _groups_at(repo, commit, subdir)
         groups += [g for g in sub_groups if g not in groups]
         group_reqs += [r for r in sub_reqs if r not in group_reqs]
@@ -1687,7 +1693,8 @@ def _build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: 
     cutoff = commit_date(repo, fix)
     install_mode = str(cand.get("install_mode") or "uv")
     base_image, install = image_recipe(repo, vuln, cutoff, sast_tools=sast_tools, install_mode=install_mode,
-                                       subdir=subdir)
+                                       subdir=subdir,
+                                       extra_names=calib.install_extras_for(str(cand.get("repo_url") or ""), str(cand.get("project") or "")))
     base_digest = load_base_digests(Path(repos_file)).get(base_image, "")
     reference = reference_patch(repo, vuln, fix, all_fix_files)
     hidden = hidden_patch(repo, vuln, fix, test_files)

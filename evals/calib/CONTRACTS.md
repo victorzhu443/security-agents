@@ -1064,6 +1064,23 @@ regressed set and flaky set; one differed in wording only.
   copies `suite_rule` into every trial record and refuses to pool versions" is not built yet;
   it is required before the first paid run, not for the gate.
 
+### K19. Extras a project's tests need, recorded per project with evidence (2026-12-01)
+
+The recipe installs the test-ish extras a project declares (`test`, `tests`, `testing`, `dev`,
+`develop`, `all`). Some fix tests need another one: unstructured's imports `markdown`, which only
+its `md` extra installs (the gate: `ModuleNotFoundError: No module named 'markdown'`, with and
+without the reference fix); langchain's unit-test conftest crashes without the optional packages
+its `extended_testing` extra brings.
+
+- **Where.** `install_extras:` in the selection file, keyed by project (`owner/name`, any alias):
+  `{extras: [names], evidence: "<the failure seen without them>"}`. An entry without evidence is
+  refused. One entry serves the project's positives and its negatives.
+- **Effect (W-Build).** The named extras the project declares at that commit are added to its
+  editable install and to a `uv.lock` export (`--extra`). Nothing else: no test is deselected,
+  no file is changed. The rule for every environment fix holds: the environment changes, the
+  question does not.
+- **Reported.** The card lists the projects with an entry.
+
 ### Deferred to the second wave of fixes
 
 K14 (one model registry: id, prices, cutoff, thinking mode, output limit; the model that

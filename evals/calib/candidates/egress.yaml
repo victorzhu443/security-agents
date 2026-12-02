@@ -33,6 +33,15 @@ review_rubric: swe-bench-verified-two-axes (underspecified 0-3, unfair_test 0-3;
 aliases:
   heartexlabs/label-studio: humansignal/label-studio
   explodinggradients/ragas: vibrantlabsai/ragas
+# Extras a project's tests need beyond the test-ish ones the recipe installs by name (CONTRACTS.md
+# K19). Each entry carries the failure measured without it (gate run of 2026-12-01, code 4ef8707).
+install_extras:
+  unstructured-io/unstructured:
+    extras: [md]
+    evidence: "fix test test_unstructured/partition/test_md.py: ModuleNotFoundError: No module named 'markdown', with and without the reference fix (GHSA-4mvj-m6j5-pmf7); markdown is installed only by the md extra, which the uv.lock export leaves out"
+  langchain-ai/langchain:
+    extras: [extended_testing]
+    evidence: "suite libs/langchain/tests/unit_tests: INTERNALERROR in tests/unit_tests/conftest.py pytest_collection_modifyitems, ModuleNotFoundError: No module named 'google'; no test ran (GHSA-6h8p-4hx9-w66c). The [all] extra no longer resolves (a withdrawn dependency), so no optional package is installed"
 negatives:
   paired:
     - {ghsa_id: GHSA-5fhx-9jwj-867m, project: WeblateOrg/weblate, repo_url: https://github.com/WeblateOrg/weblate, commit: 8be80625a864c8db5854503872a65e8a0b7399a6}

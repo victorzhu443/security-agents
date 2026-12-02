@@ -226,6 +226,36 @@ def load_aliases(path: Optional[Path] = None) -> Dict[str, str]:
     return {str(k).lower(): str(v).lower() for k, v in block.items()}
 
 
+def load_install_extras(path: Optional[Path] = None) -> Dict[str, List[str]]:
+    """The `install_extras:` block of the selection file (K19): {project key: [extra names]}. Each
+    entry is `{extras: [...], evidence: "<the failure seen without them>"}`; an entry with no
+    evidence is refused, so no extra is installed on a hunch."""
+    import yaml
+    path = Path(path) if path is not None else SELECTION_FILE
+    if not path.is_file():
+        return {}
+    out: Dict[str, List[str]] = {}
+    for key, entry in ((yaml.safe_load(path.read_text()) or {}).get("install_extras") or {}).items():
+        extras = [str(e) for e in ((entry or {}).get("extras") or [])] if isinstance(entry, dict) else []
+        if not extras or not str((entry or {}).get("evidence") or "").strip():
+            raise ValueError(f"install_extras[{key!r}] needs `extras` and the `evidence` that they are needed")
+        out[str(key).lower()] = extras
+    return out
+
+
+def install_extras_for(*names: str, path: Optional[Path] = None) -> List[str]:
+    """The extras recorded for a project under any of its names (repo URL, `owner/name`)."""
+    block = load_install_extras(path)
+    if not block:
+        return []
+    aliases = load_aliases(path)
+    for name in names:
+        key = project_key(name, aliases) if name else ""
+        if key in block:
+            return list(block[key])
+    return []
+
+
 def split_draw(key: str, seed: int) -> float:
     """A stable number in [0, 1) for a project key and a seed."""
     return int(hashlib.sha256(f"{int(seed)}:{key}".encode()).hexdigest()[:13], 16) / float(16 ** 13)

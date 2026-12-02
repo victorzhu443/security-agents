@@ -224,7 +224,7 @@ def build_negative(task: Task, *, kind: str, work: Path, tasks_dir: Path = TASKS
     suite += [x for t in suite_deselect for x in ("--deselect", str(t))]
     cutoff = _b.commit_date(repo, commit)
     base_image, install = _b.image_recipe(repo, commit, cutoff, sast_tools=sast_tools, install_mode=install_mode,
-                                          subdir=subdir)
+                                          subdir=subdir, extra_names=calib.install_extras_for(task.repo_url, task.project))
     library = task.library if kind == "fixed" else _b.detect_library(repo, commit, fp_files)
     fields: Dict[str, Any] = dict(
         task_id=task_id, eval_id=calib.EVAL_ID, repo=task_id, repo_url=task.repo_url, commit=commit,
