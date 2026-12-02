@@ -269,6 +269,48 @@ def _fetch_commit(repo: Path, sha: str) -> None:
             raise CloneFailed(f"git fetch timed out after {e.timeout:.0f}s") from e
 
 
+def pull_commits(repo: Path, number: str) -> List[str]:
+    """The default-branch commits a rebase-merged pull request became, oldest first; [] when that
+    cannot be told. Such a merge leaves no merge commit and no "(#<n>)" subject, so the subject
+    rule finds nothing (nanobot: pull request 3928 landed as three commits; the advisory names the
+    last one and the pull request, and the task's "vulnerable" commit already held the main fix).
+
+    The pull request's own commits are fetched from the remote (`refs/pull/<n>/head`); each is
+    matched to the default-branch commit with the same author, author date and subject, which a
+    rebase keeps while the commit id changes. Every one of them must match exactly one commit:
+    a partial or ambiguous match resolves nothing (a guess here moves the vulnerable commit)."""
+    repo = Path(repo)
+    head = _git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD", check=False).stdout.strip()
+    if not head or not _has_origin(repo):
+        return []
+    local = f"refs/calib/pull/{number}"
+    try:
+        if _git(repo, "fetch", "--quiet", "origin", f"+refs/pull/{number}/head:{local}", check=False).returncode != 0:
+            return []
+    except subprocess.TimeoutExpired as e:
+        raise CloneFailed(f"git fetch timed out after {e.timeout:.0f}s") from e
+    base = _git(repo, "merge-base", head, local, check=False).stdout.strip()
+    if not base:
+        return []
+    fmt = "--format=%H%x00%an%x00%ae%x00%at%x00%s"
+    own = [ln.split("\x00") for ln in _git(repo, "log", "--no-merges", "--reverse", fmt, f"{base}..{local}", check=False).stdout.splitlines()]
+    if not own or len(own) > 50:
+        return []
+    if all(_git(repo, "merge-base", "--is-ancestor", c[0], head, check=False).returncode == 0 for c in own):
+        return [c[0] for c in own]                       # merged without rewriting: the commits themselves
+    on_default: Dict[Tuple[str, ...], List[str]] = {}
+    for ln in _git(repo, "log", "--no-merges", "--reverse", fmt, f"{base}..{head}", check=False).stdout.splitlines():
+        h, *key = ln.split("\x00")
+        on_default.setdefault(tuple(key), []).append(h)
+    out: List[str] = []
+    for _, *key in own:
+        hits = on_default.get(tuple(key), [])
+        if len(hits) != 1:
+            return []
+        out.append(hits[0])
+    return out
+
+
 def _refresh(repo: Path) -> None:
     """One `git fetch --quiet origin`: every branch, so the default branch is the remote's of
     today. CloneFailed when it fails: the remote does not answer, which is never a verdict on a
@@ -325,10 +367,13 @@ def resolve_fix_refs(repo: Path, refs: Sequence[str], *, stale: bool = False) ->
         got = commit_of(ref)
         if not got and refresh():
             got = commit_of(ref)
-        if not got:
+        pull = _PULL_URL.search(ref) if not got and not sha else None
+        many = pull_commits(repo, pull.group(1)) if pull else []
+        if not got and not many:
             unresolved.append(ref)
-        elif got not in shas:
-            shas.append(got)
+        for one in ([got] if got else many):
+            if one not in shas:
+                shas.append(one)
     return shas, unresolved
 
 
@@ -1598,6 +1643,14 @@ def _build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: 
         all_fix_files, test_files = [f for f in all_fix_files if f in own], [f for f in test_files if f in own]
     if not test_files:
         raise Excluded("no_test_in_fix")
+    # The test files that exist once the fix is in: the ones pytest can be pointed at. A fix that
+    # renames a test module lists the old name as changed too (fides: `test_saasconfig.py` ->
+    # `test_saas_config.py`), and pytest given a path that is not there exits 4 before any test:
+    # no fix could ever pass. hidden.patch still carries the removal.
+    after_fix = set(_tree(repo, fix))
+    run_tests = [f for f in test_files if f in after_fix]
+    if not run_tests:
+        raise Excluded("no_test_in_fix", "the fix only removes test files")
     if not all_fix_files:
         raise Excluded("other", "the fix commit changes tests only; nothing to find")
     # The recall target and the scope base are the Python source files the fix touched.
@@ -1620,16 +1673,16 @@ def _build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: 
     # those fixes and a finding on an authz hunk counted as recall for this class.
     # Counted over every Python source file the fix touches, new ones included: five modified
     # files plus four new modules is nine files of work, not five.
-    n_mods = len(fix_test_modules(test_files))
+    n_mods = len(fix_test_modules(run_tests))
     if len(py_fix_files) > calib.MAX_FIX_SOURCE_FILES or n_mods > calib.MAX_FIX_TEST_MODULES:
         raise Excluded("fix_not_isolated", f"{len(py_fix_files)} Python source files, {n_mods} test modules")
 
     cwes = cand.get("cwe") or []
     cwe = calib.CWE if calib.CWE in cwes or not cwes else str(cwes[0])
     library = str(cand.get("library") or "") or detect_library(repo, vuln, fix_files)
-    subdir = project_subdir(sorted(present), test_files)
-    suite = suite_test_argv(repo, vuln, test_files, subdir)
-    if not suite_has_tests(sorted(present), suite[3], ignored=fix_test_modules(test_files)):
+    subdir = project_subdir(sorted(present), run_tests)
+    suite = suite_test_argv(repo, vuln, run_tests, subdir)
+    if not suite_has_tests(sorted(present), suite[3], ignored=fix_test_modules(run_tests)):
         raise Excluded("no_test_suite", f"{suite[3]} holds no test module besides the fix test's")
     cutoff = commit_date(repo, fix)
     install_mode = str(cand.get("install_mode") or "uv")
@@ -1648,7 +1701,7 @@ def _build_task(cand: Dict, *, work: Path, tasks_dir: Path = TASKS_DIR, canary: 
         source=SOURCE_ADVISORY, kind=KIND_ADVISORY, is_negative=False, advisory_id=ghsa, cwe=cwe,
         project=str(cand.get("project") or ""), vuln_commit=vuln, fix_commit=fix, fix_files=fix_files,
         scope_files=scope_files(repo, vuln, fix_files), hidden_patch="tests/hidden.patch",
-        fix_test=fix_test_argv(test_files), fp_files=[], sub_scenario=str(cand.get("sub_scenario") or "other"),
+        fix_test=fix_test_argv(run_tests), fp_files=[], sub_scenario=str(cand.get("sub_scenario") or "other"),
         library=library, disclosure_date=str(cand.get("disclosure_date") or ""), split="", anchor=False,
         oracle2=[], scope_rule=SCOPE_REACHABLE_FROM_FIX, contamination={},
         task_dir=task_dir_rel(tasks_dir, task_id),
