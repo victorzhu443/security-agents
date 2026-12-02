@@ -19,6 +19,21 @@ review_rubric: swe-bench-verified-two-axes (underspecified 0-3, unfair_test 0-3;
 #     Its paired negative below is the same project and will hit the same limit.
 #   GHSA-pf3h-qjgv-vcpr vllm-project/vllm — the install needs torch and a CPU build of the
 #     project (requirements/cpu-build.txt); measured in the 2026-11-28 build pass.
+# Excluded 2026-12-01 by Victor from the per-task ledger (each task that was not valid got its own
+# root cause; these are the ones no cheap, honest fix exists for). The reason and the measured
+# evidence are on each candidate (`exclusion_reason`, `exclusion_evidence`):
+#   needs_service (tests need a database or a live server; support is a later piece of work):
+#     GHSA-v5rc-cpwc-cfpr Netflix/lemur, GHSA-jq3w-9mgf-43m4 ethyca/fides,
+#     GHSA-fqvv-jvhr-g5jc ManoManoTech/firefighter-incident, GHSA-ch3g-4xvr-674q opencve/opencve,
+#     GHSA-gcv9-6737-pjqw jupyterhub/jupyter-server-proxy
+#   test_env_unavailable: GHSA-h8rc-w822-q8vq openstack/swift (a kernel-crypto socket the sandbox
+#     refuses), GHSA-pc6f-259w-w3j6 heartexlabs/label-studio (a test dependency no index serves)
+#   env_too_heavy: GHSA-98px-6486-j7qc matrix-org/synapse (a Rust extension an editable install
+#     does not build)
+#   build_fails_at_vuln: GHSA-m238-fmcw-wh58 HumanSignal/label-studio,
+#     GHSA-fj2m-qvh9-jq4q LearningCircuit/local-deep-research
+#   Not excluded: GHSA-xpmj-wjcp-6pww Netflix/lemur (its own four tests go from failing to passing;
+#     judged per test, CONTRACTS.md K20).
 # One repository under two names is one project (CONTRACTS.md K9): the split group, the 15 % cap,
 # the duplicate check and a twin's later-advisory check all use calib.project_key, which maps an
 # old owner/name to the current one through this block (lowercased). Two spellings of one name
@@ -42,6 +57,48 @@ install_extras:
   langchain-ai/langchain:
     extras: [extended_testing]
     evidence: "suite libs/langchain/tests/unit_tests: INTERNALERROR in tests/unit_tests/conftest.py pytest_collection_modifyitems, ModuleNotFoundError: No module named 'google'; no test ran (GHSA-6h8p-4hx9-w66c). The [all] extra no longer resolves (a withdrawn dependency), so no optional package is installed"
+# The measured evidence for the exclusions of 2026-12-01 (see the comment above `aliases`).
+measured_exclusions:
+  GHSA-fj2m-qvh9-jq4q:
+    project: LearningCircuit/local-deep-research
+    reason: build_fails_at_vuln
+    evidence: "uv: No solution found: local-deep-research==1.4.0 depends on requests>=2.33, unsatisfiable at the fix date; the project installs from a PDM lockfile the recipe does not read"
+  GHSA-m238-fmcw-wh58:
+    project: HumanSignal/label-studio
+    reason: build_fails_at_vuln
+    evidence: "uv: Failed to download and build label-studio-sdk @ .../archive/09995cf0....zip (TOML parse error at line 1, column 1)"
+  GHSA-98px-6486-j7qc:
+    project: matrix-org/synapse
+    reason: env_too_heavy
+    evidence: "ModuleNotFoundError: No module named 'synapse.synapse_rust': the Rust extension is declared through a poetry build script that an editable install does not run; 254 collection errors"
+  GHSA-ch3g-4xvr-674q:
+    project: opencve/opencve
+    reason: needs_service
+    evidence: "ImportError: No module named 'opencve.conf.settings'; the project's tests.yml copies settings.py.example and runs against postgres and redis services"
+  GHSA-fqvv-jvhr-g5jc:
+    project: ManoManoTech/firefighter-incident
+    reason: needs_service
+    evidence: "decouple.UndefinedValueError: BASE_URL not found; the project's own ci.yml runs the tests against a postgres:13 service and .env.example lists Redis"
+  GHSA-gcv9-6737-pjqw:
+    project: jupyterhub/jupyter-server-proxy
+    reason: needs_service
+    evidence: "fix test tests/test_proxies.py: 32 failed, ConnectionRefused; the tests talk to a running Jupyter server"
+  GHSA-jq3w-9mgf-43m4:
+    project: ethyca/fides
+    reason: needs_service
+    evidence: "suite stops at 600 s with 15% done and its tests want a database host (fides-db, gate 2026-11-30); the project runs its tests against Postgres"
+  GHSA-v5rc-cpwc-cfpr:
+    project: Netflix/lemur
+    reason: needs_service
+    evidence: "fix test lemur/tests/test_authorities.py: 76 errors at setup, sqlalchemy OperationalError; every test needs a database connection (gate 2026-12-01, code 4ef8707)"
+  GHSA-h8rc-w822-q8vq:
+    project: openstack/swift
+    reason: test_env_unavailable
+    evidence: "importing test/unit opens socket.socket(AF_ALG, SOCK_SEQPACKET) in swift/common/utils/checksum.py; the sandbox answers PermissionError: [Errno 1] Operation not permitted; 148 collection errors"
+  GHSA-pc6f-259w-w3j6:
+    project: heartexlabs/label-studio
+    reason: test_env_unavailable
+    evidence: "label_studio/tests/conftest.py imports moto, pinned to a pre-release no index serves, and queries pypi.org at import; no test can be collected"
 negatives:
   paired:
     - {ghsa_id: GHSA-5fhx-9jwj-867m, project: WeblateOrg/weblate, repo_url: https://github.com/WeblateOrg/weblate, commit: 8be80625a864c8db5854503872a65e8a0b7399a6}
