@@ -1081,6 +1081,98 @@ its `extended_testing` extra brings.
   question does not.
 - **Reported.** The card lists the projects with an entry.
 
+### K20. The fix test is judged per test: fail-to-pass (decided by Victor 2026-12-01)
+
+**Why.** The fix criterion asked that the maintainers' whole fix-test command exit 0. On the
+re-gate of 2026-12-01 the reference fix "failed" its own test on tasks where the tests of the bug
+behaved exactly right and a neighbour in the same file did not: compliance-trestle (with the
+fix: 100 passed, 2 failed, the 2 download a file); lemur (the bug's four tests go from failing
+to passing; 77 errors in both runs from a second file that needs a database); one more (35
+passed, 2 failed on media types from the system's table). The idea is the one K18 applied to
+the suite, and what SWE-bench calls FAIL_TO_PASS: judge by the tests the true fix changes.
+
+**Decision table.**
+
+| Choice | Picked | Why | Alternative |
+|---|---|---|---|
+| What a fix must pass | every test the reference fix turns from not passing to passing (F2P), and every test of the fix-test files that passed before and after it (P2P) | these are the tests that say something about this bug; the P2P part covers the files the suite run leaves out (`--ignore`) | the whole command exits 0 (one unrelated failure decides) |
+| Where the lists come from | measured by the gate's two legs, stored with the task | the grader cannot apply the reference fix while it grades an answer | measure at grading time: two more runs per trial, and the reference patch inside the grader |
+| Staleness | the stored lists carry the task's evidence key; a list whose key is not the task's current key is refused | a stored list is the frozen-list weakness of SWE-bench; the key ties it to the exact image and files it was measured on, and every re-gate rewrites it | trust the file |
+| What a test is | the JUnit id `classname::name`, as K18 | one reader, one notion of "passed" | names from printed output |
+| A task with no F2P test | not valid: `noop_passes` when the tests that pass with the fix already passed without it, `reference_fails` when none passes with it | nothing would show a fix | keep it for recall only |
+| Recall-only (K16) | unchanged: the no-change leg's fix test could not be collected and the reference fix cures it | no other fix can import what only the maintainers' fix creates | drop K16 |
+
+**Behaviour.**
+
+- **Outcomes (W-Verify).** The fix-test run writes JUnit XML like the suite runs do, and
+  `commands.json`'s `fix_test` record gains `outcomes` ({id: passed|failed|error|skipped}).
+  `verify.suite_outcomes` is the one runner.
+- **Lists (W-Gate).** After both legs of a positive: `P_nop` and `P_or` are the ids that passed
+  on each leg. `fail_to_pass = P_or - P_nop`, `pass_to_pass = P_or & P_nop`. The gate writes
+  `tests/fail_to_pass.json` in the task dir: `{"version": 1, "rule": "fail-to-pass-v1",
+  "task_key": <the key the legs ran under>, "fail_to_pass": [...], "pass_to_pass": [...]}`,
+  sorted. `task_key` (runner) ignores this one file, so writing it does not make the evidence
+  that produced it stale. It is written for every positive both legs judged, valid or not, and
+  removed when a leg has no usable outcomes.
+- **Gate verdict (W-Gate).** A positive's fix part is valid when `fail_to_pass` is not empty.
+  Empty with `P_or` not empty: `noop_passes`. `P_or` empty: `reference_fails` (or `no_test_ran`
+  when the run with the fix had no outcome at all). Stopped runs keep their K7 reasons.
+  `validity.json` gains `f2p` and `p2p` counts per positive. Negatives are untouched.
+- **Grading an answer (W-Verify).** With a `fail_to_pass.json` whose `task_key` matches (the
+  runner passes the task's current key; the verifier compares and reports a mismatch as
+  `unscored:verifier_error stale fail_to_pass list`): `hidden_test_passes` is 1 when every
+  `fail_to_pass` id and every `pass_to_pass` id is `passed` in the graded run. Reasoning:
+  `rc=0 f2p=<n>/<n> p2p=<m>/<m>` or `rc=1 f2p=<k>/<n> p2p=<j>/<m>` then up to ten ids that did
+  not pass. Without the file (the gate's own legs): as today, the command's exit status, and
+  the outcomes are recorded for the gate to read.
+- **Version.** `commands.json` carries `fix_rule: "fail-to-pass-v1"` when the lists were used,
+  `"whole-command-v0"` otherwise; the runner copies it into trial records and never pools the two.
+- **Seal.** `fail_to_pass.json` is derived from sealed content by the gate; it is not one of
+  the seal's files. Its sha256 is recorded in the gate's evidence line.
+
+**Later use.** Other classes: unchanged, the rule knows tests and nothing about a class. Real
+use on unknown bugs: there is no reference fix and so no list; the agent's own regression test
+and the regression rule (K18) are the checks there, and this rule does not apply. Comparing
+over time: the version stamp. The task card lists each task's F2P and P2P counts, so a task that
+rests on one test, or on hundreds, is visible. Known limit: a flaky test that fails on the
+no-change leg by chance enters F2P; the gate runs each leg once (running the no-change leg twice
+is a later option).
+
+**Build plan.**
+
+| # | Step | Who | Gate |
+|---|---|---|---|
+| 1 | This contract | governor | done |
+| 2 | Verifier: fix-test outcomes, criterion from the lists, stale-list refusal | verifier owner | each behaviour first as a failing test, from the three real cases |
+| 3 | Gate: lists, file, verdict, `task_key` ignores the file, counts in `validity.json` | governor | the three real cases as records; an old-valid task stays valid |
+| 4 | Independent re-solve from this text, cross-tested through `test.sh` and the gate rules | fresh agent | disagreements classified |
+| 5 | Canary: compliance-trestle, lemur's second advisory, the media-type task, the control, one task valid under the old rule | governor, tmux | predictions: the first three become valid (trestle recall-only), the last two stay valid |
+| 6 | Re-check of training and validation | governor, tmux | before/after counts; every change explained |
+
+### K9a. Re-sealing after a harness change (decided by Victor 2026-12-01)
+
+The seal hashes each test task's `environment/Dockerfile`, `solution/reference.patch`,
+`tests/hidden.patch` and `task.json`. A recipe fix changes every Dockerfile, so the seal broke
+on the first rebuild after it (2026-12-01: `41d07cf2…` recorded, another hash recomputed, the
+same 29 tasks). What the seal protects is that the test tasks are the same tasks and that nobody
+tuned on them; a harness fix that touches every task alike does not change that.
+
+- **`calib-split --reseal --reason TEXT` (W-Gate).** Refuses unless: the registry is sealed; the
+  test task ids computed now are exactly the ids of the split's test manifest (none added, none
+  gone); every one has a task dir; and `TEXT` is not empty. It then writes the new `test_hash`,
+  and appends to `splits.seal_history`: the date, the old and new hash, the reason, the code
+  commit, and per task which of the four files changed.
+- **Per-file hashes.** From now on the registry records `splits.test_files`
+  ({task id: {file: sha256}}), so the next re-seal can say exactly what changed. The first
+  re-seal has no earlier per-file hashes and says so (`changed: unknown, sealed before per-file
+  hashes`).
+- **A test task that disappears or appears** (a rebuild that excludes one, a new advisory) is
+  not a re-seal: it is refused, and is Victor's decision.
+- **Nothing reads the tasks.** The command hashes files and compares ids; it prints ids and file
+  names, never content.
+- **Also (B15).** A rebuild no longer blanks the split fields of `tasks.jsonl`: the build keeps
+  the values a record already has (K17).
+
 ### Deferred to the second wave of fixes
 
 K14 (one model registry: id, prices, cutoff, thinking mode, output limit; the model that
