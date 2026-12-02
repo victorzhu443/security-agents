@@ -1243,6 +1243,23 @@ not clean, and a correct finding there is scored a false alarm.
   headline false-alarm rate and says how many tasks it rests on. Tasks with `no_credit_zone` are
   listed and left out of recall.
 
+**Impact (traced by searching the code for every changed name; the full record is
+`docs/calib-benchmark/impact/2026-12-02-scoring-exclusion-move.md`).** Each reader has an owner
+or is left alone on purpose.
+
+| Reader of what changes | Effect | Owner |
+|---|---|---|
+| `build.task_record(...)` is also called by `evals/calib/negatives.py` (`fix_hunks={}`) | a changed signature breaks every negative's build; a negative gets empty zones, no `recall_rule` surprise, never `no_credit_zone` | W-Build (may edit `negatives.py` and its tests for this) |
+| `evals/calib/sast_host.py` grades the SAST baselines with `verify.grade_recall(report, task, hunks=...)` | left alone, the agent is scored by zones and Bandit and Semgrep by plus or minus 20 lines | W-Gate (uses `verify.zones_from_task`, `grade_recall(..., zones=...)`, `verify.recall_facts`); W-Verify keeps the old call working |
+| `evals/agent/graders.py` holds copies of `grade_recall` and `parse_hunks`, pinned to `verify.py` by a test | the pin breaks or drifts | W-Verify: called without `zones`, `grade_recall` equals the copy on the pin's fixtures; the own-harness copy stays on the old rule on purpose |
+| `evals/calib/verifier_assets/criteria.py`, `recall/recall.py` | the criterion's wiring | W-Verify |
+| readers of the summary: `runner.render_calib_report`, `calib-compare`, `evals/cards.py` (prints `fpr`), `evals/gate.py` (lists `fpr`, `fpr_ci95`, `fp`), `evals/metrics.py` | `fpr`, `fpr_ci95` and `fp` keep their meaning (pooled over negatives); everything new is an added key. The card's headline line is the governor's follow-up | W-Gate keeps the three keys as they are |
+| vendored copies of `verify.py` and `criteria.py` in task dirs | stale until the next build re-vendors them | next rebuild |
+| the evidence key (`task_key`) | every task's key changes: one full gate | next run |
+| `tests/fail_to_pass.json` (tied to the key) | stale until the gate rewrites it; `calib-run` refuses before that | next run |
+| the test-set seal (hashes `task.json`) | breaks; a re-seal with this reason, same test ids | next run's script |
+| the agent's prompt, instruction and tools | none | left alone on purpose |
+
 **Later use.** Other classes: nothing here knows the class. The agent's own use: none of this
 is visible to it. Real use: there is no reference fix, so no zones; a person judges a finding.
 Over time: the version stamp. The case files replace the automatic zones task by task; a task's

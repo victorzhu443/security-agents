@@ -28,6 +28,16 @@ that name it; list running jobs it would disturb.
 | Comparability | results under the two recall rules | never pooled; `recall_v0` is reported beside the new value on the first run | gate worker |
 | Undo | — | a task dir without `fix_zones` is graded by the old rule and stamped so | verifier worker |
 
+**The search, redone.** The first search for readers used an unquoted `--include=*.py`; the
+shell refused the pattern, two of the four searches printed an error and no result, and the
+output of the other two was read as the whole answer. Redone with the pattern quoted, the search
+also found: `evals/calib/negatives.py` calls `build.task_record(neg, fix_hunks={}, ...)` (the
+build worker's change to that function reaches every negative); `evals/cards.py` and
+`evals/gate.py` read `fpr` from the summary (its meaning must not change); and the vendored
+copies of the verifier in the committed task dirs (stale until re-vendored). The three workers
+started before this record were stopped, their partial work kept in a stash in each worktree,
+and restarted from briefs that name these rows (contract K21, "Impact").
+
 ## 2. Excluding django-select2 (GHSA-wjrh-hj83-3wh7, reason `not_class`)
 
 | Direction | What | Effect | Handled by |
