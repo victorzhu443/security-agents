@@ -39,7 +39,7 @@ will merge the four branches. Nobody else touches your files; you touch nobody e
   A test in your own test files that pins the old, wrong behaviour is changed, and you say
   which. A failing test in a file you don't own is reported, not edited.
 - **Commits:** one per finding or tight group, on your branch, with
-  `git -c user.name=victorzhu443 -c user.email=victorzhu443@gmail.com commit`. Message: what
+  `git -c user.name=victorzhu443 -c user.email=<author email> commit`. Message: what
   was wrong on real evidence, then the fix. End every message with the line
   `Co-Authored-By: Claude <noreply@anthropic.com>`. Never push. The repository is public: no
   local paths, no secrets, in code, tests, comments or commit messages.
