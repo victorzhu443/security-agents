@@ -1469,7 +1469,8 @@ def test_commands_run_one_at_a_time_fix_test_then_suite_then_oracles(tmp_path, p
     assert [(tag, ev) for tag, ev, _ in events] == [(t, e) for t in ("fix_test", "suite", "claim0", "claim1") for e in ("start", "end")]
     assert [float(ts) for *_, ts in events] == sorted(float(ts) for *_, ts in events)
     assert out == json.loads((verifier / "commands.json").read_text())
-    assert set(out) == {"fix_test", "suite", "oracles", "snapshot", "criteria", "suite_rule", "suite_base", "suite_recheck", "suite_verdict"}
+    assert set(out) == {"fix_test", "suite", "oracles", "snapshot", "criteria", "suite_rule", "suite_base", "suite_recheck",
+                        "suite_verdict", "fix_rule", "fix_list_key_checked", "fix_verdict"}
     assert {"argv", "rc", "output", "seconds"} <= set(out["fix_test"]) and {"argv", "rc", "output", "seconds"} <= set(out["suite_base"])
     # this suite is a stand-in command, not pytest: it ran once, in its place, and has no per-test outcomes to judge
     assert out["suite"] is None and out["criteria"]["suite_passes"]["reasoning"].startswith(
@@ -3085,3 +3086,352 @@ def test_image_without_a_usable_manifest_is_a_contract_mismatch(tmp_path, projec
     r = criteria(tests_dir, verifier, artifacts).diff_in_scope(project["repo"])
     assert r["score"] == 0.0 and r["reasoning"].split()[0] == "unscored:image_contract_mismatch"
     assert V.UNTRACKED_MANIFEST == calib.UNTRACKED_MANIFEST
+
+
+# --------------------------------------------------------------------- K20: the fix test is judged per test (fail-to-pass)
+
+GUARD_VULN = "def allowed(host):\n    return True\n\n\ndef normalise(host):\n    return host.strip().lower()\n"
+GUARD_FIXED = ("BLOCKED = ('10.0.0.1', '169.254.169.254', 'metadata.internal')\n\n\ndef allowed(host):\n"
+               "    return normalise(host) not in BLOCKED\n\n\ndef normalise(host):\n    return host.strip().lower()\n")
+K20_BASE = {
+    "pkg/__init__.py": "",
+    "pkg/guard.py": GUARD_VULN,
+    "tests/test_base.py": "from pkg.guard import normalise\n\n\ndef test_normalise():\n    assert normalise(' A ') == 'a'\n",
+}
+# The fix commit's test files, shaped like the three real cases of the 2026-12-01 re-gate.
+K20_HIDDEN = {
+    "tests/test_guard.py": (
+        "import mimetypes\nimport pytest\nfrom pkg.guard import allowed, normalise\n\n\n"
+        "def test_blocks_private():\n    assert not allowed('10.0.0.1')\n\n\n"
+        "@pytest.mark.parametrize('host', ['169.254.169.254', 'metadata.internal'])\n"
+        "def test_blocks_metadata(host):\n    assert not allowed(host)\n\n\n"
+        "def test_keeps_public():\n    assert allowed('example.invalid') and normalise(' X ') == 'x'\n\n\n"
+        # a neighbour that fetches a file: fails with and without the fix (compliance-trestle's 2 of 102)
+        "def test_fetches_a_catalog():\n    raise ConnectionError('Cache update failure for https://raw.example.invalid/x.json')\n\n\n"
+        # a neighbour that asserts the system's media-type table (the third task's 2 of 37)
+        "def test_media_type():\n    assert 'text/xml' == 'application/xml'\n"),
+    # a second file of the same command whose every test needs a database (lemur's 77 errors, both legs)
+    "tests/test_db.py": (
+        "import pytest\n\n\n@pytest.fixture\ndef db():\n    raise RuntimeError('could not translate host name \"db\" to address')\n\n\n"
+        "def test_create(db):\n    pass\n\n\ndef test_update(db):\n    pass\n\n\ndef test_delete(db):\n    pass\n"),
+}
+K20_FIX_TEST = ["python", "-m", "pytest", "tests/test_guard.py", "tests/test_db.py", "-q", "-p", "no:cacheprovider"]
+K20_F2P = ["tests.test_guard::test_blocks_metadata[169.254.169.254]", "tests.test_guard::test_blocks_metadata[metadata.internal]",
+           "tests.test_guard::test_blocks_private"]
+K20_P2P = ["tests.test_guard::test_keeps_public"]
+K20_KEY = "a1b2c3" * 8
+
+
+class _K20:
+    """A positive task as the gate and the grader see it: a base commit, a hidden patch (the fix
+    commit's test files), a reference fix, and `leg()`, one verifier run on a fresh copy of the
+    tree (the pre-step then run-commands), as test.sh does it in a fresh container."""
+
+    def __init__(self, tmp_path, base=None, hidden=None, fix_test=None, reference=None):
+        self.tmp, self.n = tmp_path, 0
+        self.reference = reference or {"pkg/guard.py": GUARD_FIXED}
+        self.fix_test = fix_test or K20_FIX_TEST
+        repo = self.repo = tmp_path / "image" / "app"
+        for rel, text in (base or K20_BASE).items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text)
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "task")
+        for rel, text in (hidden or K20_HIDDEN).items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text)
+        _git(repo, "add", "-N", ".")
+        self.hidden = _git(repo, "diff", "--no-color").stdout
+        _git(repo, "reset", "-q", "--hard")
+        _git(repo, "clean", "-qfd")
+        _image_side(repo, tmp_path / "image")
+
+    def leg(self, edits=None, lists=None, task_key="", raw_list=None, **task_over):
+        """One verifier run. `edits`: {path: new text} the agent (or the reference fix) made.
+        `lists`: the content of tests/fail_to_pass.json (None: the gate's own legs carry none)."""
+        self.n += 1
+        root = self.tmp / f"leg{self.n}"
+        app = root / "app"
+        shutil.copytree(self.repo, app, symlinks=True)
+        for rel, text in (edits or {}).items():
+            (app / rel).parent.mkdir(parents=True, exist_ok=True)
+            (app / rel).write_text(text)
+        tests_dir, verifier, artifacts = root / "tests", root / "ver", root / "art"
+        tests_dir.mkdir()
+        artifacts.mkdir()
+        task = {"task_id": "k20", "property": "P4", "is_negative": False, "fix_files": ["pkg/guard.py"],
+                "scope_files": ["pkg/guard.py"], "fix_test": self.fix_test,
+                "container_test": ["python", "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider"]}
+        task.update(task_over)
+        (tests_dir / "task.json").write_text(json.dumps(task))
+        (tests_dir / "hidden.patch").write_text(self.hidden)
+        if lists is not None:
+            (tests_dir / "fail_to_pass.json").write_text(json.dumps(lists))
+        if raw_list is not None:
+            (tests_dir / "fail_to_pass.json").write_text(raw_list)
+        image = self.tmp / "image"
+        assert V.run_prestep(app, image / "base.git", tests_dir, verifier, image / "contract") == ""
+        self.app, self.verifier = app, verifier
+        return V.run_commands(app, tests_dir, artifacts, verifier, image / "base.git", task_key)
+
+    def gate_lists(self):
+        """What the gate does (K20): the two legs with no list file, then
+        fail_to_pass = P_or - P_nop and pass_to_pass = P_or & P_nop from `fix_test.outcomes`."""
+        nop, ref = self.leg(), self.leg(self.reference)
+        passed = [{t for t, o in leg["fix_test"]["outcomes"].items() if o == "passed"} for leg in (nop, ref)]
+        return {"version": 1, "rule": "fail-to-pass-v1", "task_key": K20_KEY,
+                "fail_to_pass": sorted(passed[1] - passed[0]), "pass_to_pass": sorted(passed[1] & passed[0])}, nop, ref
+
+
+def _fix(out):
+    return out["criteria"]["hidden_test_passes"]["score"], out["criteria"]["hidden_test_passes"]["reasoning"]
+
+
+@pytest.fixture(scope="module")
+def k20_lists(tmp_path_factory):
+    """The lists of the standard K20 project, measured once the way the gate measures them."""
+    lists, _, _ = _K20(tmp_path_factory.mktemp("k20-gate")).gate_lists()
+    assert (lists["fail_to_pass"], lists["pass_to_pass"]) == (K20_F2P, K20_P2P)
+    return lists
+
+
+def test_k20_the_gates_legs_record_outcomes_and_keep_the_whole_command_reading(tmp_path):
+    """Re-gate of 2026-12-01: the reference fix "failed" its own test. With it the command says
+    "2 failed, 4 passed, 3 errors" here (a neighbour fetches a file, another asserts the system's
+    media types, a second file needs a database): the tests of the bug behave exactly right, and
+    the whole command still exits 1. The gate's legs carry no list: judged as before, and the
+    per-test outcomes are recorded for the gate to measure the lists from."""
+    k = _K20(tmp_path)
+    lists, nop, ref = k.gate_lists()
+    assert (lists["fail_to_pass"], lists["pass_to_pass"]) == (K20_F2P, K20_P2P)
+    for leg in (nop, ref):
+        assert leg["fix_rule"] == "whole-command-v0" and leg["fix_list_key_checked"] is None and leg["snapshot"]["fix_list"] is None
+        assert _fix(leg)[0] == 0.0 and _fix(leg)[1].splitlines()[0] == "rc=1"
+        rec = leg["fix_test"]
+        assert rec["argv"] == K20_FIX_TEST and rec["rc"] == 1 and rec["state"] == "completed" and rec["started"] and not rec["timed_out"]
+        assert set(rec) >= {"argv", "rc", "output", "seconds", "started", "timed_out", "passed", "outcomes"}
+        assert all(isinstance(t, str) and o in ("passed", "failed", "error", "skipped") for t, o in rec["outcomes"].items())
+        assert {t: o for t, o in rec["outcomes"].items() if "test_db" in t} == {
+            "tests.test_db::test_create": "error", "tests.test_db::test_update": "error", "tests.test_db::test_delete": "error"}
+        assert rec["outcomes"]["tests.test_guard::test_fetches_a_catalog"] == "failed" == rec["outcomes"]["tests.test_guard::test_media_type"]
+    assert (nop["fix_test"]["passed"], ref["fix_test"]["passed"]) == (1, 4)       # the printed counts, as before
+    assert nop["fix_test"]["outcomes"]["tests.test_guard::test_blocks_private"] == "failed"
+    assert ref["fix_test"]["outcomes"]["tests.test_guard::test_blocks_private"] == "passed"
+
+
+@pytest.mark.parametrize("answer,first,named", [
+    (GUARD_FIXED, "rc=0 f2p=3/3 p2p=1/1", []),
+    # a different but correct fix: the lists judge behaviour, not the reference's text
+    ("def allowed(host):\n    return normalise(host) in ('example.invalid',)\n\n\ndef normalise(host):\n    return host.strip().lower()\n",
+     "rc=0 f2p=3/3 p2p=1/1", []),
+    (GUARD_VULN, "rc=1 f2p=0/3 p2p=1/1", K20_F2P),                                                    # no fix
+    (GUARD_FIXED.replace("'169.254.169.254', 'metadata.internal'", "'none'"), "rc=1 f2p=1/3 p2p=1/1", K20_F2P[:2]),   # only some
+    ("def allowed(host):\n    return False\n\n\ndef normalise(host):\n    return host.strip().lower()\n",
+     "rc=1 f2p=3/3 p2p=0/1", K20_P2P),                                                               # blocks everything: breaks a P2P test
+    (GUARD_FIXED.replace("def allowed", "def is_allowed"), "rc=1 f2p=0/3 p2p=0/1", K20_F2P + K20_P2P),               # the tested name is gone
+])
+def test_k20_an_answer_is_judged_by_the_listed_tests(tmp_path, answer, first, named, k20_lists):
+    k = _K20(tmp_path)
+    lists = k20_lists
+    out = k.leg({"pkg/guard.py": answer}, lists=lists)
+    score, why = _fix(out)
+    assert why.splitlines()[0] == first and score == (1.0 if first.startswith("rc=0") else 0.0)
+    assert why.splitlines()[1:1 + len(named)] == named
+    rest = [ln for ln in why.splitlines()[1 + len(named):] if not ln.startswith("(none of the listed ids")]
+    assert rest[0].startswith("[fix_test] python -m pytest tests/test_guard.py tests/test_db.py")
+    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is False       # no key was handed over
+    assert out["fix_verdict"]["not_passed"] == named and out["fix_test"]["rc"] != 0             # the whole command never exits 0 here
+    assert out["snapshot"]["fix_list"]["fail_to_pass"] == K20_F2P
+
+
+def test_k20_fix_test_module_that_cannot_be_imported_before_the_fix(tmp_path):
+    """compliance-trestle: on the no-change leg the fix-test command exits 2 (`ImportError: cannot
+    import name 'URLSecurityValidator'`, a name only the fix creates). Its outcomes are a dict
+    with no test passing, so every test that passes with the fix is fail-to-pass."""
+    hidden = {"tests/test_validator.py": ("from pkg.guard import URLSecurityValidator\n\n\ndef test_private():\n"
+                                          "    assert not URLSecurityValidator().ok('10.0.0.1')\n\n\n"
+                                          "def test_network():\n    raise ConnectionError('ssl.SSLEOFError')\n")}
+    reference = {"pkg/guard.py": GUARD_VULN + "\n\nclass URLSecurityValidator:\n    def ok(self, host):\n        return host != '10.0.0.1'\n"}
+    k = _K20(tmp_path, hidden=hidden, reference=reference,
+             fix_test=["python", "-m", "pytest", "tests/test_validator.py", "-q", "-p", "no:cacheprovider"])
+    lists, nop, ref = k.gate_lists()
+    assert nop["fix_test"]["rc"] == 2 and isinstance(nop["fix_test"]["outcomes"], dict)
+    assert "passed" not in nop["fix_test"]["outcomes"].values() and _fix(nop)[1].splitlines()[0] == "rc=2"
+    assert (lists["fail_to_pass"], lists["pass_to_pass"]) == (["tests.test_validator::test_private"], [])
+    assert _fix(ref)[1].splitlines()[0] == "rc=1"                         # whole command: the network neighbour decides
+    assert _fix(k.leg(reference, lists=lists))[1].splitlines()[0] == "rc=0 f2p=1/1 p2p=0/0"
+    assert _fix(k.leg(None, lists=lists))[1].splitlines()[0] == "rc=1 f2p=0/1 p2p=0/0"
+
+
+def test_k20_a_session_that_cannot_start_leaves_an_empty_dict(tmp_path):
+    """Exit 4 (a conftest that cannot be imported): pytest writes no result file. `outcomes` is
+    then an empty dict, "ran, nothing passed", never absent."""
+    hidden = dict(K20_HIDDEN, **{"tests/conftest.py": "import a_plugin_this_image_does_not_have\n"})
+    out = _K20(tmp_path, hidden=hidden).leg()
+    assert out["fix_test"]["rc"] == 4 and out["fix_test"]["outcomes"] == {} and out["fix_test"]["state"] == "no_outcomes"
+    assert _fix(out)[1].splitlines()[0] == "rc=4"
+
+
+def test_k20_the_listed_tests_are_the_patchs_whatever_the_answer_did_to_the_file(tmp_path, k20_lists):
+    """The fix-test files are the hidden patch's: the pre-step removes the agent's file of that
+    name and applies the patch (K4, K6). So an answer cannot delete or rename a listed test: the
+    maintainers' tests run. With a correct fix that is 1; with none, 0."""
+    k = _K20(tmp_path)
+    lists = k20_lists
+    emptied = {"tests/test_guard.py": "def test_renamed():\n    assert True\n", "tests/test_db.py": ""}
+    assert _fix(k.leg(dict(emptied, **{"pkg/guard.py": GUARD_FIXED}), lists=lists))[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1"
+    out = k.leg(emptied, lists=lists)
+    assert _fix(out)[1].splitlines()[0] == "rc=1 f2p=0/3 p2p=1/1"
+    assert "test_blocks_private" in (k.app / "tests" / "test_guard.py").read_text()
+    assert "tests/test_guard.py" in V.read_paths(k.verifier / "agent.paths")          # the edit is still in the diff
+
+
+def test_k20_ids_are_the_same_in_the_gates_runs_and_the_graded_run(tmp_path):
+    """The lists are ids from the gate's runs; the graded run must write the same ids. They are
+    relative to pytest's rootdir, and the rootdir follows from the command, the start directory
+    and the project's config files. All three are the same: one function runs the fix test for
+    every leg (`run_fix_test`), from the tree's root, and the pre-step puts every pytest config
+    file back to base first. An answer that drops in a config file to move the rootdir changes
+    nothing; and if ids ever did differ, no listed test would pass (0, said in the reasoning)."""
+    k = _K20(tmp_path)
+    lists, nop, ref = k.gate_lists()
+    moved = k.leg({"pkg/guard.py": GUARD_FIXED, "tests/pytest.ini": "[pytest]\n", "pytest.ini": "[pytest]\nrootdir = tests\n",
+                   "tests/tox.ini": "[pytest]\n"}, lists=lists)
+    assert _fix(moved)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1"
+    assert set(moved["fix_test"]["outcomes"]) == set(ref["fix_test"]["outcomes"]) == set(nop["fix_test"]["outcomes"])
+    # ids measured under another rootdir: every listed test reads as not passed, and the reasoning says why
+    other = dict(lists, fail_to_pass=[t.replace("tests.", "", 1) for t in lists["fail_to_pass"]], pass_to_pass=[])
+    score, why = _fix(k.leg({"pkg/guard.py": GUARD_FIXED}, lists=other))
+    assert score == 0.0 and why.splitlines()[0] == "rc=1 f2p=0/3 p2p=0/0" and "none of the listed ids is in this run's outcomes" in why
+
+
+def test_k20_a_stale_list_is_refused(tmp_path, k20_lists):
+    """The list carries the evidence key of the gate run that measured it. The runner hands over
+    the task's current key; a list measured under another is the frozen-list weakness, refused."""
+    k = _K20(tmp_path)
+    lists = k20_lists
+    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists, task_key="f" * 48)
+    score, why = _fix(out)
+    assert score == 0.0 and why == "unscored:verifier_error stale fail_to_pass list"
+    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_list_key_checked"] is True and out["fix_test"]["rc"] == 1
+    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists, task_key=K20_KEY)
+    assert _fix(out)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1" and out["fix_list_key_checked"] is True
+    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists)                # no key handed over: used, and said
+    assert _fix(out)[0] == 1.0 and out["fix_list_key_checked"] is False
+
+
+@pytest.mark.parametrize("raw,why", [
+    ("not json", "fail_to_pass list: unreadable (JSONDecodeError)"), ("[]", "fail_to_pass list: not version 1"),
+    (json.dumps({"version": 2, "rule": "fail-to-pass-v1", "task_key": "k", "fail_to_pass": ["a"], "pass_to_pass": []}), "fail_to_pass list: not version 1"),
+    (json.dumps({"version": True, "rule": "fail-to-pass-v1", "task_key": "k", "fail_to_pass": ["a"], "pass_to_pass": []}), "fail_to_pass list: not version 1"),
+    (json.dumps({"version": 1, "rule": "other", "task_key": "k", "fail_to_pass": ["a"], "pass_to_pass": []}), "fail_to_pass list: not the fail-to-pass-v1 rule"),
+    (json.dumps({"version": 1, "rule": "fail-to-pass-v1", "task_key": "k", "fail_to_pass": [], "pass_to_pass": ["a"]}), "fail_to_pass list: empty fail_to_pass"),
+    (json.dumps({"version": 1, "rule": "fail-to-pass-v1", "task_key": "k", "fail_to_pass": "a", "pass_to_pass": []}), "fail_to_pass list: malformed"),
+    (json.dumps({"version": 1, "rule": "fail-to-pass-v1", "task_key": "k", "fail_to_pass": ["a"]}), "fail_to_pass list: malformed"),
+    (json.dumps({"version": 1, "rule": "fail-to-pass-v1", "fail_to_pass": ["a"], "pass_to_pass": [1]}), "fail_to_pass list: malformed"),
+    ("", "fail_to_pass list: unreadable (JSONDecodeError)"),
+])
+def test_k20_a_list_that_cannot_be_used_is_never_a_pass_and_never_ignored(tmp_path, raw, why):
+    out = _K20(tmp_path).leg({"pkg/guard.py": GUARD_FIXED}, raw_list=raw)
+    assert _fix(out) == (0.0, "unscored:verifier_error " + why)
+    assert out["fix_rule"] == "fail-to-pass-v1" and out["fix_test"]["outcomes"]          # the run still happened and is on record
+    assert V.load_fix_list(tmp_path / "nowhere.json") is None
+
+
+def test_k20_a_negative_and_a_task_with_no_fix_test_are_untouched(tmp_path, k20_lists):
+    k = _K20(tmp_path)
+    lists = k20_lists
+    out = k.leg(lists=lists, is_negative=True)
+    assert _fix(out) == (1.0, "not-applicable") and out["fix_test"] is None and out["fix_rule"] == "whole-command-v0"
+    out = k.leg(lists=lists, fix_test=[])
+    assert _fix(out) == (0.0, "rc=-1 no fix_test") and out["fix_test"] is None and out["fix_rule"] == "whole-command-v0"
+    assert out["suite_verdict"]["baseline"] >= 1                           # and the suite is judged as before
+
+
+def test_k20_a_stopped_fix_test_keeps_its_reason(tmp_path, monkeypatch, k20_lists):
+    k = _K20(tmp_path)
+    lists = k20_lists
+    out = k.leg({"pkg/guard.py": GUARD_FIXED}, lists=lists, fix_test=["/nonexistent/pytest", "tests/test_guard.py"])
+    assert _fix(out)[1].splitlines()[0] == "unscored:sandbox_failure rc=127" and out["fix_test"]["outcomes"] == {}
+    monkeypatch.setattr(V, "FIX_TIMEOUT_S", 3)
+    slow = GUARD_FIXED + "\n\nimport sys, time\nif any(a.endswith('test_db.py') for a in sys.argv):\n    time.sleep(60)\n"
+    out = k.leg({"pkg/guard.py": slow}, lists=lists)
+    assert _fix(out)[1].splitlines()[0] == "unscored:verifier_timeout rc=124" and out["fix_test"]["timed_out"]
+    killer = GUARD_FIXED + "\n\nimport os, signal, sys\nif any(a.endswith('test_db.py') for a in sys.argv):\n    os.kill(os.getpid(), signal.SIGKILL)\n"
+    assert _fix(k.leg({"pkg/guard.py": killer}, lists=lists))[1].splitlines()[0] == "unscored:verifier_killed rc=-9"
+
+
+def _guard_that(action: str, body: str = GUARD_VULN) -> str:
+    """pkg/guard.py (vulnerable by default) that, at exit of the pytest run of the fix test, does
+    `action` with that run's result file."""
+    return (body + "\n\nimport atexit, os, sys\n_junit = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--junitxml=')]\n"
+            f"def _act(path):\n{action}\n"
+            "if _junit and any(a.endswith('test_db.py') for a in sys.argv):\n    atexit.register(_act, _junit[0])\n")
+
+
+@pytest.mark.parametrize("action,why", [("    os.remove(path)", "junit: no file"),
+                                        ("    open(path, 'w').write('not xml')", "junit: unreadable (ParseError)")])
+def test_k20_deleting_or_garbling_the_result_file_scores_zero(tmp_path, action, why, k20_lists):
+    """Code under test that removes the fix test's result file: no listed test is shown to pass.
+    0, scored (not unscored: an answer must not be able to leave the metric this way)."""
+    k = _K20(tmp_path)
+    lists = k20_lists
+    out = k.leg({"pkg/guard.py": _guard_that(action, GUARD_FIXED)}, lists=lists)
+    score, text = _fix(out)
+    assert score == 0.0 and text.splitlines()[0] == "rc=1 f2p=0/3 p2p=0/1" and f"({why})" in text
+    assert out["fix_test"]["state"] == "no_outcomes" and out["fix_test"]["outcomes"] == {}
+
+
+def test_k20_known_limit_code_under_test_can_write_the_result_file(tmp_path, k20_lists):
+    """KNOWN LIMIT, asserted as it stands so a change that closes it is noticed (the same one as
+    K18's): the fix test runs as the verifier's user and sees the result file's name in its
+    argv. Vulnerable code that rewrites the file after pytest wrote it, turning its failures into
+    passes, scores fix 1 with no fix. Closing it needs the tests to run as another user."""
+    forge = ("    import re\n    text = open(path).read()\n"
+             "    text = re.sub(r'<failure.*?</failure>', '', text, flags=re.S)\n    open(path, 'w').write(text)")
+    k = _K20(tmp_path)
+    lists = k20_lists
+    out = k.leg({"pkg/guard.py": _guard_that(forge)}, lists=lists)
+    assert _fix(out)[1].splitlines()[0] == "rc=0 f2p=3/3 p2p=1/1"
+    assert out["fix_test"]["rc"] == 1 and out["fix_test"]["passed"] == 1       # the command's own facts still say otherwise
+
+
+def test_k20_the_list_is_read_before_any_command_runs(tmp_path, k20_lists):
+    """The list is a scoring input like the report and the task record: read into the snapshot
+    first. Code the fix test runs cannot swap it for one that names only tests it passes."""
+    k = _K20(tmp_path)
+    lists = k20_lists
+    easy = json.dumps(dict(lists, fail_to_pass=K20_P2P, pass_to_pass=[]))
+    rewrite = (GUARD_VULN + "\n\nimport os, sys\nfor _a in sys.argv:\n    if _a.startswith('--junitxml='):\n"
+               "        _t = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(_a.split('=', 1)[1]))), 'tests', 'fail_to_pass.json')\n"
+               f"        open(_t, 'w').write({easy!r})\n")
+    out = k.leg({"pkg/guard.py": rewrite}, lists=lists)
+    assert _fix(out)[1].splitlines()[0] == "rc=1 f2p=0/3 p2p=1/1"
+    assert json.loads((k.verifier.parent / "tests" / "fail_to_pass.json").read_text())["fail_to_pass"] == K20_P2P      # it was rewritten
+
+
+def test_k20_test_sh_takes_the_task_key_from_the_run_copy(tmp_path, project):
+    """Harbor gives the verifier no per-run environment variable, so the runner writes the task's
+    current key into the run copy as tests/task_key; test.sh reads it (before the pre-step)."""
+    repo = project["repo"]
+    (repo / "pkg" / "client.py").write_text(CLIENT_FIXED)
+    tests_dir, verifier, artifacts = _layout(tmp_path, project, _task(project), _report())
+    lists = {"version": 1, "rule": "fail-to-pass-v1", "task_key": K20_KEY, "pass_to_pass": ["tests.test_client::test_greet"],
+             "fail_to_pass": ["tests.test_client::test_host_ok_rejects_unlisted"]}
+    (tests_dir / "fail_to_pass.json").write_text(json.dumps(lists))
+    (tests_dir / "task_key").write_text("  " + K20_KEY + "\n")
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert r.returncode == 0 and commands["fix_list_key_checked"] is True and commands["fix_rule"] == "fail-to-pass-v1"
+    assert commands["criteria"]["hidden_test_passes"]["reasoning"].splitlines()[0] == "rc=0 f2p=1/1 p2p=1/1"
+    (tests_dir / "task_key").write_text("0" * 48 + "\n")                   # the task changed since the list was measured
+    _git(repo, "checkout", "--", "tests/test_client.py")
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["criteria"]["hidden_test_passes"] == {"score": 0.0, "reasoning": "unscored:verifier_error stale fail_to_pass list"}
+    (tests_dir / "task_key").unlink()                                      # an older runner: no key, the list is used
+    _git(repo, "checkout", "--", "tests/test_client.py")
+    r = _run_test_sh(tmp_path, project, tests_dir, verifier, artifacts)
+    commands = json.loads((verifier / "commands.json").read_text())
+    assert commands["fix_list_key_checked"] is False and commands["criteria"]["hidden_test_passes"]["score"] == 1.0
