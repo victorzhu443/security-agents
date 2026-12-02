@@ -1170,8 +1170,9 @@ tuned on them; a harness fix that touches every task alike does not change that.
   not a re-seal: it is refused, and is Victor's decision.
 - **Nothing reads the tasks.** The command hashes files and compares ids; it prints ids and file
   names, never content.
-- **Also (B15).** A rebuild no longer blanks the split fields of `tasks.jsonl`: the build keeps
-  the values a record already has (K17).
+- **`tasks.jsonl` carries no split.** Its `split` field is empty by design (K17: the split is
+  derived when tasks are read). Membership of the test set is read from `splits/test/`, never
+  from that field.
 
 ### Deferred to the second wave of fixes
 

@@ -387,3 +387,55 @@ def test_registry_fractions_stay_in_step_with_split_shares(tmp_path: Path):
     regp.write_text(yaml.safe_dump(reg, sort_keys=False))
     with pytest.raises(ValueError, match="SPLIT_SHARES"):
         R.load_calib_registry(regp)
+
+
+def test_reseal_is_for_the_same_test_tasks_after_a_harness_change(tmp_path: Path):
+    """K9a. Real case, 2026-12-01: a recipe fix rewrote every Dockerfile, the seal hashes
+    Dockerfiles, and the check reported a broken seal over the same 29 test tasks. The only way
+    on was `--unseal-test`, which checks nothing."""
+    from evals.calib import runner as R
+    class_dir, jl, regp, tasks = _sealable(tmp_path)
+    logs: List[str] = []
+    assert _split(regp, jl, class_dir, logs) == 0
+    reg = R.load_calib_registry(regp)
+    sealed, old = _links(class_dir, "test"), reg["splits"]["test_hash"]
+    assert sorted(reg["splits"]["test_files"]) == sealed and set(reg["splits"]["test_files"][sealed[0]]) == set(sp.SEAL_FILES)
+    for tid in sealed:                                                    # the harness change: every Dockerfile
+        (class_dir / "tasks" / tid / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nRUN echo recipe-v2\n")
+    before = (_tree(class_dir), regp.read_text())
+    logs.clear()
+    assert _split(regp, jl, class_dir, logs) == 1 and "--reseal" in logs[-1]          # still refused without it
+    assert _split(regp, jl, class_dir, logs, reseal=True) == 1 and "no reason" in logs[-1]
+    assert (_tree(class_dir), regp.read_text()) == before
+    assert _split(regp, jl, class_dir, logs, reseal=True, reason="recipe fix: every Dockerfile gains the manifest line") == 0
+    reg = R.load_calib_registry(regp)
+    (h,) = reg["splits"]["seal_history"]
+    assert h["old_hash"] == old and h["new_hash"] == reg["splits"]["test_hash"] != old and h["tasks"] == len(sealed)
+    assert h["changed"] == {tid: ["environment/Dockerfile"] for tid in sealed} and h["reason"].startswith("recipe fix")
+    assert _links(class_dir, "test") == sealed and _split(regp, jl, class_dir, logs, check=True) == 0
+    # a test task that is gone, or a new one, is not a re-seal
+    gone = sealed[0]
+    jl.write_text("".join(l + "\n" for l in jl.read_text().splitlines() if json.loads(l)["task_id"] != gone))
+    before = (_tree(class_dir), regp.read_text())
+    assert _split(regp, jl, class_dir, logs, reseal=True, reason="x") == 1 and "not the sealed ones" in logs[-1] and gone in logs[-1]
+    assert (_tree(class_dir), regp.read_text()) == before
+    # a registry that was never sealed has nothing to re-seal
+    class2, jl2, regp2, _ = _sealable(tmp_path / "fresh")
+    assert _split(regp2, jl2, class2, logs, reseal=True, reason="x") == 1 and "not sealed" in logs[-1]
+
+
+def test_first_reseal_of_an_older_seal_says_it_cannot_list_the_changes(tmp_path: Path):
+    """The seal of 2026-11-30 recorded one combined hash. Its first re-seal cannot say which
+    files changed, and says so instead of saying "none"."""
+    from evals.calib import runner as R
+    class_dir, jl, regp, tasks = _sealable(tmp_path)
+    logs: List[str] = []
+    assert _split(regp, jl, class_dir, logs) == 0
+    reg = yaml.safe_load(regp.read_text())
+    del reg["splits"]["test_files"]                                        # as the older seal was written
+    regp.write_text(yaml.safe_dump(reg, sort_keys=False))
+    sealed = _links(class_dir, "test")
+    (class_dir / "tasks" / sealed[0] / "task.json").write_text('{"suite": "changed"}')
+    assert _split(regp, jl, class_dir, logs, reseal=True, reason="suite command changed") == 0
+    reg = R.load_calib_registry(regp)
+    assert reg["splits"]["seal_history"][0]["changed"].startswith("unknown") and sorted(reg["splits"]["test_files"]) == sealed

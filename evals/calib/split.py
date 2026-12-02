@@ -182,6 +182,13 @@ def content_hash(task_dir: Path) -> str:
     return hashlib.sha256("".join(lines).encode()).hexdigest()
 
 
+def file_hashes(tasks_dir: Path, test_ids: Iterable[str]) -> Dict[str, Dict[str, str]]:
+    """K9a: {task id: {seal file: sha256 | "absent"}} for the test tasks. Recorded beside the seal
+    so a re-seal can say which files changed; ids and file names only, never content."""
+    return {tid: {rel: (_sha256_file(Path(tasks_dir) / tid / rel) if (Path(tasks_dir) / tid / rel).is_file() else "absent")
+                  for rel in SEAL_FILES} for tid in sorted(test_ids)}
+
+
 def seal_hash(test_tasks: Sequence[Tuple[str, str]]) -> str:
     """sha256 over the sorted lines "task_id:hash\\n" of (task id, content hash) pairs."""
     lines = sorted(f"{tid}:{h}\n" for tid, h in test_tasks)

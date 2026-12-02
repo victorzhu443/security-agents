@@ -2043,7 +2043,8 @@ def _write_registry(path: Path, entry: Dict) -> None:
 
 
 def run_split(*, seed: Optional[int], check: bool, unseal_test: bool, registry_path: Path = REGISTRY_FILE,
-              tasks_path: Path = TASKS_JSONL, class_dir: Path = CALIB_DIR / CLASS_NAME, log: Optional[Callable] = print) -> int:
+              tasks_path: Path = TASKS_JSONL, class_dir: Path = CALIB_DIR / CLASS_NAME, log: Optional[Callable] = print,
+              reseal: bool = False, reason: str = "") -> int:
     """Assign (one draw per project, K9), compare the seal, and only then write: the symlink
     dirs, the manifests and the registry's `splits` block. tasks.jsonl is never written (K17).
     A run the seal refuses returns 1 having written nothing. The order matters: `write_splits`
@@ -2071,10 +2072,34 @@ def run_split(*, seed: Optional[int], check: bool, unseal_test: bool, registry_p
     test_ids = sorted(tid for tid, s in assignment.items() if s == "test")
     new_hash = splitmod.seal_for(tasks_dir, test_ids) if test_ids else ""     # no test task: nothing to seal
     old_hash = str(registry["splits"].get("test_hash") or "")
-    if old_hash and old_hash != new_hash and not unseal_test:
+    history_entry: Optional[Dict[str, Any]] = None
+    if reseal:
+        # K9a: a harness change (a recipe fix) rewrites every Dockerfile, which the seal hashes. The
+        # seal protects that the test tasks are the same tasks; a re-seal is allowed exactly then.
+        sealed_dir = splits_dir / "test"
+        sealed_ids = sorted(p.name for p in sealed_dir.iterdir()) if sealed_dir.is_dir() else []
+        why = ("the registry is not sealed" if not old_hash else
+               "no reason given (--reason)" if not str(reason).strip() else
+               "a different seed" if seed != old_seed else
+               f"no sealed test list at {_rel(sealed_dir)}" if not sealed_ids else
+               f"the test tasks are not the sealed ones (gone: {sorted(set(sealed_ids) - set(test_ids))[:5]}, "
+               f"new: {sorted(set(test_ids) - set(sealed_ids))[:5]})" if sealed_ids != test_ids else "")
+        if why:
+            if log:
+                log(f"REFUSED: not a re-seal: {why}. Nothing written.")
+            return 1
+        new_files = splitmod.file_hashes(tasks_dir, test_ids)
+        old_files = registry["splits"].get("test_files")
+        changed: Any = ({tid: sorted(f for f in splitmod.SEAL_FILES if (old_files.get(tid) or {}).get(f) != new_files[tid][f])
+                         for tid in test_ids if (old_files.get(tid) or {}) != new_files[tid]}
+                        if isinstance(old_files, dict) else "unknown: sealed before per-file hashes were recorded")
+        history_entry = {"at": dt.datetime.now(dt.timezone.utc).date().isoformat(), "old_hash": old_hash, "new_hash": new_hash,
+                         "reason": str(reason).strip(), "code": _code_commit(), "tasks": len(test_ids), "changed": changed}
+    elif old_hash and old_hash != new_hash and not unseal_test:
         if log:
             log(f"REFUSED: the test split is sealed ({old_hash[:12]}…) and this assignment would change it "
-                f"({new_hash[:12] or 'no test task'}…); pass --unseal-test to reseal deliberately. Nothing written.")
+                f"({new_hash[:12] or 'no test task'}…); `--reseal --reason TEXT` re-seals the same test tasks after a "
+                f"harness change (K9a); --unseal-test changes the seal without that check. Nothing written.")
         return 1
     if log:
         for w in splitmod.check_balance(tasks):
@@ -2090,6 +2115,13 @@ def run_split(*, seed: Optional[int], check: bool, unseal_test: bool, registry_p
                                "test_hash": new_hash,
                                "sealed_at": today if old_hash != new_hash else registry["splits"]["sealed_at"],
                                "manifests": {s: _rel(splitmod.manifest_path(s, splits_dir)) for s in SPLITS}})
+    if old_hash != new_hash or "test_files" not in registry["splits"]:   # K9a: so the next re-seal can say what changed
+        registry["splits"]["test_files"] = splitmod.file_hashes(tasks_dir, test_ids)
+    if history_entry is not None:
+        registry["splits"].setdefault("seal_history", []).append(history_entry)
+        if log:
+            n = len(history_entry["changed"]) if isinstance(history_entry["changed"], dict) else history_entry["changed"]
+            log(f"re-sealed {len(test_ids)} test task(s): {old_hash[:12]}… -> {new_hash[:12]}…; changed: {n}; reason: {history_entry['reason']}")
     _write_registry(registry_path, registry)
     if log:
         c = registry["splits"]["counts"]
@@ -2284,13 +2316,25 @@ def _positive_int(v: str) -> int:
     return n
 
 
+def _code_commit() -> str:
+    """The short id of the code's commit, "" when it cannot be told."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(REPO), capture_output=True, text=True, timeout=30)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _split_main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(prog="python -m evals calib-split")
     ap.add_argument("--seed", type=int, default=None, help="default: the registry's splits.seed")
     ap.add_argument("--check", action="store_true", help="recompute test_hash and compare; write nothing")
     ap.add_argument("--unseal-test", action="store_true", dest="unseal_test", help="allow the seal to change")
+    ap.add_argument("--reseal", action="store_true",
+                    help="re-seal the SAME test tasks after a harness change; needs --reason; recorded in splits.seal_history (K9a)")
+    ap.add_argument("--reason", default="", help="why the seal's files changed (with --reseal)")
     args = ap.parse_args(argv)
-    return run_split(seed=args.seed, check=args.check, unseal_test=args.unseal_test)
+    return run_split(seed=args.seed, check=args.check, unseal_test=args.unseal_test, reseal=args.reseal, reason=args.reason)
 
 
 def _run_main(argv: List[str]) -> int:
